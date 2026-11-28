@@ -32,7 +32,10 @@
  * short ones submitted at once, about three times the limit in all. then the
  * endless one with a queue write and a command buffer behind it: every wait
  * returns GPU_ERROR_DEVICE_LOST within about the limit, the device reports
- * the loss once, as hung.
+ * the loss once, as hung. iOS ends any command buffer that runs for about
+ * half a second, reported the same way, so there the limit and how late it
+ * may come stay under that: the loss checked is the limit's, not the
+ * system's.
  *   queue_abort <queue_abort.us> [hang]
  */
 
@@ -49,6 +52,10 @@
 #  include <unistd.h>
 #endif
 
+#if defined(__APPLE__)
+#  include <TargetConditionals.h>
+#endif
+
 enum {
   QA_STOP   = 0u,
   QA_COUNT  = 1u,
@@ -62,9 +69,15 @@ enum {
 
 /* hang: the limit, and how late a loss may come past it (the timer's
  * leeway, a loaded machine); the busy kernel's rounds a timed batch starts
- * from, and the short ones chained */
-#define QA_LIMIT_NS   (1000000000ull)
-#define QA_LATE_NS    (1500000000ull)
+ * from, and the short ones chained. iOS ends a command buffer itself after
+ * about half a second: the limit and its leeway stay under that there */
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#  define QA_LIMIT_NS (250000000ull)
+#  define QA_LATE_NS  (150000000ull)
+#else
+#  define QA_LIMIT_NS (1000000000ull)
+#  define QA_LATE_NS  (1500000000ull)
+#endif
 #define QA_ROUNDS0    20000u
 #define QA_CHAIN      48u
 
