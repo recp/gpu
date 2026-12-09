@@ -718,11 +718,13 @@ struct GPUQueueVk {
   HANDLE              worker;
   CRITICAL_SECTION    poolLock;
   CRITICAL_SECTION    submitLock;       /* every VkQueue call (recursive: the public queue lock too) */
+  CRITICAL_SECTION    transferLock;     /* the transfer slots' staging against GPUTrimDevice (vk_trimTransfers) */
   CONDITION_VARIABLE  pendingCondition;
 #else
   pthread_t           worker;
   pthread_mutex_t     poolLock;
   pthread_mutex_t     submitLock;       /* every VkQueue call (recursive: the public queue lock too) */
+  pthread_mutex_t     transferLock;     /* the transfer slots' staging against GPUTrimDevice (vk_trimTransfers) */
   pthread_cond_t      pendingCondition;
 #endif
   uint32_t            familyIndex;
@@ -1152,6 +1154,14 @@ vk_submitTransfer(GPUQueue *queue, bool wait);
 GPU_HIDE
 void
 vk_abortTransfer(GPUQueue *queue);
+
+GPU_HIDE
+void
+vk_trimTransfers(GPUQueue *queue);
+
+GPU_HIDE
+void
+vk_trimCommandBuffers(GPUQueue *queue);
 
 GPU_HIDE
 void

@@ -235,11 +235,25 @@ mt_trimResourcePool(GPUDeviceMT *deviceMT, bool keepNewest) {
   os_unfair_lock_unlock(&pool->lock);
 }
 
-/* GPUTrimDevice: a heap's usedSize counts its resources still alive, those work given to a queue holds too */
+/* GPUTrimDevice: a heap's usedSize counts its resources still alive, those work given to a queue holds too.
+ * GPU_TRIM_ALL: the queues' idle staging and idle command buffers' memory too */
 GPU_HIDE
 void
 mt_trimDevice(GPUDevice *__restrict device, GPUTrimFlags flags) {
-  mt_trimResourcePool(device ? device->_priv : NULL, (flags & GPU_TRIM_ALL) == 0u);
+  GPUDeviceMT *deviceMT;
+  uint32_t     i;
+
+  deviceMT = device ? device->_priv : NULL;
+  mt_trimResourcePool(deviceMT, (flags & GPU_TRIM_ALL) == 0u);
+
+  if (deviceMT && (flags & GPU_TRIM_ALL)) {
+    for (i = 0u; i < deviceMT->nCreatedQueues; i++) {
+      if (!deviceMT->createdQueues[i])
+        continue;
+      mt_trimCommandBuffers(deviceMT, mt_commandQueue(deviceMT->createdQueues[i]));
+      mt_trimTransfers(deviceMT->createdQueues[i]);
+    }
+  }
 }
 
 static id

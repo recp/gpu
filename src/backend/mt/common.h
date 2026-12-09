@@ -323,6 +323,9 @@ typedef struct MTCommandQueue {
   MTTransferSlot      transferSlots[MT_TRANSFER_SLOT_COUNT];
   os_unfair_lock      poolLock;
   os_unfair_lock      submitLock;
+  /* a slot's staging against GPUTrimDevice: whoever writes through the queue
+   * takes it where a batch begins or ends, the trim only tries it */
+  os_unfair_lock      transferLock;
   MTCommandMode       mode;
   uint32_t            activeTransferSlot;
   uint32_t            nextTransferSlot;
@@ -687,6 +690,14 @@ mt_destroyCommandBufferState(MTCommandBuffer *native);
 GPU_HIDE
 void
 mt_recycleCommandBuffer(GPUCommandBuffer *cmdb);
+
+GPU_HIDE
+void
+mt_trimCommandBuffers(GPUDeviceMT *deviceMT, MTCommandQueue *queue);
+
+GPU_HIDE
+void
+mt_trimTransfers(GPUQueue *queue);
 
 static inline MTCommandQueue*
 mt_commandQueue(GPUQueue *queue) {

@@ -592,6 +592,7 @@ struct GPUQueueDX12 {
   bool                    transferUpload;
   CRITICAL_SECTION        poolLock;
   CRITICAL_SECTION        submitLock;  /* the public queue lock (GPU_FEATURE_THREADED_UPLOADS), recursive */
+  CRITICAL_SECTION        transferLock; /* the transfer slots' staging against GPUTrimDevice (dx12_trimTransfers) */
   CONDITION_VARIABLE      pendingCondition;
 };
 
@@ -733,6 +734,14 @@ dx12_submitTransfer(GPUQueue *queue, bool wait);
 GPU_HIDE
 void
 dx12_abortTransfer(GPUQueue *queue);
+
+GPU_HIDE
+void
+dx12_trimTransfers(GPUQueue *queue);
+
+GPU_HIDE
+void
+dx12_trimCommandBuffers(GPUQueue *queue);
 
 GPU_HIDE
 GPUResult

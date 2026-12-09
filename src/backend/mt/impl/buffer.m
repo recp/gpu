@@ -270,21 +270,22 @@ mt_readBuffer(GPUQueue  *__restrict queue,
                 toBuffer:staging
        destinationOffset:(NSUInteger)stagingOffset
                     size:(NSUInteger)sizeBytes];
-    result = mt_flushTransfers(queue, true);
+    /* read once the batch is done: a GPUTrimDevice meanwhile may let the slot's staging go */
+    [staging retain];
+    result   = mt_flushTransfers(queue, true);
+    contents = result == GPU_OK ? (const uint8_t *)[staging contents] : NULL;
+
+    if (contents) {
+      memcpy(outData, contents + stagingOffset, (size_t)sizeBytes);
+    }
+
+    [staging release];
 
     if (result != GPU_OK) {
       return result;
     }
 
-    contents = (const uint8_t *)[staging contents];
-
-    if (!contents) {
-      return GPU_ERROR_BACKEND_FAILURE;
-    }
-
-    memcpy(outData, contents + stagingOffset, (size_t)sizeBytes);
-
-    return GPU_OK;
+    return contents ? GPU_OK : GPU_ERROR_BACKEND_FAILURE;
   }
 
   memmove(outData, contents + srcOffset, (size_t)sizeBytes);

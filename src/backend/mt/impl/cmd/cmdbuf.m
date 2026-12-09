@@ -1101,6 +1101,60 @@ mt_destroyCommandBufferState(MTCommandBuffer *native) {
   free(native);
 }
 
+/* GPUTrimDevice: what idle pooled command buffers keep for their next use
+ * given back: a Metal 4 allocator's memory (an empty one in its place) and
+ * the constant upload chunks past one. They're off the pool meanwhile (one
+ * wanted then is made anew), so nothing is made under its lock */
+GPU_HIDE
+void
+mt_trimCommandBuffers(GPUDeviceMT *deviceMT, MTCommandQueue *queue) {
+  MTCommandBuffer *idle, *native, *last;
+  MTUploadChunk   *chunk, *next;
+
+  if (!deviceMT || !queue)
+    return;
+
+  os_unfair_lock_lock(&queue->poolLock);
+  idle                = queue->freeCommands;
+  queue->freeCommands = NULL;
+  os_unfair_lock_unlock(&queue->poolLock);
+
+  if (!idle)
+    return;
+
+  for (native = last = idle; native; native = native->poolNext) {
+    last = native;
+
+    if (native->uploads) {
+      for (chunk = native->uploads->next; chunk; chunk = next) {
+        next = chunk->next;
+        [chunk->buffer release];
+        free(chunk);
+      }
+      native->uploads->next = NULL;
+    }
+
+#if MT_HAS_METAL4
+    if (native->mode == MTCommandMode4) {
+      if (@available(macOS 26.0, iOS 26.0, *)) {
+        id<MTL4CommandAllocator> allocator;
+
+        if (native->allocator && [(id<MTL4CommandAllocator>)native->allocator allocatedSize] > 0u
+            && (allocator = [deviceMT->device newCommandAllocator])) {
+          [native->allocator release];
+          native->allocator = allocator;
+        }
+      }
+    }
+#endif
+  }
+
+  os_unfair_lock_lock(&queue->poolLock);
+  last->poolNext      = queue->freeCommands;
+  queue->freeCommands = idle;
+  os_unfair_lock_unlock(&queue->poolLock);
+}
+
 GPU_HIDE
 void
 mt_recycleCommandBuffer(GPUCommandBuffer *cmdb) {

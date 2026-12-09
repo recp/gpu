@@ -1142,6 +1142,7 @@ mt_beginTransfer(GPUQueue                  *queue,
     }
   }
 
+  os_unfair_lock_lock(&native->transferLock);
   slot   = mt_freeTransferSlot(native);
   result = mt_waitTransfer(queue, slot, true);
 
@@ -1154,6 +1155,7 @@ mt_beginTransfer(GPUQueue                  *queue,
 
   if (result != GPU_OK
       || !mt_ensureTransferStaging(queue, slot, sizeBytes)) {
+    os_unfair_lock_unlock(&native->transferLock);
     return result != GPU_OK ? result : GPU_ERROR_BACKEND_FAILURE;
   }
 
@@ -1175,6 +1177,7 @@ mt_beginTransfer(GPUQueue                  *queue,
     [slot->command release];
     slot->blit    = nil;
     slot->command = nil;
+    os_unfair_lock_unlock(&native->transferLock);
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
@@ -1184,6 +1187,7 @@ mt_beginTransfer(GPUQueue                  *queue,
   *outBlit                   = slot->blit;
   *outStaging                = slot->staging;
   *outOffset                 = 0u;
+  os_unfair_lock_unlock(&native->transferLock);
 
   return GPU_OK;
 }
@@ -1213,10 +1217,12 @@ mt_flushTransfers(GPUQueue *queue, bool wait) {
 
   flushResult = GPU_OK;
 
+  os_unfair_lock_lock(&native->transferLock);
   if (native->transferOpen) {
     slot = &native->transferSlots[native->activeTransferSlot];
 
     if (!slot->command || !slot->blit) {
+      os_unfair_lock_unlock(&native->transferLock);
       return GPU_ERROR_BACKEND_FAILURE;
     }
 
@@ -1266,6 +1272,7 @@ mt_flushTransfers(GPUQueue *queue, bool wait) {
       native->nextTransferSlot = (native->activeTransferSlot + 1u) % MT_TRANSFER_SLOT_COUNT;
     }
   }
+  os_unfair_lock_unlock(&native->transferLock);
 
   if (wait) {
     for (i = 0u; i < MT_TRANSFER_SLOT_COUNT; i++) {
@@ -1302,10 +1309,43 @@ mt_waitCommandQueueIdle(GPUQueue *queue) {
   dispatch_group_wait(native->inFlightGroup, DISPATCH_TIME_FOREVER);
   if (mt_queueLost(native))
     return GPU_ERROR_DEVICE_LOST;
-  if (native->transfersSinceLarge >= MT_TRANSFER_LARGE_IDLE)
+  if (native->transfersSinceLarge >= MT_TRANSFER_LARGE_IDLE) {
+    os_unfair_lock_lock(&native->transferLock);
     mt_trimTransferStaging(queue, native);
+    os_unfair_lock_unlock(&native->transferLock);
+  }
 
   return GPU_OK;
+}
+
+/* GPUTrimDevice: staging the GPU is done with given back, every slot's but
+ * the open batch's (the next batch on a slot makes it again). Only where no
+ * batch begins or ends meanwhile, so it never waits; a slot whose batch is
+ * done but not yet waited for keeps that batch (its result is still to be
+ * told), its staging goes (Metal held it while the batch ran) */
+GPU_HIDE
+void
+mt_trimTransfers(GPUQueue *queue) {
+  MTCommandQueue *native;
+  MTTransferSlot *slot;
+  uint32_t        i;
+
+  if (!(native = mt_commandQueue(queue)) || !os_unfair_lock_trylock(&native->transferLock))
+    return;
+
+  for (i = 0u; i < MT_TRANSFER_SLOT_COUNT; i++) {
+    slot = &native->transferSlots[i];
+
+    if (!slot->staging || (native->transferOpen && i == native->activeTransferSlot)
+        || (slot->pending && atomic_load_explicit(&slot->inFlight, memory_order_acquire)))
+      continue;
+
+    [slot->staging release];
+    slot->staging  = nil;
+    slot->capacity = 0u;
+  }
+
+  os_unfair_lock_unlock(&native->transferLock);
 }
 
 GPU_HIDE
@@ -1330,9 +1370,10 @@ mt_newCommandQueue(GPUDevice *__restrict device) {
     return NULL;
   }
 
-  native->poolLock   = OS_UNFAIR_LOCK_INIT;
-  native->submitLock = OS_UNFAIR_LOCK_INIT;
-  native->mode       = deviceMT->commandMode;
+  native->poolLock     = OS_UNFAIR_LOCK_INIT;
+  native->submitLock   = OS_UNFAIR_LOCK_INIT;
+  native->transferLock = OS_UNFAIR_LOCK_INIT;
+  native->mode         = deviceMT->commandMode;
 #if MT_HAS_METAL4
   if (native->mode == MTCommandMode4) {
     if (@available(macOS 26.0, iOS 26.0, *)) {

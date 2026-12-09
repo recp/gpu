@@ -31,6 +31,9 @@ enum {
 static GPUResult
 dx12__flushTransfers(GPUQueue *queue, bool wait);
 
+static void
+dx12__abortTransfer(GPUQueue *queue);
+
 GPU_HIDE
 GPUResult
 dx12_commitCommandBuffer(GPUCommandBuffer *__restrict cmdb);
@@ -57,6 +60,27 @@ dx12_unlockQueue(GPUQueue *queue) {
 static void
 dx12__queueUnlock(GPUQueueDX12 *queue) {
   LeaveCriticalSection(&queue->poolLock);
+}
+
+/* the transfer slots' staging against dx12_trimTransfers: whoever writes
+ * through the queue takes it where a batch begins, ends or is waited for,
+ * the trim only tries it. Made and let go with the worker: a queue being
+ * made or destroyed is its own thread's */
+static void
+dx12__transferLock(GPUQueueDX12 *queue) {
+  if (queue->workerStarted)
+    EnterCriticalSection(&queue->transferLock);
+}
+
+static void
+dx12__transferUnlock(GPUQueueDX12 *queue) {
+  if (queue->workerStarted)
+    LeaveCriticalSection(&queue->transferLock);
+}
+
+static bool
+dx12__transferTryLock(GPUQueueDX12 *queue) {
+  return queue->workerStarted && TryEnterCriticalSection(&queue->transferLock) != 0;
 }
 
 static void
@@ -478,9 +502,11 @@ static bool
 dx12__startWorker(GPUQueueDX12 *queue) {
   InitializeCriticalSection(&queue->submitLock);
   InitializeCriticalSection(&queue->poolLock);
+  InitializeCriticalSection(&queue->transferLock);
   InitializeConditionVariable(&queue->pendingCondition);
 
   if (!(queue->completionEvent = CreateEventW(NULL, FALSE, FALSE, NULL))) {
+    DeleteCriticalSection(&queue->transferLock);
     DeleteCriticalSection(&queue->poolLock);
     DeleteCriticalSection(&queue->submitLock);
     return false;
@@ -497,6 +523,7 @@ dx12__startWorker(GPUQueueDX12 *queue) {
   if (!queue->workerStarted) {
     CloseHandle(queue->completionEvent);
     queue->completionEvent = NULL;
+    DeleteCriticalSection(&queue->transferLock);
     DeleteCriticalSection(&queue->poolLock);
     DeleteCriticalSection(&queue->submitLock);
   }
@@ -518,6 +545,7 @@ dx12__stopWorker(GPUQueueDX12 *queue) {
   WaitForSingleObject(queue->worker, INFINITE);
   CloseHandle(queue->worker);
   CloseHandle(queue->completionEvent);
+  DeleteCriticalSection(&queue->transferLock);
   DeleteCriticalSection(&queue->poolLock);
   DeleteCriticalSection(&queue->submitLock);
   queue->worker          = NULL;
@@ -936,8 +964,9 @@ dx12__waitTransfer(GPUQueue            *queue,
   return GPU_OK;
 }
 
+/* under the queue's transfer lock */
 static GPUResult
-dx12__flushTransfers(GPUQueue *queue, bool wait) {
+dx12__flushTransfersLocked(GPUQueue *queue, bool wait) {
   ID3D12CommandList   *commandLists[1];
   GPUQueueDX12        *native;
   GPUTransferSlotDX12 *slot;
@@ -954,7 +983,7 @@ dx12__flushTransfers(GPUQueue *queue, bool wait) {
 
   /* nothing runs on a lost queue: an open batch is dropped */
   if (dx12__queueLost(native)) {
-    dx12_abortTransfer(queue);
+    dx12__abortTransfer(queue);
     return GPU_ERROR_DEVICE_LOST;
   }
 
@@ -1011,6 +1040,21 @@ dx12__flushTransfers(GPUQueue *queue, bool wait) {
   }
 
   return GPU_OK;
+}
+
+static GPUResult
+dx12__flushTransfers(GPUQueue *queue, bool wait) {
+  GPUQueueDX12 *native;
+  GPUResult     result;
+
+  if (!queue || !(native = queue->_priv))
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  dx12__transferLock(native);
+  result = dx12__flushTransfersLocked(queue, wait);
+  dx12__transferUnlock(native);
+
+  return result;
 }
 
 static GPUCommandBufferDX12*
@@ -1567,6 +1611,92 @@ dx12__trimTransferStaging(GPUQueue *queue, GPUQueueDX12 *native) {
   }
 }
 
+/* GPUTrimDevice: upload staging the GPU is done with given back, every
+ * slot's but the open batch's (the next batch on a slot makes it again).
+ * Only where no batch begins or ends meanwhile, so it never waits; none on
+ * a lost queue (the GPU may still hold what it was given). The readback
+ * staging stays: a read copies out of it after its batch ends (WaitIdle
+ * trims it past its keep size) */
+GPU_HIDE
+void
+dx12_trimTransfers(GPUQueue *queue) {
+  GPUQueueDX12        *native;
+  GPUTransferSlotDX12 *slot;
+  UINT64               completed;
+  uint32_t             i;
+
+  native = queue ? queue->_priv : NULL;
+
+  if (!native || dx12__queueLost(native) || !dx12__transferTryLock(native))
+    return;
+
+  /* UINT64_MAX: the device removed, every slot kept */
+  completed = native->transferFence ? native->transferFence->lpVtbl->GetCompletedValue(native->transferFence) : 0u;
+
+  for (i = 0u; i < GPU_DX12_TRANSFER_SLOT_COUNT; i++) {
+    slot = &native->transferSlots[i];
+
+    if (!slot->uploadStaging || (native->transferOpen && native->activeTransferSlot == i)
+        || (slot->pending && (completed == UINT64_MAX || slot->fenceValue > completed)))
+      continue;
+
+    slot->uploadStaging->lpVtbl->Unmap(slot->uploadStaging, 0u, NULL);
+    slot->uploadStaging->lpVtbl->Release(slot->uploadStaging);
+    slot->uploadStaging  = NULL;
+    slot->uploadMapped   = NULL;
+    slot->uploadCapacity = 0u;
+    slot->uploadUsed     = 0u;
+  }
+
+  dx12__transferUnlock(native);
+}
+
+/* GPUTrimDevice: what idle pooled command buffers keep for their next
+ * recording given back: each one's command allocator let go for an empty
+ * one (resetting one keeps its memory; the next use resets the list onto
+ * the new one). They're off the pool meanwhile (one wanted then is made
+ * anew) */
+GPU_HIDE
+void
+dx12_trimCommandBuffers(GPUQueue *queue) {
+  GPUQueueDX12           *queueDX12;
+  GPUDeviceDX12          *deviceDX12;
+  GPUCommandBufferDX12   *idle, *native, *last;
+  ID3D12CommandAllocator *allocator;
+
+  queueDX12  = queue ? queue->_priv : NULL;
+  deviceDX12 = queue && queue->_device ? queue->_device->_priv : NULL;
+
+  if (!queueDX12 || !deviceDX12 || !deviceDX12->d3dDevice || !queueDX12->workerStarted)
+    return;
+
+  dx12__queueLock(queueDX12);
+  idle                    = queueDX12->freeCommands;
+  queueDX12->freeCommands = NULL;
+  dx12__queueUnlock(queueDX12);
+
+  if (!idle)
+    return;
+
+  for (native = last = idle; native; native = native->poolNext) {
+    last      = native;
+    allocator = NULL;
+    if (native->allocator
+        && SUCCEEDED(deviceDX12->d3dDevice->lpVtbl->CreateCommandAllocator(deviceDX12->d3dDevice,
+                                                                           queueDX12->type,
+                                                                           &IID_ID3D12CommandAllocator,
+                                                                           (void **)&allocator))) {
+      native->allocator->lpVtbl->Release(native->allocator);
+      native->allocator = allocator;
+    }
+  }
+
+  dx12__queueLock(queueDX12);
+  last->poolNext          = queueDX12->freeCommands;
+  queueDX12->freeCommands = idle;
+  dx12__queueUnlock(queueDX12);
+}
+
 GPU_HIDE
 GPUResult
 dx12_beginTransfer(GPUQueue                   *queue,
@@ -1644,10 +1774,12 @@ dx12_beginTransfer(GPUQueue                   *queue,
     }
   }
 
+  dx12__transferLock(native);
   slot       = dx12__freeTransferSlot(native);
   waitResult = dx12__waitTransfer(queue, slot, true);
 
   if (waitResult != GPU_OK) {
+    dx12__transferUnlock(native);
     return waitResult;
   }
 
@@ -1665,6 +1797,7 @@ dx12_beginTransfer(GPUQueue                   *queue,
                                       stagingBytes,
                                       minimumCapacity,
                                       heapType)) {
+    dx12__transferUnlock(native);
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
@@ -1672,6 +1805,7 @@ dx12_beginTransfer(GPUQueue                   *queue,
 
   if (FAILED(result)) {
     dx12__reportQueueError(native, "reset transfer allocator", result);
+    dx12__transferUnlock(native);
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
@@ -1681,6 +1815,7 @@ dx12_beginTransfer(GPUQueue                   *queue,
 
   if (FAILED(result)) {
     dx12__reportQueueError(native, "reset transfer command list", result);
+    dx12__transferUnlock(native);
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
@@ -1694,6 +1829,7 @@ dx12_beginTransfer(GPUQueue                   *queue,
   *outStaging                = upload ? slot->uploadStaging : native->readbackStaging;
   *outMapped                 = upload ? slot->uploadMapped : NULL;
   *outOffset                 = 0u;
+  dx12__transferUnlock(native);
 
   return GPU_OK;
 }
@@ -1722,9 +1858,8 @@ dx12_submitTransfer(GPUQueue *queue, bool wait) {
   return dx12__flushTransfers(queue, wait);
 }
 
-GPU_HIDE
-void
-dx12_abortTransfer(GPUQueue *queue) {
+static void
+dx12__abortTransfer(GPUQueue *queue) {
   GPUQueueDX12        *native;
   GPUTransferSlotDX12 *slot;
 
@@ -1742,6 +1877,19 @@ dx12_abortTransfer(GPUQueue *queue) {
   slot->uploadUsed       = 0u;
   native->transferOpen   = false;
   native->transferUpload = false;
+}
+
+GPU_HIDE
+void
+dx12_abortTransfer(GPUQueue *queue) {
+  GPUQueueDX12 *native;
+
+  if (!queue || !(native = queue->_priv))
+    return;
+
+  dx12__transferLock(native);
+  dx12__abortTransfer(queue);
+  dx12__transferUnlock(native);
 }
 
 GPU_HIDE
@@ -1992,6 +2140,7 @@ dx12_waitCommandQueueIdle(GPUQueueDX12 *queue) {
   CloseHandle(event);
 
   if (SUCCEEDED(result) && waitResult == WAIT_OBJECT_0) {
+    dx12__transferLock(queue);
     for (slot = 0u; slot < GPU_DX12_TRANSFER_SLOT_COUNT; slot++) {
       queue->transferSlots[slot].pending = false;
     }
@@ -2001,6 +2150,7 @@ dx12_waitCommandQueueIdle(GPUQueueDX12 *queue) {
 
     if (queue->transfersSinceLarge >= DX12_TRANSFER_LARGE_IDLE)
       dx12__trimTransferStaging(queue->queue, queue);
+    dx12__transferUnlock(queue);
 
     return true;
   }

@@ -31,6 +31,9 @@ static GPUResult
 vk__flushTransfers(GPUQueue *queue, bool wait);
 
 static void
+vk__abortTransfer(GPUQueue *queue);
+
+static void
 vk__queueLock(GPUQueueVk *queue) {
 #if defined(_WIN32) || defined(WIN32)
   EnterCriticalSection(&queue->poolLock);
@@ -45,6 +48,43 @@ vk__queueUnlock(GPUQueueVk *queue) {
   LeaveCriticalSection(&queue->poolLock);
 #else
   pthread_mutex_unlock(&queue->poolLock);
+#endif
+}
+
+/* the transfer slots' staging against vk_trimTransfers: whoever writes
+ * through the queue takes it where a batch begins, ends or is waited for,
+ * the trim only tries it. Made and let go with the worker: a queue being
+ * made or destroyed is its own thread's */
+static void
+vk__transferLock(GPUQueueVk *queue) {
+  if (!queue->workerStarted)
+    return;
+#if defined(_WIN32) || defined(WIN32)
+  EnterCriticalSection(&queue->transferLock);
+#else
+  pthread_mutex_lock(&queue->transferLock);
+#endif
+}
+
+static void
+vk__transferUnlock(GPUQueueVk *queue) {
+  if (!queue->workerStarted)
+    return;
+#if defined(_WIN32) || defined(WIN32)
+  LeaveCriticalSection(&queue->transferLock);
+#else
+  pthread_mutex_unlock(&queue->transferLock);
+#endif
+}
+
+static bool
+vk__transferTryLock(GPUQueueVk *queue) {
+  if (!queue->workerStarted)
+    return false;
+#if defined(_WIN32) || defined(WIN32)
+  return TryEnterCriticalSection(&queue->transferLock) != 0;
+#else
+  return pthread_mutex_trylock(&queue->transferLock) == 0;
 #endif
 }
 
@@ -571,6 +611,7 @@ vk__startWorker(GPUQueueVk *queue) {
 #if defined(_WIN32) || defined(WIN32)
   InitializeCriticalSection(&queue->submitLock); /* recursive */
   InitializeCriticalSection(&queue->poolLock);
+  InitializeCriticalSection(&queue->transferLock);
   InitializeConditionVariable(&queue->pendingCondition);
   queue->worker        = CreateThread(NULL,
                                       0,
@@ -581,6 +622,7 @@ vk__startWorker(GPUQueueVk *queue) {
   queue->workerStarted = queue->worker != NULL;
 
   if (!queue->workerStarted) {
+    DeleteCriticalSection(&queue->transferLock);
     DeleteCriticalSection(&queue->poolLock);
     DeleteCriticalSection(&queue->submitLock);
   }
@@ -603,7 +645,14 @@ vk__startWorker(GPUQueueVk *queue) {
     return false;
   }
 
+  if (pthread_mutex_init(&queue->transferLock, NULL) != 0) {
+    pthread_mutex_destroy(&queue->poolLock);
+    pthread_mutex_destroy(&queue->submitLock);
+    return false;
+  }
+
   if (pthread_cond_init(&queue->pendingCondition, NULL) != 0) {
+    pthread_mutex_destroy(&queue->transferLock);
     pthread_mutex_destroy(&queue->poolLock);
     pthread_mutex_destroy(&queue->submitLock);
     return false;
@@ -616,6 +665,7 @@ vk__startWorker(GPUQueueVk *queue) {
 
   if (!queue->workerStarted) {
     pthread_cond_destroy(&queue->pendingCondition);
+    pthread_mutex_destroy(&queue->transferLock);
     pthread_mutex_destroy(&queue->poolLock);
     pthread_mutex_destroy(&queue->submitLock);
   }
@@ -638,11 +688,13 @@ vk__stopWorker(GPUQueueVk *queue) {
 #if defined(_WIN32) || defined(WIN32)
   WaitForSingleObject(queue->worker, INFINITE);
   CloseHandle(queue->worker);
+  DeleteCriticalSection(&queue->transferLock);
   DeleteCriticalSection(&queue->poolLock);
   DeleteCriticalSection(&queue->submitLock);
 #else
   pthread_join(queue->worker, NULL);
   pthread_cond_destroy(&queue->pendingCondition);
+  pthread_mutex_destroy(&queue->transferLock);
   pthread_mutex_destroy(&queue->poolLock);
   pthread_mutex_destroy(&queue->submitLock);
 #endif
@@ -833,8 +885,9 @@ vk__waitTransfer(GPUQueue          *queue,
   return GPU_OK;
 }
 
+/* under the queue's transfer lock */
 static GPUResult
-vk__flushTransfers(GPUQueue *queue, bool wait) {
+vk__flushTransfersLocked(GPUQueue *queue, bool wait) {
   VkSubmitInfo       submitInfo = {0};
   GPUQueueVk        *native;
   GPUDeviceVk       *device;
@@ -852,7 +905,7 @@ vk__flushTransfers(GPUQueue *queue, bool wait) {
 
   /* nothing runs on a lost queue: an open batch is dropped */
   if (vk__queueLost(native)) {
-    vk_abortTransfer(queue);
+    vk__abortTransfer(queue);
     return GPU_ERROR_DEVICE_LOST;
   }
 
@@ -914,6 +967,21 @@ vk__flushTransfers(GPUQueue *queue, bool wait) {
   }
 
   return GPU_OK;
+}
+
+static GPUResult
+vk__flushTransfers(GPUQueue *queue, bool wait) {
+  GPUQueueVk *native;
+  GPUResult   result;
+
+  if (!queue || !(native = queue->_priv))
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  vk__transferLock(native);
+  result = vk__flushTransfersLocked(queue, wait);
+  vk__transferUnlock(native);
+
+  return result;
 }
 
 static GPUCommandBufferVk*
@@ -1509,8 +1577,10 @@ vk_waitQueueInFlight(GPUQueue *queue) {
   if (!queue || !(native = queue->_priv))
     return;
 
+  vk__transferLock(native);
   for (slot = 0u; slot < GPU_VK_TRANSFER_SLOT_COUNT; slot++)
     (void)vk__waitTransfer(queue, &native->transferSlots[slot], false);
+  vk__transferUnlock(native);
 
   vk__waitQueueIdle(native);
 }
@@ -1688,6 +1758,93 @@ vk__trimTransferStaging(GPUQueue *queue, GPUQueueVk *native, GPUDeviceVk *device
   }
 }
 
+/* GPUTrimDevice: upload staging the GPU is done with given back, every
+ * slot's but the open batch's (the next batch on a slot makes it again).
+ * Only where no batch begins or ends meanwhile, so it never waits; none on
+ * a lost queue (the GPU may still hold what it was given). The readback
+ * staging stays: a read copies out of it after its batch ends (WaitIdle
+ * trims it past its keep size) */
+GPU_HIDE
+void
+vk_trimTransfers(GPUQueue *queue) {
+  GPUQueueVk        *native;
+  GPUDeviceVk       *device;
+  GPUTransferSlotVk *slot;
+  uint32_t           i;
+
+  native = queue ? queue->_priv : NULL;
+  device = queue && queue->_device ? queue->_device->_priv : NULL;
+
+  if (!native || !device || !device->device || vk__queueLost(native) || !vk__transferTryLock(native))
+    return;
+
+  for (i = 0u; i < GPU_VK_TRANSFER_SLOT_COUNT; i++) {
+    slot = &native->transferSlots[i];
+
+    if (!slot->uploadStaging || (native->transferOpen && native->activeTransferSlot == i)
+        || (slot->pending && (!slot->fence || vkGetFenceStatus(device->device, slot->fence) != VK_SUCCESS)))
+      continue;
+
+    vk_releaseBuffer(slot->uploadStaging);
+    slot->uploadStaging  = NULL;
+    slot->uploadCapacity = 0u;
+    slot->uploadUsed     = 0u;
+  }
+
+  vk__transferUnlock(native);
+}
+
+/* GPUTrimDevice: what idle pooled command buffers keep for their next
+ * recording given back, each one's own command pool reset with its memory
+ * (VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT; the next use resets the
+ * buffer anyway). They're off the pool meanwhile (one wanted then is made
+ * anew) */
+GPU_HIDE
+void
+vk_trimCommandBuffers(GPUQueue *queue) {
+  GPUQueueVk         *queueVk;
+  GPUDeviceVk        *deviceVk;
+  GPUCommandBufferVk *idle, *native, *last;
+#ifdef __APPLE__
+  GPUTransferChunkVk *chunk, *next;
+#endif
+
+  queueVk  = queue ? queue->_priv : NULL;
+  deviceVk = queue && queue->_device ? queue->_device->_priv : NULL;
+
+  if (!queueVk || !deviceVk || !deviceVk->device || !queueVk->workerStarted)
+    return;
+
+  vk__queueLock(queueVk);
+  idle                  = queueVk->freeCommands;
+  queueVk->freeCommands = NULL;
+  vk__queueUnlock(queueVk);
+
+  if (!idle)
+    return;
+
+  for (native = last = idle; native; native = native->poolNext) {
+    last = native;
+    if (native->pool)
+      (void)vkResetCommandPool(deviceVk->device, native->pool, VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT);
+#ifdef __APPLE__
+    if (native->transferChunks) {
+      for (chunk = native->transferChunks->next; chunk; chunk = next) {
+        next = chunk->next;
+        GPUDestroyBuffer(chunk->buffer);
+        free(chunk);
+      }
+      native->transferChunks->next = NULL;
+    }
+#endif
+  }
+
+  vk__queueLock(queueVk);
+  last->poolNext        = queueVk->freeCommands;
+  queueVk->freeCommands = idle;
+  vk__queueUnlock(queueVk);
+}
+
 GPU_HIDE
 GPUResult
 vk_beginTransfer(GPUQueue        *queue,
@@ -1759,10 +1916,12 @@ vk_beginTransfer(GPUQueue        *queue,
     }
   }
 
+  vk__transferLock(native);
   slot   = vk__freeTransferSlot(native, device);
   result = vk__waitTransfer(queue, slot, true);
 
   if (result != GPU_OK) {
+    vk__transferUnlock(native);
     return result;
   }
 
@@ -1779,10 +1938,12 @@ vk_beginTransfer(GPUQueue        *queue,
                                    upload,
                                    sizeBytes,
                                    minimumCapacity)) {
+    vk__transferUnlock(native);
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
   if (vkResetCommandBuffer(slot->command, 0u) != VK_SUCCESS) {
+    vk__transferUnlock(native);
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
@@ -1790,6 +1951,7 @@ vk_beginTransfer(GPUQueue        *queue,
   beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
   if (vkBeginCommandBuffer(slot->command, &beginInfo) != VK_SUCCESS) {
+    vk__transferUnlock(native);
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
@@ -1803,6 +1965,7 @@ vk_beginTransfer(GPUQueue        *queue,
   *outStaging                = upload ? slot->uploadStaging
                                       : native->readbackStaging;
   *outOffset                 = 0u;
+  vk__transferUnlock(native);
 
   return GPU_OK;
 }
@@ -1835,8 +1998,11 @@ vk_waitCommandQueueIdle(GPUQueue *queue) {
   vk__waitQueueIdle(native);
   if (vk__queueLost(native))
     return GPU_ERROR_DEVICE_LOST;
-  if (native->transfersSinceLarge >= VK_TRANSFER_LARGE_IDLE && queue->_device && queue->_device->_priv)
+  if (native->transfersSinceLarge >= VK_TRANSFER_LARGE_IDLE && queue->_device && queue->_device->_priv) {
+    vk__transferLock(native);
     vk__trimTransferStaging(queue, native, queue->_device->_priv);
+    vk__transferUnlock(native);
+  }
 
   return GPU_OK;
 }
@@ -1859,9 +2025,8 @@ vk_submitTransfer(GPUQueue *queue, bool wait) {
   return vk__flushTransfers(queue, wait);
 }
 
-GPU_HIDE
-void
-vk_abortTransfer(GPUQueue *queue) {
+static void
+vk__abortTransfer(GPUQueue *queue) {
   GPUQueueVk        *native;
   GPUTransferSlotVk *slot;
 
@@ -1879,6 +2044,19 @@ vk_abortTransfer(GPUQueue *queue) {
   slot->uploadUsed       = 0u;
   native->transferOpen   = false;
   native->transferUpload = false;
+}
+
+GPU_HIDE
+void
+vk_abortTransfer(GPUQueue *queue) {
+  GPUQueueVk *native;
+
+  if (!queue || !(native = queue->_priv))
+    return;
+
+  vk__transferLock(native);
+  vk__abortTransfer(queue);
+  vk__transferUnlock(native);
 }
 
 GPU_HIDE

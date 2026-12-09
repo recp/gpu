@@ -130,7 +130,21 @@ dx12_trimResourcePool(GPUDeviceDX12 *deviceDX12, bool keepNewest) {
 GPU_HIDE
 void
 dx12_trimDevice(GPUDevice *__restrict device, GPUTrimFlags flags) {
-  dx12_trimResourcePool(device ? device->_priv : NULL, (flags & GPU_TRIM_ALL) == 0u);
+  GPUDeviceDX12 *deviceDX12;
+  uint32_t       i;
+
+  deviceDX12 = device ? device->_priv : NULL;
+  dx12_trimResourcePool(deviceDX12, (flags & GPU_TRIM_ALL) == 0u);
+
+  /* GPU_TRIM_ALL: the queues' idle staging and idle command buffers' memory too */
+  if (deviceDX12 && (flags & GPU_TRIM_ALL)) {
+    for (i = 0u; i < deviceDX12->nCreatedQueues; i++) {
+      if (!deviceDX12->createdQueues[i])
+        continue;
+      dx12_trimCommandBuffers(deviceDX12->createdQueues[i]);
+      dx12_trimTransfers(deviceDX12->createdQueues[i]);
+    }
+  }
 }
 
 static bool

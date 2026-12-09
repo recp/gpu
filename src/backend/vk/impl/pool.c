@@ -367,7 +367,21 @@ vk_trimResourcePool(GPUDeviceVk *deviceVk, bool keepNewest) {
 GPU_HIDE
 void
 vk_trimDevice(GPUDevice *__restrict device, GPUTrimFlags flags) {
-  vk_trimResourcePool(device ? device->_priv : NULL, (flags & GPU_TRIM_ALL) == 0u);
+  GPUDeviceVk *deviceVk;
+  uint32_t     i;
+
+  deviceVk = device ? device->_priv : NULL;
+  vk_trimResourcePool(deviceVk, (flags & GPU_TRIM_ALL) == 0u);
+
+  /* GPU_TRIM_ALL: the queues' idle staging and idle command buffers' memory too */
+  if (deviceVk && (flags & GPU_TRIM_ALL)) {
+    for (i = 0u; i < deviceVk->nCreatedQueues; i++) {
+      if (!deviceVk->createdQueues[i])
+        continue;
+      vk_trimCommandBuffers(deviceVk->createdQueues[i]);
+      vk_trimTransfers(deviceVk->createdQueues[i]);
+    }
+  }
 }
 
 /* a range of a block of memoryTypeIndex; false: the caller allocates */
