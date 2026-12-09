@@ -40,8 +40,13 @@ enum {
   MT_POOL_PAGE_BUFFERS     = 1,
   MT_POOL_SHARED_TEXTURES  = 2,
   MT_POOL_PRIVATE_TEXTURES = 3,
-  MT_POOL_KINDS            = 4,
-  MT_POOL_MAX_HEAPS        = 16
+  MT_POOL_SMALL_KINDS      = 4,
+  /* over MT_POOL_MAX_RESOURCE: each alone in a heap of about its size (mt_placeLarge) */
+  MT_POOL_LARGE_BUFFERS          = 4,
+  MT_POOL_LARGE_SHARED_TEXTURES  = 5,
+  MT_POOL_LARGE_PRIVATE_TEXTURES = 6,
+  MT_POOL_KINDS                  = 7,
+  MT_POOL_MAX_HEAPS              = 16
 };
 
 /* a kind's first heap, each next one twice the largest it has (up to the
@@ -53,6 +58,8 @@ enum {
 #define MT_POOL_FIRST_HEAP   ((NSUInteger)2u << 20)
 #define MT_POOL_LARGEST_HEAP ((NSUInteger)64u << 20)
 #define MT_POOL_MAX_RESOURCE ((NSUInteger)4u << 20)
+#define MT_POOL_MAX_LARGE    ((NSUInteger)256u << 20) /* larger: an allocation of its own */
+#define MT_POOL_LARGE_GRAIN  ((NSUInteger)1u << 20)   /* a large heap's size: its resource's, rounded up to this */
 
 struct MTResourcePool {
   os_unfair_lock   lock;
@@ -91,10 +98,10 @@ mt_newPoolHeap(GPUDeviceMT *deviceMT, MTLStorageMode storageMode, NSUInteger siz
  * its own heap as before, and the worker's spare is let go */
 static void
 mt_warmResourcePool(GPUDeviceMT *deviceMT, MTResourcePool *pool) {
-  id<MTLHeap> made[MT_POOL_KINDS];
+  id<MTLHeap> made[MT_POOL_KINDS] = {nil};
   uint32_t    kind, kept;
 
-  for (kind = 0u; kind < MT_POOL_KINDS; kind++)
+  for (kind = 0u; kind < MT_POOL_SMALL_KINDS; kind++)
     made[kind] = mt_newPoolHeap(deviceMT,
                                 kind == MT_POOL_PRIVATE_TEXTURES ? MTLStorageModePrivate : MTLStorageModeShared,
                                 pool->first);
@@ -262,6 +269,99 @@ mt_placeIn(id<MTLHeap> heap, MTLTextureDescriptor *desc, NSUInteger length) {
               : (id)[heap newBufferWithLength:length options:heap.resourceOptions];
 }
 
+/* a resource over MT_POOL_MAX_RESOURCE: alone in a heap of about its size, which stays when it goes, for the next one
+ * that fits (half as large again at most, so no more than that lies idle under it). one made again and again (a
+ * layer each pass, say) is then placed in memory already made resident, where a fresh allocation's first residency
+ * maps all of it (~20 us a MB, at the submit). never beside small ones, which would keep it: two
+ * or three large ones in a shared block leave gaps too small for the next (the reason for MT_POOL_MAX_RESOURCE).
+ * empty heaps a new one passes over stay while they come to the largest heap's size, newest first; GPUTrimDevice lets
+ * them go. nil: too large, or no heap (the caller makes it alone) */
+
+static id
+mt_placeLarge(GPUDeviceMT          *deviceMT,
+              uint32_t              kind,
+              MTLStorageMode        storageMode,
+              MTLSizeAndAlign       sizeAndAlign,
+              MTLTextureDescriptor *desc,
+              NSUInteger            length) {
+  MTResourcePool *pool;
+  id<MTLHeap>     heap, gone[MT_POOL_MAX_HEAPS];
+  NSUInteger      need, spare;
+  id              resource;
+  uint32_t        i, kept, goneCount;
+  bool            room;
+
+  pool = deviceMT->resourcePool;
+  need = sizeAndAlign.size;
+  if (need > MT_POOL_MAX_LARGE)
+    return nil;
+
+  resource  = nil;
+  goneCount = 0u;
+  os_unfair_lock_lock(&pool->lock);
+
+  for (i = pool->count[kind]; i > 0u && !resource; i--) {
+    heap = pool->heaps[kind][i - 1u];
+    if (heap.usedSize == 0u && heap.size >= need && heap.size - need <= need / 2u)
+      resource = mt_placeIn(heap, desc, length);
+  }
+
+  if (!resource) {
+    spare = 0u;
+    for (i = pool->count[kind]; i > 0u; i--) {
+      heap = pool->heaps[kind][i - 1u];
+      if (heap.usedSize == 0u && (spare += heap.size) > pool->largest) {
+        gone[goneCount++]         = heap;
+        pool->heaps[kind][i - 1u] = nil;
+      }
+    }
+
+    kept = 0u;
+    for (i = 0u; i < pool->count[kind]; i++) {
+      if (pool->heaps[kind][i])
+        pool->heaps[kind][kept++] = pool->heaps[kind][i];
+    }
+
+    /* full: the oldest empty one makes room */
+    for (i = 0u; kept == MT_POOL_MAX_HEAPS && i < kept; i++) {
+      if (pool->heaps[kind][i].usedSize == 0u) {
+        gone[goneCount++] = pool->heaps[kind][i];
+        memmove(&pool->heaps[kind][i], &pool->heaps[kind][i + 1u], (kept - i - 1u) * sizeof(id<MTLHeap>));
+        kept--;
+      }
+    }
+    pool->count[kind] = kept;
+  }
+
+  os_unfair_lock_unlock(&pool->lock);
+
+  for (i = 0u; i < goneCount; i++)
+    [gone[i] release];
+
+  if (resource)
+    return resource;
+
+  /* made outside the lock: the heap is this resource's alone till it's listed */
+  if (!(heap = mt_newPoolHeap(deviceMT, storageMode, (need + MT_POOL_LARGE_GRAIN - 1u) & ~(MT_POOL_LARGE_GRAIN - 1u))))
+    return nil;
+
+  if (!(resource = mt_placeIn(heap, desc, length))) {
+    [heap release];
+    return nil;
+  }
+
+  os_unfair_lock_lock(&pool->lock);
+  if ((room = pool->count[kind] < MT_POOL_MAX_HEAPS))
+    pool->heaps[kind][pool->count[kind]++] = heap;
+  os_unfair_lock_unlock(&pool->lock);
+
+  /* no room: the resource keeps its heap, which goes with it */
+  if (!room)
+    [heap release];
+
+  return resource;
+}
+
 /* newest heaps first: they are the largest */
 
 static id
@@ -278,8 +378,15 @@ mt_placeResource(GPUDeviceMT          *deviceMT,
   uint32_t           i;
 
   pool = deviceMT->resourcePool;
-  if (!pool || !sizeAndAlign.size || sizeAndAlign.size > MT_POOL_MAX_RESOURCE)
+  if (!pool || !sizeAndAlign.size)
     return nil;
+
+  if (sizeAndAlign.size > MT_POOL_MAX_RESOURCE)
+    return mt_placeLarge(deviceMT,
+                         kind == MT_POOL_SHARED_TEXTURES    ? MT_POOL_LARGE_SHARED_TEXTURES
+                         : kind == MT_POOL_PRIVATE_TEXTURES ? MT_POOL_LARGE_PRIVATE_TEXTURES
+                                                            : MT_POOL_LARGE_BUFFERS,
+                         storageMode, sizeAndAlign, desc, length);
 
   resource = nil;
   os_unfair_lock_lock(&pool->lock);
@@ -361,7 +468,7 @@ mt_poolBuffer(GPUDeviceMT *deviceMT, NSUInteger length) {
   NSUInteger      page;
   uint32_t        kind;
 
-  if (!deviceMT || !deviceMT->resourcePool || !length || length > MT_POOL_MAX_RESOURCE)
+  if (!deviceMT || !deviceMT->resourcePool || !length || length > MT_POOL_MAX_LARGE)
     return nil;
 
   page = (NSUInteger)vm_page_size;
