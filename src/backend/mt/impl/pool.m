@@ -30,7 +30,9 @@
 
 #include "../common.h"
 
+#import <objc/runtime.h>
 #include <mach/vm_page_size.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -48,7 +50,8 @@ enum {
   MT_POOL_LARGE_SHARED_TEXTURES  = 5,
   MT_POOL_LARGE_PRIVATE_TEXTURES = 6,
   MT_POOL_KINDS                  = 7,
-  MT_POOL_MAX_HEAPS              = 16
+  MT_POOL_MAX_HEAPS              = 16,
+  MT_POOL_MAX_DRAINING           = (MT_POOL_KINDS - MT_POOL_SMALL_KINDS) * MT_POOL_MAX_HEAPS
 };
 
 /* a kind's first heap, each next one twice the largest it has (up to the
@@ -64,14 +67,27 @@ enum {
 #define MT_POOL_LARGE_GRAIN  ((NSUInteger)1u << 20)   /* a large heap's size: its resource's, rounded up to this */
 
 struct MTResourcePool {
-  os_unfair_lock   lock;
-  id<MTLHeap>      heaps[MT_POOL_KINDS][MT_POOL_MAX_HEAPS];
-  NSUInteger       first, largest; /* heap sizes: a kind's first, the most one grows to */
-  uint32_t         count[MT_POOL_KINDS];
-  dispatch_group_t warming;     /* the first heaps, made on a worker */
-  id               resident;    /* MTLResidencySet (Metal 4): every heap, on every queue */
-  os_unfair_lock   residentLock; /* its changes and commits, apart from placing */
+  os_unfair_lock    lock;
+  id<MTLHeap>       heaps[MT_POOL_KINDS][MT_POOL_MAX_HEAPS];
+  id<MTLHeap>       draining[MT_POOL_MAX_DRAINING]; /* large heaps a full trim found in use: go with their resource */
+  NSUInteger        first, largest; /* heap sizes: a kind's first, the most one grows to */
+  uint32_t          count[MT_POOL_KINDS];
+  uint32_t          drainingCount;
+  atomic_uint       refs;          /* the device's, and one a large resource alive (its MTPoolLargeGone) */
+  dispatch_group_t  warming;       /* the first heaps, made on a worker */
+  id                resident;      /* MTLResidencySet (Metal 4): every heap, on every queue; nil once the device went */
+  os_unfair_lock    residentLock;  /* its changes and commits, apart from placing */
 };
+
+static void
+mt__poolUnref(MTResourcePool *pool) {
+  if (atomic_fetch_sub_explicit(&pool->refs, 1u, memory_order_acq_rel) != 1u)
+    return;
+
+  if (pool->warming)
+    dispatch_release(pool->warming);
+  free(pool);
+}
 
 static id<MTLHeap>
 mt_newPoolHeap(GPUDeviceMT *deviceMT, MTLStorageMode storageMode, NSUInteger size) {
@@ -102,18 +118,21 @@ static void
 mt__poolResidency(MTResourcePool *pool, id<MTLHeap> const *added, uint32_t addCount, id<MTLHeap> const *removed,
                   uint32_t removeCount) {
 #if MT_HAS_METAL4
-  uint32_t i;
+  id<MTLResidencySet> set;
+  uint32_t            i;
 
-  if (!pool->resident || !(addCount + removeCount))
+  if (!(addCount + removeCount))
     return;
 
   if (@available(macOS 15.0, iOS 18.0, *)) {
     os_unfair_lock_lock(&pool->residentLock);
-    for (i = 0u; i < removeCount; i++)
-      [(id<MTLResidencySet>)pool->resident removeAllocation:removed[i]];
-    for (i = 0u; i < addCount; i++)
-      [(id<MTLResidencySet>)pool->resident addAllocation:added[i]];
-    [(id<MTLResidencySet>)pool->resident commit];
+    if ((set = pool->resident)) {
+      for (i = 0u; i < removeCount; i++)
+        [set removeAllocation:removed[i]];
+      for (i = 0u; i < addCount; i++)
+        [set addAllocation:added[i]];
+      [set commit];
+    }
     os_unfair_lock_unlock(&pool->residentLock);
   }
 #else
@@ -208,6 +227,7 @@ mt_initResourcePool(GPUDeviceMT *deviceMT) {
   pool->largest = mt_poolSize("GPU_POOL_LARGEST_KB", MT_POOL_LARGEST_HEAP);
   if (pool->largest < pool->first)
     pool->largest = pool->first;
+  atomic_init(&pool->refs, 1u);
 
   deviceMT->resourcePool = pool;
 
@@ -234,47 +254,82 @@ mt_initResourcePool(GPUDeviceMT *deviceMT) {
   }
 }
 
+/* resources still alive keep their heap; the pool itself stays till the last
+ * large one goes (its MTPoolLargeGone), holding nothing then */
 GPU_HIDE
 void
 mt_destroyResourcePool(GPUDeviceMT *deviceMT) {
   MTResourcePool *pool;
-  uint32_t        kind, i;
+  id<MTLHeap>     heaps[MT_POOL_KINDS * MT_POOL_MAX_HEAPS + MT_POOL_MAX_DRAINING];
+  id              set;
+  uint32_t        kind, i, count;
 
   if (!deviceMT || !(pool = deviceMT->resourcePool))
     return;
 
-  if (pool->warming) {
+  if (pool->warming)
     dispatch_group_wait(pool->warming, DISPATCH_TIME_FOREVER);
-    dispatch_release(pool->warming);
-  }
 
-  /* resources still alive keep their heap */
+  count = 0u;
+  os_unfair_lock_lock(&pool->lock);
   for (kind = 0u; kind < MT_POOL_KINDS; kind++) {
     for (i = 0u; i < pool->count[kind]; i++)
-      [pool->heaps[kind][i] release];
+      heaps[count++] = pool->heaps[kind][i];
+    pool->count[kind] = 0u;
   }
+  for (i = 0u; i < pool->drainingCount; i++)
+    heaps[count++] = pool->draining[i];
+  pool->drainingCount = 0u;
+  os_unfair_lock_unlock(&pool->lock);
 
-  [pool->resident release];
-  free(pool);
+  for (i = 0u; i < count; i++)
+    [heaps[i] release];
+
+  /* under its lock: a large resource going on another thread meanwhile may be taking a heap out of it */
+  os_unfair_lock_lock(&pool->residentLock);
+  set            = pool->resident;
+  pool->resident = nil;
+  os_unfair_lock_unlock(&pool->residentLock);
+  [set release];
+
   deviceMT->resourcePool = NULL;
+  mt__poolUnref(pool);
+}
+
+/* draining heaps whose resource went, out of the pool: under its lock */
+static uint32_t
+mt__poolDrained(MTResourcePool *pool, id<MTLHeap> *gone) {
+  uint32_t i, kept, goneCount;
+
+  for (i = kept = goneCount = 0u; i < pool->drainingCount; i++) {
+    if (pool->draining[i].usedSize == 0u)
+      gone[goneCount++] = pool->draining[i];
+    else
+      pool->draining[kept++] = pool->draining[i];
+  }
+  pool->drainingCount = kept;
+
+  return goneCount;
 }
 
 /* heaps nothing lives in, but the newest of each kind where keepNewest: a large kind's only up to the largest heap's
- * size (one past it, an image's say, waits for nothing like it) */
+ * size (one past it, an image's say, waits for nothing like it). without keepNewest (GPU_TRIM_ALL), a large heap
+ * still in use (its resource destroyed after this, or work in flight holding it) is draining: resident till its
+ * resource goes, then let go (MTPoolLargeGone) rather than kept empty for a next one that may never come */
 
 GPU_HIDE
 void
 mt_trimResourcePool(GPUDeviceMT *deviceMT, bool keepNewest) {
   MTResourcePool *pool;
-  id<MTLHeap>     gone[MT_POOL_KINDS * MT_POOL_MAX_HEAPS];
+  id<MTLHeap>     gone[MT_POOL_KINDS * MT_POOL_MAX_HEAPS + MT_POOL_MAX_DRAINING];
   uint32_t        kind, i, kept, goneCount;
   bool            newest;
 
   if (!deviceMT || !(pool = deviceMT->resourcePool))
     return;
 
-  goneCount = 0u;
   os_unfair_lock_lock(&pool->lock);
+  goneCount = mt__poolDrained(pool, gone);
   for (kind = 0u; kind < MT_POOL_KINDS; kind++) {
     kept = 0u;
     for (i = 0u; i < pool->count[kind]; i++) {
@@ -282,6 +337,10 @@ mt_trimResourcePool(GPUDeviceMT *deviceMT, bool keepNewest) {
                && (kind < MT_POOL_SMALL_KINDS || pool->heaps[kind][i].size <= pool->largest);
       if (!newest && pool->heaps[kind][i].usedSize == 0u) {
         gone[goneCount++] = pool->heaps[kind][i];
+        continue;
+      }
+      if (!keepNewest && kind >= MT_POOL_SMALL_KINDS && pool->drainingCount < MT_POOL_MAX_DRAINING) {
+        pool->draining[pool->drainingCount++] = pool->heaps[kind][i];
         continue;
       }
       pool->heaps[kind][kept++] = pool->heaps[kind][i];
@@ -296,7 +355,8 @@ mt_trimResourcePool(GPUDeviceMT *deviceMT, bool keepNewest) {
 }
 
 /* GPUTrimDevice: a heap's usedSize counts its resources still alive, those work given to a queue holds too.
- * GPU_TRIM_ALL: the queues' idle staging and idle command buffers' memory too */
+ * GPU_TRIM_ALL: the queues' idle staging and idle command buffers' memory too, first (none of it is pooled here, but
+ * the pool then sees what they let go of, as on the other backends) */
 GPU_HIDE
 void
 mt_trimDevice(GPUDevice *__restrict device, GPUTrimFlags flags) {
@@ -304,7 +364,6 @@ mt_trimDevice(GPUDevice *__restrict device, GPUTrimFlags flags) {
   uint32_t     i;
 
   deviceMT = device ? device->_priv : NULL;
-  mt_trimResourcePool(deviceMT, (flags & GPU_TRIM_ALL) == 0u);
 
   if (deviceMT && (flags & GPU_TRIM_ALL)) {
     for (i = 0u; i < deviceMT->nCreatedQueues; i++) {
@@ -314,6 +373,53 @@ mt_trimDevice(GPUDevice *__restrict device, GPUTrimFlags flags) {
       mt_trimTransfers(deviceMT->createdQueues[i]);
     }
   }
+
+  mt_trimResourcePool(deviceMT, (flags & GPU_TRIM_ALL) == 0u);
+}
+
+/* on every large pooled resource (its heap is the resource's alone): told when the last reference to it goes, which
+ * may be a command buffer's, a view's or Metal's own, on any thread. a draining heap is let go then; one in the pool's
+ * lists stays, kept for the next that fits. Holds the pool (a destroyed device's included) till then */
+@interface MTPoolLargeGone : NSObject {
+@public
+  MTResourcePool *owner;
+}
+@end
+
+@implementation MTPoolLargeGone
+- (void)dealloc {
+  MTResourcePool *pool;
+  id<MTLHeap>     gone[MT_POOL_MAX_DRAINING];
+  uint32_t        goneCount, i;
+
+  /* under the lock, so a trim draining the heap meanwhile either sees it empty or is seen here */
+  pool = owner;
+  os_unfair_lock_lock(&pool->lock);
+  goneCount = pool->drainingCount ? mt__poolDrained(pool, gone) : 0u;
+  os_unfair_lock_unlock(&pool->lock);
+
+  mt__poolResidency(pool, NULL, 0u, gone, goneCount);
+  for (i = 0u; i < goneCount; i++)
+    [gone[i] release];
+
+  mt__poolUnref(pool);
+  [super dealloc];
+}
+@end
+
+static char mt_poolLargeKey;
+
+static void
+mt__watchLarge(MTResourcePool *pool, id resource) {
+  MTPoolLargeGone *watch;
+
+  if (!resource || !(watch = [MTPoolLargeGone new]))
+    return;
+
+  atomic_fetch_add_explicit(&pool->refs, 1u, memory_order_relaxed);
+  watch->owner = pool;
+  objc_setAssociatedObject(resource, &mt_poolLargeKey, watch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  [watch release];
 }
 
 static id
@@ -392,8 +498,10 @@ mt_placeLarge(GPUDeviceMT          *deviceMT,
   for (i = 0u; i < goneCount; i++)
     [gone[i] release];
 
-  if (resource)
+  if (resource) {
+    mt__watchLarge(pool, resource);
     return resource;
+  }
 
   /* made outside the lock: the heap is this resource's alone till it's listed */
   if (!(heap = mt_newPoolHeap(deviceMT, storageMode, (need + MT_POOL_LARGE_GRAIN - 1u) & ~(MT_POOL_LARGE_GRAIN - 1u))))
@@ -416,6 +524,8 @@ mt_placeLarge(GPUDeviceMT          *deviceMT,
   if (!room) {
     mt__poolResidency(pool, NULL, 0u, &heap, 1u);
     [heap release];
+  } else {
+    mt__watchLarge(pool, resource);
   }
 
   return resource;
@@ -477,7 +587,7 @@ mt_placeResource(GPUDeviceMT          *deviceMT,
     heap = mt_newPoolHeap(deviceMT, storageMode, size);
 
     if (heap) {
-      mt__poolResidency(pool, &heap, 1u, NULL, 0u); /* resident before it's listed */
+      mt__poolResidency(pool, &heap, 1u, NULL, 0u); /* in the set before it's listed */
       pool->heaps[kind][pool->count[kind]++] = heap;
       resource = mt_placeIn(heap, desc, length);
     }
@@ -620,6 +730,8 @@ mt_poolHolds(GPUDeviceMT *deviceMT, id heap) {
     for (i = 0u; i < pool->count[kind] && !holds; i++)
       holds = pool->heaps[kind][i] == heap;
   }
+  for (i = 0u; i < pool->drainingCount && !holds; i++)
+    holds = pool->draining[i] == heap;
   os_unfair_lock_unlock(&pool->lock);
 
   return holds;
