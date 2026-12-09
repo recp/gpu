@@ -47,6 +47,7 @@ typedef struct Resources {
 
 static ReleaseState kCompleted;
 static ReleaseState kDiscarded;
+static ReleaseState kTrimmed;
 static char         kReleaseKey;
 
 @implementation ReleaseObserver
@@ -394,6 +395,89 @@ cleanup:
   return correct && released;
 }
 
+static GPUTexture*
+float_texture(GPUDevice *device, uint32_t width, uint32_t height) {
+  GPUTextureCreateInfo info    = {0};
+  GPUTexture          *texture = NULL;
+
+  info.dimension     = GPU_TEXTURE_DIMENSION_2D;
+  info.format        = GPU_FORMAT_RGBA32_FLOAT;
+  info.width         = width;
+  info.height        = height;
+  info.depthOrLayers = info.mipLevelCount = info.sampleCount = 1u;
+  info.usage         = GPU_TEXTURE_USAGE_STORAGE | GPU_TEXTURE_USAGE_SAMPLED;
+  return GPUCreateTexture(device, &info, &texture) == GPU_OK ? texture : NULL;
+}
+
+static GPUBuffer*
+shared_buffer(GPUDevice *device, uint64_t bytes) {
+  GPUBufferCreateInfo info   = {0};
+  GPUBuffer          *buffer = NULL;
+
+  info.sizeBytes = bytes;
+  info.usage     = GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST;
+  return GPUCreateBuffer(device, &info, &buffer) == GPU_OK ? buffer : NULL;
+}
+
+/* pooled devices: a resource over the small ones' limit alone in a heap of about its size, the heap taken again by
+ * the next of that size once it's gone, never by one much smaller nor by a small one, and let go by a trim */
+static bool
+check_large(GPUDevice *device) {
+  GPUTexture    *large = NULL, *again = NULL, *smaller = NULL, *small = NULL;
+  GPUBuffer     *buffer = NULL, *bufferAgain = NULL;
+  id<MTLHeap>    heap, bufferHeap;
+  bool           correct = false, released;
+
+  if (!((GPUDeviceMT *)device->_priv)->resourcePool) {
+    printf("residency: large pooled skipped (no pool)\n");
+    return true;
+  }
+
+  @autoreleasepool {
+    /* 16 MB, then the same again */
+    if (!(large = float_texture(device, 1024u, 1024u)) || !(heap = owned_texture(large).heap)
+        || heap.size < (16u << 20) || heap.size > (17u << 20))
+      goto cleanup;
+    observe_release(heap, &kTrimmed);
+    GPUDestroyTexture(large);
+    large = NULL;
+    if (!(again = float_texture(device, 1024u, 1024u)) || owned_texture(again).heap != heap)
+      goto cleanup;
+    GPUDestroyTexture(again);
+    again = NULL;
+
+    /* 5 MB: not in the 16 MB heap; a small one never in a large heap */
+    if (!(smaller = float_texture(device, 1024u, 320u)) || owned_texture(smaller).heap == heap
+        || !(small = float_texture(device, 64u, 64u)) || owned_texture(small).heap == heap
+        || owned_texture(small).heap == owned_texture(smaller).heap)
+      goto cleanup;
+
+    /* a large buffer: its heap taken again too */
+    if (!(buffer = shared_buffer(device, 8u << 20)) || !(bufferHeap = ((id<MTLBuffer>)buffer->_priv).heap))
+      goto cleanup;
+    GPUDestroyBuffer(buffer);
+    buffer = NULL;
+    if (!(bufferAgain = shared_buffer(device, 8u << 20)) || ((id<MTLBuffer>)bufferAgain->_priv).heap != bufferHeap)
+      goto cleanup;
+
+    correct = true;
+
+cleanup:
+    GPUDestroyTexture(large);
+    GPUDestroyTexture(again);
+    GPUDestroyTexture(smaller);
+    GPUDestroyTexture(small);
+    GPUDestroyBuffer(buffer);
+    GPUDestroyBuffer(bufferAgain);
+    GPUTrimDevice(device, GPU_TRIM_ALL);
+  }
+
+  released = wait_releases(&kTrimmed, 1u);
+  printf("residency: large pooled result=%s (heap let go by a trim: %s)\n", correct && released ? "pass" : "fail",
+         released ? "yes" : "no");
+  return correct && released;
+}
+
 int
 main(void) {
   GPUAdapterProperties properties = {0};
@@ -404,13 +488,15 @@ main(void) {
   const char          *requested;
   GPUResult            result;
   int                  status = 1;
-  bool                 empty, completed, discarded;
+  bool                 empty, completed, discarded, large;
 
   requested = getenv("GPU_METAL_MODE");
   atomic_init(&kCompleted.count, 0u);
   atomic_init(&kDiscarded.count, 0u);
+  atomic_init(&kTrimmed.count, 0u);
   kCompleted.signal = dispatch_semaphore_create(0);
   kDiscarded.signal = dispatch_semaphore_create(0);
+  kTrimmed.signal   = dispatch_semaphore_create(0);
   @autoreleasepool {
     if (GPUCreateInstance(NULL, &instance) != GPU_OK)
       goto cleanup;
@@ -444,7 +530,8 @@ main(void) {
     empty     = check_empty(device);
     completed = check_completed(device);
     discarded = check_discarded(device);
-    status = empty && completed && discarded ? 0 : 1;
+    large     = check_large(device);
+    status = empty && completed && discarded && large ? 0 : 1;
 
 cleanup:
     GPUDestroyDevice(device);
@@ -452,5 +539,6 @@ cleanup:
   }
   dispatch_release(kCompleted.signal);
   dispatch_release(kDiscarded.signal);
+  dispatch_release(kTrimmed.signal);
   return status;
 }

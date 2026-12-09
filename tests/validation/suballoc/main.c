@@ -199,6 +199,72 @@ check_warm(const GPUSubAllocatorInfo *info) {
   return 1;
 }
 
+/* over maxResourceSize: alone in a block of about its size, taken again by the next of its key that fits and not by
+ * one much smaller, another key or a small one; empties passed over kept to the largest block's size; trims */
+static int
+check_large(const GPUSubAllocatorInfo *base) {
+  GPUSubAllocatorInfo info = *base;
+  GPUSubAllocator     alloc;
+  GPUSubAllocation    a, b, c, small;
+  uint64_t            mb = 1u << 20;
+  uint32_t            made, gone, i, large;
+
+  info.maxLargeSize = 64u * mb;
+  if (!gpuSubInit(&alloc, &info))
+    return 1;
+  made = blocksMade;
+  gone = blocksGone;
+
+  if (gpuSubAllocate(&alloc, 0u, 65u * mb, 256u, &a) || a.block)
+    return fprintf(stderr, "suballoc: over maxLargeSize placed\n"), 1;
+
+  if (!gpuSubAllocate(&alloc, 0u, 3u * mb - 5u, 4096u, &a) || !a.block->large || a.offset || a.block->size != 3u * mb)
+    return fprintf(stderr, "suballoc: a large one not alone in a block of its size\n"), 1;
+  gpuSubFree(&alloc, &a);
+  if (!gpuSubAllocate(&alloc, 0u, 5u * mb / 2u, 256u, &b) || b.block != a.block
+      || !gpuSubAllocate(&alloc, 0u, 3u * mb, 256u, &c) || c.block == a.block)
+    return fprintf(stderr, "suballoc: a kept large block not taken again, or taken twice\n"), 1;
+  gpuSubFree(&alloc, &b);
+  gpuSubFree(&alloc, &c);
+  if (!gpuSubAllocate(&alloc, 1u, 3u * mb, 256u, &b) || b.block == a.block || b.block == c.block
+      || !gpuSubAllocate(&alloc, 0u, 4096u, 256u, &small) || small.block->large
+      || !gpuSubAllocate(&alloc, 0u, mb + 1u, 256u, &c) || c.block == a.block)
+    return fprintf(stderr, "suballoc: a large block taken by another key, a small one, or one much smaller\n"), 1;
+  gpuSubFree(&alloc, &b);
+  gpuSubFree(&alloc, &c);
+  gpuSubFree(&alloc, &small);
+
+  /* key 0's empties, oldest first: 3, 3 and 2 MB, all kept past a 6 MB one (8 MB); past a 7 MB one, the 6 and 2 MB
+   * ones only */
+  if (!gpuSubAllocate(&alloc, 0u, 6u * mb, 256u, &a) || blocksGone != gone)
+    return fprintf(stderr, "suballoc: an empty large block let go within the spare\n"), 1;
+  gpuSubFree(&alloc, &a);
+  if (!gpuSubAllocate(&alloc, 0u, 7u * mb, 256u, &a))
+    return 1;
+  large = 0u;
+  for (i = 0u; i < alloc.blockCount; i++)
+    large += alloc.blocks[i]->large && alloc.blocks[i]->key == 0u;
+  if (large != 3u || blocksGone - gone != 2u)
+    return fprintf(stderr, "suballoc: %u large blocks of key 0 (%u gone), not 3 (2)\n", large, blocksGone - gone), 1;
+  gpuSubFree(&alloc, &a);
+
+  gpuSubTrim(&alloc, true);
+  large = 0u;
+  for (i = 0u; i < alloc.blockCount; i++)
+    large += alloc.blocks[i]->large;
+  if (large != 2u)
+    return fprintf(stderr, "suballoc: trimming kept %u large blocks, not one a key\n", large), 1;
+  gpuSubTrim(&alloc, false);
+  if (alloc.blockCount)
+    return fprintf(stderr, "suballoc: trimming all kept %u blocks\n", alloc.blockCount), 1;
+
+  gpuSubDestroy(&alloc);
+  if (blocksMade - made != blocksGone - gone)
+    return fprintf(stderr, "suballoc: large blocks made %u, gone %u\n", blocksMade - made, blocksGone - gone), 1;
+  printf("suballoc: large ones kept and taken again (%u blocks)\n", blocksMade - made);
+  return 0;
+}
+
 int
 main(void) {
   GPUSubAllocatorInfo info = {0};
@@ -294,7 +360,7 @@ main(void) {
   }
 
   gpuSubDestroy(&alloc);
-  if (!check_warm(&info))
+  if (!check_warm(&info) || check_large(&info))
     return 1;
   if (blocksGone != blocksMade)
     return fprintf(stderr, "suballoc: %u blocks made, %u gone\n", blocksMade, blocksGone), 1;
