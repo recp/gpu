@@ -22,6 +22,7 @@
 #include "api/descr/descriptor_internal.h"
 #include "api/device_internal.h"
 #include "api/instance_internal.h"
+#include "api/suballoc_internal.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -1568,6 +1569,91 @@ cleanup:
   return ok;
 }
 
+/* the pool's blocks: large ones (one resource over the small ones' limit each) or the rest; empty: those nothing
+ * lives in */
+static uint32_t
+pool_blocks(const GPUSubAllocator *pool, bool large, uint32_t *empty) {
+  uint32_t i, n;
+
+  for (i = n = 0u; i < pool->blockCount; i++) {
+    if (pool->blocks[i]->large != large)
+      continue;
+    n++;
+    if (empty && !pool->blocks[i]->used)
+      (*empty)++;
+  }
+  return n;
+}
+
+/* a full trim with a large pooled buffer alive: its block stays while it lives and goes with it (once the GPU is
+ * done), not kept empty for a next one that may never come; one made after the trim is kept as before. staging the
+ * queues give back at a full trim leaves no block empty: they are trimmed before the pool */
+static int
+large_blocks_trimmed(GPUDevice *device,
+                     GPUQueue  *queue,
+                     GPUFence  *fence) {
+  GPUBufferCreateInfo info = {0};
+  GPUSubAllocator    *pool;
+  GPUBuffer          *buffer;
+  uint8_t            *bytes;
+  uint32_t            large, empty, copied, i;
+  int                 ok;
+
+  pool   = ((GPUDeviceVk *)device->_priv)->resourcePool;
+  buffer = NULL;
+  if (!pool)
+    return 1;
+
+  if (!(bytes = malloc(2u << 20)))
+    return 0;
+
+  memset(bytes, 3, 2u << 20);
+  info.chain.sType      = GPU_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  info.chain.structSize = sizeof(info);
+  info.label            = "vulkan-large-trimmed";
+  info.sizeBytes        = 16u << 20;
+  info.usage            = GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST;
+
+  ok = wait_queue(queue, fence);
+  GPUTrimDevice(device, GPU_TRIM_ALL);
+  large  = pool_blocks(pool, true, NULL);
+  copied = 0u;
+
+  /* through staging, which the queue keeps till the trim */
+  ok = ok && GPUCreateBuffer(device, &info, &buffer) == GPU_OK && buffer
+       && pool_blocks(pool, true, NULL) == large + 1u
+       && open_transfer_batch(queue, buffer)
+       && GPUQueueWriteBuffer(queue, buffer, 0u, bytes, 2u << 20) == GPU_OK
+       && GPUQueueReadBuffer(queue, buffer, (1u << 20) - 2u, &copied, sizeof(copied)) == GPU_OK
+       && copied == 0x03030303u && wait_queue(queue, fence);
+  free(bytes);
+
+  empty = 0u;
+  GPUTrimDevice(device, GPU_TRIM_ALL);
+  ok = ok && pool_blocks(pool, true, &empty) == large + 1u;
+  pool_blocks(pool, false, &empty);
+  if (ok && empty) {
+    fprintf(stderr, "vulkan: %u pool blocks left empty by a full trim\n", empty);
+    ok = 0;
+  }
+
+  GPUDestroyBuffer(buffer);
+  buffer = NULL;
+  for (i = 0u; ok && i < 4u && pool_blocks(pool, true, NULL) > large; i++)
+    ok = wait_queue(queue, fence);
+  if (ok && pool_blocks(pool, true, NULL) != large) {
+    fprintf(stderr, "vulkan: a large block alive at a full trim kept after its buffer went\n");
+    ok = 0;
+  }
+
+  /* made after the trim: kept when it goes */
+  ok = ok && GPUCreateBuffer(device, &info, &buffer) == GPU_OK && buffer;
+  GPUDestroyBuffer(buffer);
+  ok = ok && wait_queue(queue, fence) && wait_queue(queue, fence) && pool_blocks(pool, true, NULL) == large + 1u;
+  GPUTrimDevice(device, GPU_TRIM_ALL);
+  return ok && pool_blocks(pool, true, NULL) == large;
+}
+
 /* objects destroyed while the queue still uses them: a buffer and a texture
  * written by the queue whose transfer batch keeps recording, and a buffer a
  * command buffer in flight reads. Each goes once the work given before its
@@ -2050,6 +2136,8 @@ main(void) {
                texture_uploads_reuse(device, graphics, fence));
   VULKAN_CHECK("large staging goes back",
                large_staging_goes_back(device, graphics, fence));
+  VULKAN_CHECK("large blocks trimmed",
+               large_blocks_trimmed(device, graphics, fence));
   VULKAN_CHECK("destroy while in use",
                destroy_while_in_use(device, graphics, fence));
   VULKAN_CHECK("bindings destroyed while in use",
