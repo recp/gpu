@@ -26,7 +26,10 @@
  * it. every heap is resident from its making till it goes, through one set
  * on every queue (mt_poolResidencySet): in a command buffer's own set, which
  * is emptied once the GPU is done with it, a heap was made resident again at
- * each commit. GPU_RESOURCE_POOL=0 turns the pool off. */
+ * each commit. a new heap joins the set at once, but the commit that maps it
+ * (~20 us a MB) runs on a worker, off the thread making the resource; work
+ * committed after it commits it first only if the worker hasn't yet
+ * (mt_poolResident). GPU_RESOURCE_POOL=0 turns the pool off. */
 
 #include "../common.h"
 
@@ -74,9 +77,12 @@ struct MTResourcePool {
   uint32_t          count[MT_POOL_KINDS];
   uint32_t          drainingCount;
   atomic_uint       refs;          /* the device's, and one a large resource alive (its MTPoolLargeGone) */
-  dispatch_group_t  warming;       /* the first heaps, made on a worker */
+  dispatch_group_t  workers;       /* the first heaps made, residency committed: on workers */
   id                resident;      /* MTLResidencySet (Metal 4): every heap, on every queue; nil once the device went */
   os_unfair_lock    residentLock;  /* its changes and commits, apart from placing */
+  _Atomic(uint64_t) residentAsked; /* heaps added to it, counted; those committed (mt__poolCommit) */
+  _Atomic(uint64_t) residentDone;
+  bool              residentWorker; /* new heaps committed on a worker; GPU_POOL_RESIDENT_WORKER=0: by their first use */
 };
 
 static void
@@ -84,8 +90,8 @@ mt__poolUnref(MTResourcePool *pool) {
   if (atomic_fetch_sub_explicit(&pool->refs, 1u, memory_order_acq_rel) != 1u)
     return;
 
-  if (pool->warming)
-    dispatch_release(pool->warming);
+  if (pool->workers)
+    dispatch_release(pool->workers);
   free(pool);
 }
 
@@ -111,29 +117,73 @@ mt_newPoolHeap(GPUDeviceMT *deviceMT, MTLStorageMode storageMode, NSUInteger siz
   return heap;
 }
 
-/* heaps into and out of the queues' set, then its commit (a heap's first
- * residency maps all of it): before a heap's resources are handed out, after
- * the last of them went (usedSize 0), so no work using it is in flight */
+/* the set's changes up to ticket committed, here unless done already (a
+ * worker's, or work's that used the heap first) */
+static void
+mt__poolCommit(MTResourcePool *pool, uint64_t ticket) {
+#if MT_HAS_METAL4
+  uint64_t asked;
+
+  if (atomic_load_explicit(&pool->residentDone, memory_order_acquire) >= ticket)
+    return;
+
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    os_unfair_lock_lock(&pool->residentLock);
+    if (pool->resident && atomic_load_explicit(&pool->residentDone, memory_order_relaxed) < ticket) {
+      asked = atomic_load_explicit(&pool->residentAsked, memory_order_relaxed);
+      [(id<MTLResidencySet>)pool->resident commit];
+      atomic_store_explicit(&pool->residentDone, asked, memory_order_release);
+    }
+    os_unfair_lock_unlock(&pool->residentLock);
+  }
+#else
+  GPU__UNUSED(pool);
+  GPU__UNUSED(ticket);
+#endif
+}
+
+/* heaps into and out of the queues' set: before a heap's resources are handed
+ * out, after the last of them went (usedSize 0), so no work using it is in
+ * flight. a removal is committed at once (nothing to map); an addition only
+ * listed, its commit (which maps the heap) on a worker unless now */
 static void
 mt__poolResidency(MTResourcePool *pool, id<MTLHeap> const *added, uint32_t addCount, id<MTLHeap> const *removed,
-                  uint32_t removeCount) {
+                  uint32_t removeCount, bool now) {
 #if MT_HAS_METAL4
   id<MTLResidencySet> set;
+  uint64_t            ticket;
   uint32_t            i;
+  bool                later;
 
   if (!(addCount + removeCount))
     return;
 
   if (@available(macOS 15.0, iOS 18.0, *)) {
+    later  = false;
+    ticket = 0u;
     os_unfair_lock_lock(&pool->residentLock);
     if ((set = pool->resident)) {
       for (i = 0u; i < removeCount; i++)
         [set removeAllocation:removed[i]];
       for (i = 0u; i < addCount; i++)
         [set addAllocation:added[i]];
-      [set commit];
+      ticket = atomic_load_explicit(&pool->residentAsked, memory_order_relaxed) + (addCount ? 1u : 0u);
+      atomic_store_explicit(&pool->residentAsked, ticket, memory_order_release);
+      if (now || removeCount) {
+        [set commit];
+        atomic_store_explicit(&pool->residentDone, ticket, memory_order_release);
+      } else {
+        later = pool->residentWorker;
+      }
     }
     os_unfair_lock_unlock(&pool->residentLock);
+
+    /* the pool outlives it: destroying it waits for its workers */
+    if (later) {
+      dispatch_group_async(pool->workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        mt__poolCommit(pool, ticket);
+      });
+    }
   }
 #else
   GPU__UNUSED(pool);
@@ -141,6 +191,7 @@ mt__poolResidency(MTResourcePool *pool, id<MTLHeap> const *added, uint32_t addCo
   GPU__UNUSED(addCount);
   GPU__UNUSED(removed);
   GPU__UNUSED(removeCount);
+  GPU__UNUSED(now);
 #endif
 }
 
@@ -164,7 +215,7 @@ mt_warmResourcePool(GPUDeviceMT *deviceMT, MTResourcePool *pool) {
     if (made[kind])
       all[count++] = made[kind];
   }
-  mt__poolResidency(pool, all, count, NULL, 0u);
+  mt__poolResidency(pool, all, count, NULL, 0u, true);
 
   kept = spares = 0u;
   os_unfair_lock_lock(&pool->lock);
@@ -180,7 +231,7 @@ mt_warmResourcePool(GPUDeviceMT *deviceMT, MTResourcePool *pool) {
   }
   os_unfair_lock_unlock(&pool->lock);
 
-  mt__poolResidency(pool, NULL, 0u, all, spares);
+  mt__poolResidency(pool, NULL, 0u, all, spares, true);
   for (kind = 0u; kind < spares; kind++)
     [all[kind] release];
 
@@ -228,6 +279,12 @@ mt_initResourcePool(GPUDeviceMT *deviceMT) {
   if (pool->largest < pool->first)
     pool->largest = pool->first;
   atomic_init(&pool->refs, 1u);
+  atomic_init(&pool->residentAsked, 0u);
+  atomic_init(&pool->residentDone, 0u);
+
+  /* GPU_POOL_RESIDENT_WORKER=0 (measuring): a new heap's commit left to the first work using it */
+  pool->workers        = dispatch_group_create();
+  pool->residentWorker = pool->workers && !((env = getenv("GPU_POOL_RESIDENT_WORKER")) && strcmp(env, "0") == 0);
 
   deviceMT->resourcePool = pool;
 
@@ -247,8 +304,8 @@ mt_initResourcePool(GPUDeviceMT *deviceMT) {
 #endif
 
   /* the device outlives the worker: destroying the pool waits for it. GPU_POOL_WARM=0 (measuring): none made ahead */
-  if (!((env = getenv("GPU_POOL_WARM")) && strcmp(env, "0") == 0) && (pool->warming = dispatch_group_create())) {
-    dispatch_group_async(pool->warming, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+  if (!((env = getenv("GPU_POOL_WARM")) && strcmp(env, "0") == 0) && pool->workers) {
+    dispatch_group_async(pool->workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       mt_warmResourcePool(deviceMT, pool);
     });
   }
@@ -267,8 +324,8 @@ mt_destroyResourcePool(GPUDeviceMT *deviceMT) {
   if (!deviceMT || !(pool = deviceMT->resourcePool))
     return;
 
-  if (pool->warming)
-    dispatch_group_wait(pool->warming, DISPATCH_TIME_FOREVER);
+  if (pool->workers)
+    dispatch_group_wait(pool->workers, DISPATCH_TIME_FOREVER);
 
   count = 0u;
   os_unfair_lock_lock(&pool->lock);
@@ -349,7 +406,7 @@ mt_trimResourcePool(GPUDeviceMT *deviceMT, bool keepNewest) {
   }
   os_unfair_lock_unlock(&pool->lock);
 
-  mt__poolResidency(pool, NULL, 0u, gone, goneCount);
+  mt__poolResidency(pool, NULL, 0u, gone, goneCount, true);
   for (i = 0u; i < goneCount; i++)
     [gone[i] release];
 }
@@ -398,7 +455,7 @@ mt_trimDevice(GPUDevice *__restrict device, GPUTrimFlags flags) {
   goneCount = pool->drainingCount ? mt__poolDrained(pool, gone) : 0u;
   os_unfair_lock_unlock(&pool->lock);
 
-  mt__poolResidency(pool, NULL, 0u, gone, goneCount);
+  mt__poolResidency(pool, NULL, 0u, gone, goneCount, true);
   for (i = 0u; i < goneCount; i++)
     [gone[i] release];
 
@@ -494,7 +551,7 @@ mt_placeLarge(GPUDeviceMT          *deviceMT,
 
   os_unfair_lock_unlock(&pool->lock);
 
-  mt__poolResidency(pool, NULL, 0u, gone, goneCount);
+  mt__poolResidency(pool, NULL, 0u, gone, goneCount, true);
   for (i = 0u; i < goneCount; i++)
     [gone[i] release];
 
@@ -512,8 +569,8 @@ mt_placeLarge(GPUDeviceMT          *deviceMT,
     return nil;
   }
 
-  /* resident before it's listed (and its resource handed out) */
-  mt__poolResidency(pool, &heap, 1u, NULL, 0u);
+  /* in the set before it's listed (and its resource handed out); mapped on a worker */
+  mt__poolResidency(pool, &heap, 1u, NULL, 0u, false);
 
   os_unfair_lock_lock(&pool->lock);
   if ((room = pool->count[kind] < MT_POOL_MAX_HEAPS))
@@ -522,7 +579,7 @@ mt_placeLarge(GPUDeviceMT          *deviceMT,
 
   /* no room: the resource keeps its heap, which goes with it, resident through the command buffers that use it */
   if (!room) {
-    mt__poolResidency(pool, NULL, 0u, &heap, 1u);
+    mt__poolResidency(pool, NULL, 0u, &heap, 1u, true);
     [heap release];
   } else {
     mt__watchLarge(pool, resource);
@@ -587,7 +644,7 @@ mt_placeResource(GPUDeviceMT          *deviceMT,
     heap = mt_newPoolHeap(deviceMT, storageMode, size);
 
     if (heap) {
-      mt__poolResidency(pool, &heap, 1u, NULL, 0u); /* in the set before it's listed */
+      mt__poolResidency(pool, &heap, 1u, NULL, 0u, false); /* in the set before it's listed */
       pool->heaps[kind][pool->count[kind]++] = heap;
       resource = mt_placeIn(heap, desc, length);
     }
@@ -735,4 +792,19 @@ mt_poolHolds(GPUDeviceMT *deviceMT, id heap) {
   os_unfair_lock_unlock(&pool->lock);
 
   return holds;
+}
+
+/* before work is committed: heaps made before it mapped, if a worker hasn't
+ * yet (it may be mapping them now: then this waits for it). every heap, not
+ * only those the work names: a buffer read through its address alone
+ * (GPUGetBufferDeviceAddressEXT) is resident only through the set. one load
+ * when nothing waits */
+
+GPU_HIDE
+void
+mt_poolResident(GPUDeviceMT *deviceMT) {
+  MTResourcePool *pool;
+
+  if (deviceMT && (pool = deviceMT->resourcePool))
+    mt__poolCommit(pool, atomic_load_explicit(&pool->residentAsked, memory_order_acquire));
 }

@@ -154,6 +154,7 @@ GPU_HIDE id<MTLBuffer>  mt_poolBuffer(GPUDeviceMT *deviceMT, NSUInteger length);
 GPU_HIDE id<MTLTexture> mt_poolTexture(GPUDeviceMT *deviceMT, MTLTextureDescriptor *desc);
 GPU_HIDE id             mt_poolResidencySet(GPUDeviceMT *deviceMT);
 GPU_HIDE bool           mt_poolHolds(GPUDeviceMT *deviceMT, id heap);
+GPU_HIDE void           mt_poolResident(GPUDeviceMT *deviceMT);
 
 typedef struct MTShaderFunction {
   id<MTLFunction>           function;

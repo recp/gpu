@@ -1768,6 +1768,7 @@ mt_cmdbufCommit(GPUCommandBuffer *__restrict cmdb) {
       transaction = native->presentSwapchain && native->presentSwapchain->presentsWithTransaction;
       mt_presentResidency(native->presentSwapchain, queue);
 
+      mt_poolResident(cmdb->_queue->_device->_priv);
       if (native->residencyEntries)
         [native->residency commit];
       [native->modern endCommandBuffer];
@@ -1905,6 +1906,7 @@ mt_submitCommandBuffers(GPUQueue                *__restrict queueHandle,
     }
 
     options = queue->commitOptions;
+    mt_poolResident(queueHandle->_device->_priv);
 
     for (submitIndex = 0u; submitIndex < count; submitIndex++) {
       cmdb   = buffers[submitIndex];
