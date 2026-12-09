@@ -299,13 +299,19 @@ check_completed(GPUDevice *device) {
 #if MT_HAS_METAL4
     if (@available(macOS 26.0, iOS 26.0, *)) {
       if (nativeQueue->mode == MTCommandMode4) {
-        /* resident itself, or through the heap it was placed in */
+        /* resident itself, or through the heap it was placed in: a pool's heap through the set every queue
+           holds, never the command buffer's own */
         for (i = 0u; i < RESIDENCY_COMMANDS; i++) {
-          id<MTLTexture> texture = owned_texture(resources[i].texture);
+          id<MTLTexture>      texture = owned_texture(resources[i].texture);
+          id<MTLResidencySet> own     = resources[i].native->residency;
+          id<MTLResidencySet> pool    = nativeQueue->poolResidency;
 
-          if (![(id<MTLResidencySet>)resources[i].native->residency containsAllocation:texture]
-              && !(texture.heap
-                   && [(id<MTLResidencySet>)resources[i].native->residency containsAllocation:texture.heap]))
+          if (texture.heap && pool && [pool containsAllocation:texture.heap]) {
+            if ([own containsAllocation:texture.heap])
+              goto cleanup;
+            continue;
+          }
+          if (![own containsAllocation:texture] && !(texture.heap && [own containsAllocation:texture.heap]))
             goto cleanup;
         }
       }
@@ -437,7 +443,9 @@ check_large(GPUDevice *device) {
   @autoreleasepool {
     /* 16 MB, then the same again */
     if (!(large = float_texture(device, 1024u, 1024u)) || !(heap = owned_texture(large).heap)
-        || heap.size < (16u << 20) || heap.size > (17u << 20))
+        || heap.size < (16u << 20) || heap.size > (17u << 20)
+        || ![(id<MTLResidencySet>)mt_commandQueue(GPUGetQueue(device, GPU_QUEUE_GRAPHICS, 0u))->poolResidency
+               containsAllocation:heap])
       goto cleanup;
     observe_release(heap, &kTrimmed);
     GPUDestroyTexture(large);
