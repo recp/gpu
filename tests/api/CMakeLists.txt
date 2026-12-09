@@ -611,6 +611,39 @@ if(NOT EMSCRIPTEN)
   endif()
 endif()
 
+# GPUTrimDevice(GPU_TRIM_ALL) on whichever backend is built: staging and
+# command memory given back and made again, a thread trimming meanwhile
+
+if(NOT EMSCRIPTEN)
+  add_executable(gpu-trim-test trim.c runner.c)
+
+  set_target_properties(gpu-trim-test PROPERTIES
+    C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+  if(NOT MSVC)
+    target_compile_options(gpu-trim-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+  endif()
+
+  target_link_libraries(gpu-trim-test PRIVATE gpu Threads::Threads)
+
+  if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    foreach(mode classic metal4)
+      add_test(NAME trim-device-${mode} COMMAND gpu-trim-test)
+      set_tests_properties(trim-device-${mode} PROPERTIES
+        ENVIRONMENT "GPU_METAL_MODE=${mode};MTL_DEBUG_LAYER=1"
+        SKIP_RETURN_CODE 77 LABELS "memory;threading" TIMEOUT 60 RUN_SERIAL TRUE)
+    endforeach()
+  else()
+    set(gpu_trim_env "")
+    if(GPU_BUILD_VULKAN AND DEFINED GPU_VULKAN_ICD AND EXISTS "${GPU_VULKAN_ICD}")
+      set(gpu_trim_env "VK_ICD_FILENAMES=${GPU_VULKAN_ICD}")
+    endif()
+    add_test(NAME trim-device COMMAND gpu-trim-test)
+    set_tests_properties(trim-device PROPERTIES
+      ENVIRONMENT "${gpu_trim_env}"
+      SKIP_RETURN_CODE 77 LABELS "memory;threading" TIMEOUT 60 RUN_SERIAL TRUE)
+  endif()
+endif()
+
 # barriers order work across command buffers on one queue (any backend)
 
 gpu_add_usl_fixtures(GPU_BARRIER_ORDER_FIXTURES metal api-barrier-order
