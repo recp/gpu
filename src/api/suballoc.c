@@ -156,7 +156,8 @@ gpuSub__blockSize(const GPUSubAllocator *alloc, uint32_t key, uint64_t size) {
 
   blockSize = alloc->info.firstBlockSize;
   for (i = 0u; i < alloc->blockCount; i++) {
-    if (alloc->blocks[i]->key == key && alloc->blocks[i]->size >= blockSize && blockSize < alloc->info.largestBlockSize)
+    if (alloc->blocks[i]->key == key && !alloc->blocks[i]->large && alloc->blocks[i]->size >= blockSize
+        && blockSize < alloc->info.largestBlockSize)
       blockSize = alloc->blocks[i]->size * 2u;
   }
 
@@ -233,11 +234,95 @@ gpuSub__hasKey(const GPUSubAllocator *alloc, uint32_t key) {
   uint32_t i;
 
   for (i = 0u; i < alloc->blockCount; i++) {
-    if (alloc->blocks[i]->key == key)
+    if (alloc->blocks[i]->key == key && !alloc->blocks[i]->large)
       return true;
   }
 
   return false;
+}
+
+/* a resource over maxResourceSize: alone in a block of about its size, which stays when it goes, for the next of its
+ * key that fits (half as large again at most, so no more than that lies idle under it). one made again and again (a
+ * pass's target, say) then takes memory the driver made, cleared and mapped once, where a new allocation is a kernel
+ * call each time (on some phones one that clears the memory: milliseconds for a few MB). never beside small ones,
+ * which would keep it (why maxResourceSize stops at a quarter of the largest block). empty large blocks of the key a
+ * new one passes over stay while they come to largestBlockSize, newest first; gpuSubTrim lets them go */
+static bool
+gpuSub__allocateLarge(GPUSubAllocator  *alloc,
+                      uint32_t          key,
+                      uint64_t          size,
+                      uint64_t          alignment,
+                      GPUSubAllocation *out) {
+  GPUSubBlock *block, *gone[16];
+  uint64_t     offset, spare, blockSize;
+  uint32_t     i, kept, goneCount;
+  bool         placed;
+
+  blockSize = (size + GPU_SUB_LARGE_GRAIN - 1u) & ~(GPU_SUB_LARGE_GRAIN - 1u);
+  if (size > alloc->info.maxLargeSize || blockSize < size)
+    return false;
+
+  placed    = false;
+  block     = NULL;
+  goneCount = 0u;
+  SUB_LOCK(alloc);
+
+  for (i = alloc->blockCount; i > 0u && !placed; i--) {
+    block = alloc->blocks[i - 1u];
+    if (block->large && block->key == key && block->used == 0u && block->size >= size
+        && block->size - size <= size / 2u)
+      placed = gpuSub__place(block, size, alignment, &offset);
+  }
+
+  if (!placed) {
+    spare = 0u;
+    for (i = alloc->blockCount; i > 0u; i--) {
+      block = alloc->blocks[i - 1u];
+      if (block->large && block->key == key && block->used == 0u && (spare += block->size) > alloc->info.largestBlockSize
+          && goneCount < sizeof(gone) / sizeof(gone[0])) {
+        gone[goneCount++]    = block;
+        alloc->blocks[i - 1u] = NULL;
+      }
+    }
+
+    kept = 0u;
+    for (i = 0u; i < alloc->blockCount; i++) {
+      if (alloc->blocks[i])
+        alloc->blocks[kept++] = alloc->blocks[i];
+    }
+    alloc->blockCount = kept;
+  }
+
+  SUB_UNLOCK(alloc);
+
+  for (i = 0u; i < goneCount; i++)
+    gpuSub__releaseBlock(alloc, gone[i]);
+
+  if (!placed) {
+    if (!(block = gpuSub__makeBlock(alloc, key, blockSize)))
+      return false;
+
+    block->large = true;
+    if (!gpuSub__place(block, size, alignment, &offset)) {
+      gpuSub__releaseBlock(alloc, block);
+      return false;
+    }
+
+    SUB_LOCK(alloc);
+    placed = gpuSub__addBlock(alloc, block);
+    SUB_UNLOCK(alloc);
+
+    if (!placed) {
+      gpuSub__releaseBlock(alloc, block);
+      return false;
+    }
+  }
+
+  out->block  = block;
+  out->offset = offset;
+  out->size   = size;
+
+  return true;
 }
 
 GPU_HIDE
@@ -255,9 +340,11 @@ gpuSubAllocate(GPUSubAllocator  *alloc,
   if (out)
     memset(out, 0, sizeof(*out));
 
-  if (!alloc || !out || !size || size > alloc->info.maxResourceSize
-      || !alignment || (alignment & (alignment - 1u)))
+  if (!alloc || !out || !size || !alignment || (alignment & (alignment - 1u)))
     return false;
+
+  if (size > alloc->info.maxResourceSize)
+    return gpuSub__allocateLarge(alloc, key, size, alignment, out);
 
   placed = false;
   block  = NULL;
@@ -266,7 +353,7 @@ gpuSubAllocate(GPUSubAllocator  *alloc,
   /* newest blocks first: they are the largest */
   for (i = alloc->blockCount; i > 0u && !placed; i--) {
     block = alloc->blocks[i - 1u];
-    if (block->key == key && block->size - block->used >= size)
+    if (block->key == key && !block->large && block->size - block->used >= size)
       placed = gpuSub__place(block, size, alignment, &offset);
   }
 
@@ -449,7 +536,7 @@ gpuSubTrim(GPUSubAllocator *alloc, bool keepNewest) {
     block  = alloc->blocks[i];
     newest = keepNewest;
     for (j = i + 1u; j < alloc->blockCount && newest; j++)
-      newest = alloc->blocks[j]->key != block->key;
+      newest = alloc->blocks[j]->key != block->key || alloc->blocks[j]->large != block->large;
 
     if (block->used == 0u && !newest) {
       gpuSub__releaseBlock(alloc, block);

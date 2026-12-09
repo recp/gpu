@@ -26,6 +26,8 @@
  * needs more. a free range goes back at once, so a resource is freed only
  * once the GPU is done with it, as for a dedicated allocation. empty blocks
  * stay until gpuSubTrim (device wait idle, GPUTrimDevice) or gpuSubDestroy.
+ * a resource over maxResourceSize (to maxLargeSize) is alone in a block of
+ * about its size, kept for the next one of its key that fits.
  */
 
 #ifndef gpu_suballoc_internal_h
@@ -53,6 +55,7 @@ typedef struct GPUSubBlock {
   uint32_t     freeCount;
   uint32_t     freeCapacity;
   uint32_t     key;
+  bool         large; /* one resource over maxResourceSize at a time */
 } GPUSubBlock;
 
 typedef struct GPUSubAllocatorInfo {
@@ -63,7 +66,11 @@ typedef struct GPUSubAllocatorInfo {
   uint64_t  firstBlockSize;
   uint64_t  largestBlockSize;
   uint64_t  maxResourceSize;
+  uint64_t  maxLargeSize; /* 0: one over maxResourceSize is the caller's to allocate */
 } GPUSubAllocatorInfo;
+
+#define GPU_SUB_LARGE_MAX   ((uint64_t)256u << 20) /* maxLargeSize the backends ask for */
+#define GPU_SUB_LARGE_GRAIN ((uint64_t)1u << 20)   /* a large block's size: its resource's, rounded up to this */
 
 enum {
   GPU_SUB_WARM_MAX    = 8,
@@ -101,8 +108,8 @@ GPU_HIDE
 void
 gpuSubDestroy(GPUSubAllocator *alloc);
 
-/* alignment: a power of two; false when size is over maxResourceSize or no
- * block can be had */
+/* alignment: a power of two; false when size is over maxResourceSize (and
+ * maxLargeSize) or no block can be had */
 GPU_HIDE
 bool
 gpuSubAllocate(GPUSubAllocator  *alloc,

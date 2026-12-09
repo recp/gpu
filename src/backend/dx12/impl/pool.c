@@ -97,6 +97,7 @@ dx12_initResourcePool(GPUDeviceDX12 *deviceDX12) {
   info.firstBlockSize   = DX12_POOL_FIRST_BLOCK;
   info.largestBlockSize = DX12_POOL_LARGEST_BLOCK;
   info.maxResourceSize  = DX12_POOL_MAX_RESOURCE;
+  info.maxLargeSize     = GPU_SUB_LARGE_MAX;
 
   if (!gpuSubInit(pool, &info)) {
     free(pool);

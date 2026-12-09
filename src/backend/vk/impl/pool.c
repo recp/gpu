@@ -136,6 +136,7 @@ vk_initResourcePool(GPUDeviceVk *deviceVk) {
   if (info.largestBlockSize < info.firstBlockSize)
     info.largestBlockSize = info.firstBlockSize;
   info.maxResourceSize  = VK_POOL_MAX_RESOURCE;
+  info.maxLargeSize     = GPU_SUB_LARGE_MAX;
 
   if (!gpuSubInit(pool, &info)) {
     free(pool);
