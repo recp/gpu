@@ -26,7 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CUDA_POOL_FIRST_BLOCK   ((uint64_t)8u << 20)
+#define CUDA_POOL_FIRST_BLOCK   ((uint64_t)2u << 20)
 #define CUDA_POOL_LARGEST_BLOCK ((uint64_t)64u << 20)
 #define CUDA_POOL_MAX_RESOURCE  ((uint64_t)4u << 20)
 #define CUDA_POOL_ALIGNMENT     256u

@@ -44,14 +44,20 @@ enum {
   MT_POOL_MAX_HEAPS        = 16
 };
 
-#define MT_POOL_FIRST_HEAP   ((NSUInteger)8u << 20)
+/* a kind's first heap, each next one twice the largest it has (up to the
+ * largest, and twice what it's made for): after a burst's heaps went empty
+ * and were trimmed, small again. The first resources made are mostly kept
+ * for a device's life and pin their heap: 2 MB first heaps hold 8 MB at
+ * rest where 8 MB ones held 32; a first resource past half of one makes
+ * the next heap at its first submit (+0.06 ms CPU) */
+#define MT_POOL_FIRST_HEAP   ((NSUInteger)2u << 20)
 #define MT_POOL_LARGEST_HEAP ((NSUInteger)64u << 20)
 #define MT_POOL_MAX_RESOURCE ((NSUInteger)4u << 20)
 
 struct MTResourcePool {
   os_unfair_lock   lock;
   id<MTLHeap>      heaps[MT_POOL_KINDS][MT_POOL_MAX_HEAPS];
-  NSUInteger       nextSize[MT_POOL_KINDS];
+  NSUInteger       first, largest; /* heap sizes: a kind's first, the most one grows to */
   uint32_t         count[MT_POOL_KINDS];
   dispatch_group_t warming; /* the first heaps, made on a worker */
 };
@@ -86,15 +92,13 @@ mt_newPoolHeap(GPUDeviceMT *deviceMT, MTLStorageMode storageMode, NSUInteger siz
 static void
 mt_warmResourcePool(GPUDeviceMT *deviceMT, MTResourcePool *pool) {
   id<MTLHeap> made[MT_POOL_KINDS];
-  NSUInteger  size;
   uint32_t    kind, kept;
 
   for (kind = 0u; kind < MT_POOL_KINDS; kind++)
     made[kind] = mt_newPoolHeap(deviceMT,
                                 kind == MT_POOL_PRIVATE_TEXTURES ? MTLStorageModePrivate : MTLStorageModeShared,
-                                MT_POOL_FIRST_HEAP);
+                                pool->first);
 
-  size = MT_POOL_FIRST_HEAP * 2u;
   kept = 0u;
   os_unfair_lock_lock(&pool->lock);
   for (kind = 0u; kind < MT_POOL_KINDS; kind++) {
@@ -104,7 +108,6 @@ mt_warmResourcePool(GPUDeviceMT *deviceMT, MTResourcePool *pool) {
       continue;
     }
     pool->heaps[kind][pool->count[kind]++] = made[kind];
-    pool->nextSize[kind]                   = size;
     kept++;
   }
   os_unfair_lock_unlock(&pool->lock);
@@ -137,12 +140,25 @@ mt_warmResourcePool(GPUDeviceMT *deviceMT, MTResourcePool *pool) {
 #endif
 }
 
+/* a heap size from the environment in KB (GPU_POOL_FIRST_KB, GPU_POOL_LARGEST_KB: measuring a device's memory
+ * against its first frames), else the default; a power of two from 64 KB */
+static NSUInteger
+mt_poolSize(const char *name, NSUInteger fallback) {
+  const char        *env;
+  unsigned long long kb;
+  NSUInteger         size;
+
+  if (!(env = getenv(name)) || !(kb = strtoull(env, NULL, 10)) || kb < 64u || kb > (1ull << 22))
+    return fallback;
+  for (size = (NSUInteger)64u << 10; size < (NSUInteger)(kb << 10); size <<= 1u) {}
+  return size;
+}
+
 GPU_HIDE
 void
 mt_initResourcePool(GPUDeviceMT *deviceMT) {
   MTResourcePool *pool;
   const char     *env;
-  uint32_t        kind;
 
   if (!deviceMT || deviceMT->commandMode != MTCommandMode4
       || ((env = getenv("GPU_RESOURCE_POOL")) && strcmp(env, "0") == 0)
@@ -153,14 +169,16 @@ mt_initResourcePool(GPUDeviceMT *deviceMT) {
   if (!(pool = calloc(1, sizeof(*pool))))
     return;
 
-  pool->lock = OS_UNFAIR_LOCK_INIT;
-  for (kind = 0u; kind < MT_POOL_KINDS; kind++)
-    pool->nextSize[kind] = MT_POOL_FIRST_HEAP;
+  pool->lock    = OS_UNFAIR_LOCK_INIT;
+  pool->first   = mt_poolSize("GPU_POOL_FIRST_KB", MT_POOL_FIRST_HEAP);
+  pool->largest = mt_poolSize("GPU_POOL_LARGEST_KB", MT_POOL_LARGEST_HEAP);
+  if (pool->largest < pool->first)
+    pool->largest = pool->first;
 
   deviceMT->resourcePool = pool;
 
-  /* the device outlives the worker: destroying the pool waits for it */
-  if ((pool->warming = dispatch_group_create())) {
+  /* the device outlives the worker: destroying the pool waits for it. GPU_POOL_WARM=0 (measuring): none made ahead */
+  if (!((env = getenv("GPU_POOL_WARM")) && strcmp(env, "0") == 0) && (pool->warming = dispatch_group_create())) {
     dispatch_group_async(pool->warming, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       mt_warmResourcePool(deviceMT, pool);
     });
@@ -266,7 +284,13 @@ mt_placeResource(GPUDeviceMT          *deviceMT,
   }
 
   if (!resource && pool->count[kind] < MT_POOL_MAX_HEAPS) {
-    size = pool->nextSize[kind];
+    size = pool->first;
+    for (i = 0u; i < pool->count[kind]; i++) {
+      if (pool->heaps[kind][i].size >= size && size < pool->largest)
+        size = pool->heaps[kind][i].size * 2u;
+    }
+    if (size > pool->largest)
+      size = pool->largest;
     while (size < 2u * sizeAndAlign.size)
       size *= 2u;
 
@@ -274,8 +298,6 @@ mt_placeResource(GPUDeviceMT          *deviceMT,
 
     if (heap) {
       pool->heaps[kind][pool->count[kind]++] = heap;
-      if (pool->nextSize[kind] < MT_POOL_LARGEST_HEAP)
-        pool->nextSize[kind] *= 2u;
       resource = mt_placeIn(heap, desc, length);
     }
   }

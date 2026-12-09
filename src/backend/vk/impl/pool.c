@@ -35,14 +35,14 @@ enum {
   VK_POOL_MAPPED    = 1u << 10
 };
 
-/* Android: small blocks, none made ahead, so less memory is held for the same first frames. GPU_POOL_FIRST_KB,
- * GPU_POOL_LARGEST_KB and GPU_POOL_WARM override both (measuring) */
+/* 2 MB first blocks: the first resources made are mostly kept for a device's life and pin their block (as Metal's
+ * heaps). Android: blocks up to 8 MB, none made ahead, so less memory is held for the same first frames.
+ * GPU_POOL_FIRST_KB, GPU_POOL_LARGEST_KB and GPU_POOL_WARM override both (measuring) */
+#define VK_POOL_FIRST_BLOCK ((uint64_t)2u << 20)
 #if defined(__ANDROID__)
-#  define VK_POOL_FIRST_BLOCK   ((uint64_t)2u << 20)
 #  define VK_POOL_LARGEST_BLOCK ((uint64_t)8u << 20)
 #  define VK_POOL_WARM          false
 #else
-#  define VK_POOL_FIRST_BLOCK   ((uint64_t)8u << 20)
 #  define VK_POOL_LARGEST_BLOCK ((uint64_t)64u << 20)
 #  define VK_POOL_WARM          true
 #endif

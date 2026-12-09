@@ -34,7 +34,7 @@ enum {
   DX12_POOL_TEXTURES  = 1u << 4
 };
 
-#define DX12_POOL_FIRST_BLOCK   ((uint64_t)8u << 20)
+#define DX12_POOL_FIRST_BLOCK   ((uint64_t)2u << 20)
 #define DX12_POOL_LARGEST_BLOCK ((uint64_t)64u << 20)
 #define DX12_POOL_MAX_RESOURCE  ((uint64_t)4u << 20)
 
