@@ -152,6 +152,8 @@ GPU_HIDE void           mt_trimDevice(GPUDevice *__restrict device, GPUTrimFlags
 GPU_HIDE void           mt_destroyResourcePool(GPUDeviceMT *deviceMT);
 GPU_HIDE id<MTLBuffer>  mt_poolBuffer(GPUDeviceMT *deviceMT, NSUInteger length);
 GPU_HIDE id<MTLTexture> mt_poolTexture(GPUDeviceMT *deviceMT, MTLTextureDescriptor *desc);
+GPU_HIDE id             mt_poolResidencySet(GPUDeviceMT *deviceMT);
+GPU_HIDE bool           mt_poolHolds(GPUDeviceMT *deviceMT, id heap);
 
 typedef struct MTShaderFunction {
   id<MTLFunction>           function;
@@ -317,6 +319,7 @@ typedef struct MTCommandQueue {
   id<MTLCommandQueue> upload;
   id                  modern;
   id                  commitOptions;
+  id                  poolResidency; /* the resource pool's set, on every commit here (addResidencySet) */
   dispatch_group_t    inFlightGroup;
   MTCommandBuffer    *commands;
   MTCommandBuffer    *freeCommands;
@@ -417,6 +420,7 @@ struct MTCommandBuffer {
   uint32_t                               heldObjectCapacity;
   uint32_t                               residencyAllocationCount;
   uint32_t                               residencySeenCapacity;
+  uint32_t                               residencyEntries; /* in its own set: a pool heap is on the queue's */
   MTSignal                              *signals;     /* GPUQueueSubmitEx's, on the last of its buffers */
   MTCommandBuffer                       *abandonedNext;
   uint32_t                               signalCount;

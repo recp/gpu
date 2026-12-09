@@ -1384,6 +1384,8 @@ mt_newCommandQueue(GPUDevice *__restrict device) {
       native->upload        = [deviceMT->device newCommandQueue];
       native->transferEvent = [deviceMT->device newSharedEvent];
       native->commitOptions = [MTL4CommitOptions new];
+      if (native->modern && (native->poolResidency = [mt_poolResidencySet(deviceMT) retain]))
+        [(id<MTL4CommandQueue>)native->modern addResidencySet:native->poolResidency];
     }
   } else
 #endif
@@ -1413,6 +1415,7 @@ mt_newCommandQueue(GPUDevice *__restrict device) {
     [native->modern release];
     [native->transferEvent release];
     [native->commitOptions release];
+    [native->poolResidency release];
 
     if (native->inFlightGroup) {
       dispatch_release(native->inFlightGroup);
@@ -1481,6 +1484,7 @@ mt_destroyCommandQueue(GPUQueue *__restrict queue) {
     [native->modern release];
     [native->transferEvent release];
     [native->commitOptions release];
+    [native->poolResidency release];
 
     for (i = 0u; i < MT_TRANSFER_SLOT_COUNT; i++) {
       [native->transferSlots[i].blit release];
@@ -1764,7 +1768,8 @@ mt_cmdbufCommit(GPUCommandBuffer *__restrict cmdb) {
       transaction = native->presentSwapchain && native->presentSwapchain->presentsWithTransaction;
       mt_presentResidency(native->presentSwapchain, queue);
 
-      [native->residency commit];
+      if (native->residencyEntries)
+        [native->residency commit];
       [native->modern endCommandBuffer];
       buffers[0]               = native->modern;
       native->drawable         = nil;
@@ -1906,7 +1911,8 @@ mt_submitCommandBuffers(GPUQueue                *__restrict queueHandle,
       native = natives[submitIndex];
       mt_flushPendingBarrier(cmdb);
       mt_carryPendingBarrier(cmdb);
-      [native->residency commit];
+      if (native->residencyEntries)
+        [native->residency commit];
       [native->modern endCommandBuffer];
       [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
         cmdoncomplete4(cmdb, native, queue, feedback);

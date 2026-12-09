@@ -372,19 +372,24 @@ mt_useAllocation(GPUCommandBuffer *cmdb, id allocation) {
     id<MTLHeap> heap = nil;
 
     /* a resource placed in a heap is resident through its heap: one entry
-     * for all of them, as a set's commit costs by its entries. the command
-     * buffer holds the resource itself until the GPU is done, as the set
-     * would have, so its space in the heap isn't reused under this work */
+     * for all of them, as a set's commit costs by its entries, none for the
+     * pool's (on every queue, mt_poolResidencySet). the command buffer holds
+     * the resource itself until the GPU is done, as the set would have, so
+     * its space in the heap isn't reused under this work */
     if ([allocation respondsToSelector:@selector(heap)])
       heap = [(id<MTLResource>)allocation heap];
 
     if (heap) {
       mt__appendHeld(native, allocation);
 
-      if (mt__residencyFirstUse(native, heap))
+      if (mt__residencyFirstUse(native, heap)
+          && !mt_poolHolds(cmdb->_queue->_device->_priv, heap)) {
         [native->residency addAllocation:heap];
+        native->residencyEntries++;
+      }
     } else {
       [native->residency addAllocation:allocation];
+      native->residencyEntries++;
     }
   }
 #else
@@ -1237,12 +1242,15 @@ mt_recycleCommandBuffer(GPUCommandBuffer *cmdb) {
 
       if (native->residencyAllocationCount != 0u) {
         /* idle pooled commands must not retain completed resource allocations. */
-        [native->residency removeAllAllocations];
-        [native->residency commit];
+        if (native->residencyEntries != 0u) {
+          [native->residency removeAllAllocations];
+          [native->residency commit];
+        }
         memset(native->residencySeen, 0, native->residencySeenCapacity * sizeof(*native->residencySeen));
       }
 
       native->residencyAllocationCount    = 0u;
+      native->residencyEntries            = 0u;
       native->lastResidencyAllocation     = nil;
       native->previousResidencyAllocation = nil;
     }

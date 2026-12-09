@@ -21,10 +21,12 @@
  * writing in it makes later passes wait: a compute pass and the render pass
  * after it run one after the other in one heap, and pooling only what
  * shaders read still lets uploads and readback copies write there.
- * command buffers hold what they use (a placed resource on their held list,
- * its heap in their residency set), so a destroyed resource's space is reused
- * only once the GPU is done with it. GPU_RESOURCE_POOL=0 turns the
- * pool off. */
+ * command buffers hold what they use (a placed resource on their held list),
+ * so a destroyed resource's space is reused only once the GPU is done with
+ * it. every heap is resident from its making till it goes, through one set
+ * on every queue (mt_poolResidencySet): in a command buffer's own set, which
+ * is emptied once the GPU is done with it, a heap was made resident again at
+ * each commit. GPU_RESOURCE_POOL=0 turns the pool off. */
 
 #include "../common.h"
 
@@ -66,7 +68,9 @@ struct MTResourcePool {
   id<MTLHeap>      heaps[MT_POOL_KINDS][MT_POOL_MAX_HEAPS];
   NSUInteger       first, largest; /* heap sizes: a kind's first, the most one grows to */
   uint32_t         count[MT_POOL_KINDS];
-  dispatch_group_t warming; /* the first heaps, made on a worker */
+  dispatch_group_t warming;     /* the first heaps, made on a worker */
+  id               resident;    /* MTLResidencySet (Metal 4): every heap, on every queue */
+  os_unfair_lock   residentLock; /* its changes and commits, apart from placing */
 };
 
 static id<MTLHeap>
@@ -91,6 +95,36 @@ mt_newPoolHeap(GPUDeviceMT *deviceMT, MTLStorageMode storageMode, NSUInteger siz
   return heap;
 }
 
+/* heaps into and out of the queues' set, then its commit (a heap's first
+ * residency maps all of it): before a heap's resources are handed out, after
+ * the last of them went (usedSize 0), so no work using it is in flight */
+static void
+mt__poolResidency(MTResourcePool *pool, id<MTLHeap> const *added, uint32_t addCount, id<MTLHeap> const *removed,
+                  uint32_t removeCount) {
+#if MT_HAS_METAL4
+  uint32_t i;
+
+  if (!pool->resident || !(addCount + removeCount))
+    return;
+
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    os_unfair_lock_lock(&pool->residentLock);
+    for (i = 0u; i < removeCount; i++)
+      [(id<MTLResidencySet>)pool->resident removeAllocation:removed[i]];
+    for (i = 0u; i < addCount; i++)
+      [(id<MTLResidencySet>)pool->resident addAllocation:added[i]];
+    [(id<MTLResidencySet>)pool->resident commit];
+    os_unfair_lock_unlock(&pool->residentLock);
+  }
+#else
+  GPU__UNUSED(pool);
+  GPU__UNUSED(added);
+  GPU__UNUSED(addCount);
+  GPU__UNUSED(removed);
+  GPU__UNUSED(removeCount);
+#endif
+}
+
 /* the first heap of each kind, made and made resident on a worker while the
  * app starts: a heap's first residency maps all of it, and a page's first
  * submit paid that (four 8 MB heaps: +1.8 M instructions, +0.7 ms CPU on an
@@ -98,20 +132,28 @@ mt_newPoolHeap(GPUDeviceMT *deviceMT, MTLStorageMode storageMode, NSUInteger siz
  * its own heap as before, and the worker's spare is let go */
 static void
 mt_warmResourcePool(GPUDeviceMT *deviceMT, MTResourcePool *pool) {
-  id<MTLHeap> made[MT_POOL_KINDS] = {nil};
-  uint32_t    kind, kept;
+  id<MTLHeap> made[MT_POOL_KINDS] = {nil}, all[MT_POOL_SMALL_KINDS];
+  uint32_t    kind, kept, count, spares;
 
   for (kind = 0u; kind < MT_POOL_SMALL_KINDS; kind++)
     made[kind] = mt_newPoolHeap(deviceMT,
                                 kind == MT_POOL_PRIVATE_TEXTURES ? MTLStorageModePrivate : MTLStorageModeShared,
                                 pool->first);
 
-  kept = 0u;
+  /* resident before any of them is listed, so before anything is placed in them */
+  for (kind = 0u, count = 0u; kind < MT_POOL_SMALL_KINDS; kind++) {
+    if (made[kind])
+      all[count++] = made[kind];
+  }
+  mt__poolResidency(pool, all, count, NULL, 0u);
+
+  kept = spares = 0u;
   os_unfair_lock_lock(&pool->lock);
-  for (kind = 0u; kind < MT_POOL_KINDS; kind++) {
-    if (!made[kind] || pool->count[kind]) {
-      [made[kind] release];
-      made[kind] = nil;
+  for (kind = 0u; kind < MT_POOL_SMALL_KINDS; kind++) {
+    if (!made[kind])
+      continue;
+    if (pool->count[kind]) {
+      all[spares++] = made[kind];
       continue;
     }
     pool->heaps[kind][pool->count[kind]++] = made[kind];
@@ -119,30 +161,15 @@ mt_warmResourcePool(GPUDeviceMT *deviceMT, MTResourcePool *pool) {
   }
   os_unfair_lock_unlock(&pool->lock);
 
-  /* a hint, kept for the heaps' life; the set itself can go */
+  mt__poolResidency(pool, NULL, 0u, all, spares);
+  for (kind = 0u; kind < spares; kind++)
+    [all[kind] release];
+
+  /* mapped now, on this worker, not at the first submit */
 #if MT_HAS_METAL4
-  if (@available(macOS 15.0, iOS 18.0, *)) {
-    MTLResidencySetDescriptor *setDesc;
-    id<MTLResidencySet>        set;
-
-    if (!kept)
-      return;
-
-    setDesc = [MTLResidencySetDescriptor new];
-    set     = [deviceMT->device newResidencySetWithDescriptor:setDesc error:nil];
-    [setDesc release];
-
-    if (!set)
-      return;
-
-    for (kind = 0u; kind < MT_POOL_KINDS; kind++) {
-      if (made[kind])
-        [set addAllocation:made[kind]];
-    }
-
-    [set commit];
-    [set requestResidency];
-    [set release];
+  if (kept && pool->resident) {
+    if (@available(macOS 15.0, iOS 18.0, *))
+      [(id<MTLResidencySet>)pool->resident requestResidency];
   }
 #endif
 }
@@ -184,6 +211,21 @@ mt_initResourcePool(GPUDeviceMT *deviceMT) {
 
   deviceMT->resourcePool = pool;
 
+#if MT_HAS_METAL4
+  if (@available(macOS 26.0, iOS 26.0, *)) {
+    MTLResidencySetDescriptor *setDesc;
+
+    pool->residentLock      = OS_UNFAIR_LOCK_INIT;
+    setDesc                 = [MTLResidencySetDescriptor new];
+    setDesc.initialCapacity = 16u;
+#  if GPU_BUILD_WITH_DEBUG_MARKERS
+    setDesc.label = @"gpu-resource-pool";
+#  endif
+    pool->resident = [deviceMT->device newResidencySetWithDescriptor:setDesc error:nil];
+    [setDesc release];
+  }
+#endif
+
   /* the device outlives the worker: destroying the pool waits for it. GPU_POOL_WARM=0 (measuring): none made ahead */
   if (!((env = getenv("GPU_POOL_WARM")) && strcmp(env, "0") == 0) && (pool->warming = dispatch_group_create())) {
     dispatch_group_async(pool->warming, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -212,6 +254,7 @@ mt_destroyResourcePool(GPUDeviceMT *deviceMT) {
       [pool->heaps[kind][i] release];
   }
 
+  [pool->resident release];
   free(pool);
   deviceMT->resourcePool = NULL;
 }
@@ -223,12 +266,14 @@ GPU_HIDE
 void
 mt_trimResourcePool(GPUDeviceMT *deviceMT, bool keepNewest) {
   MTResourcePool *pool;
-  uint32_t        kind, i, kept;
+  id<MTLHeap>     gone[MT_POOL_KINDS * MT_POOL_MAX_HEAPS];
+  uint32_t        kind, i, kept, goneCount;
   bool            newest;
 
   if (!deviceMT || !(pool = deviceMT->resourcePool))
     return;
 
+  goneCount = 0u;
   os_unfair_lock_lock(&pool->lock);
   for (kind = 0u; kind < MT_POOL_KINDS; kind++) {
     kept = 0u;
@@ -236,7 +281,7 @@ mt_trimResourcePool(GPUDeviceMT *deviceMT, bool keepNewest) {
       newest = keepNewest && i + 1u == pool->count[kind]
                && (kind < MT_POOL_SMALL_KINDS || pool->heaps[kind][i].size <= pool->largest);
       if (!newest && pool->heaps[kind][i].usedSize == 0u) {
-        [pool->heaps[kind][i] release];
+        gone[goneCount++] = pool->heaps[kind][i];
         continue;
       }
       pool->heaps[kind][kept++] = pool->heaps[kind][i];
@@ -244,6 +289,10 @@ mt_trimResourcePool(GPUDeviceMT *deviceMT, bool keepNewest) {
     pool->count[kind] = kept;
   }
   os_unfair_lock_unlock(&pool->lock);
+
+  mt__poolResidency(pool, NULL, 0u, gone, goneCount);
+  for (i = 0u; i < goneCount; i++)
+    [gone[i] release];
 }
 
 /* GPUTrimDevice: a heap's usedSize counts its resources still alive, those work given to a queue holds too.
@@ -339,6 +388,7 @@ mt_placeLarge(GPUDeviceMT          *deviceMT,
 
   os_unfair_lock_unlock(&pool->lock);
 
+  mt__poolResidency(pool, NULL, 0u, gone, goneCount);
   for (i = 0u; i < goneCount; i++)
     [gone[i] release];
 
@@ -354,14 +404,19 @@ mt_placeLarge(GPUDeviceMT          *deviceMT,
     return nil;
   }
 
+  /* resident before it's listed (and its resource handed out) */
+  mt__poolResidency(pool, &heap, 1u, NULL, 0u);
+
   os_unfair_lock_lock(&pool->lock);
   if ((room = pool->count[kind] < MT_POOL_MAX_HEAPS))
     pool->heaps[kind][pool->count[kind]++] = heap;
   os_unfair_lock_unlock(&pool->lock);
 
-  /* no room: the resource keeps its heap, which goes with it */
-  if (!room)
+  /* no room: the resource keeps its heap, which goes with it, resident through the command buffers that use it */
+  if (!room) {
+    mt__poolResidency(pool, NULL, 0u, &heap, 1u);
     [heap release];
+  }
 
   return resource;
 }
@@ -422,6 +477,7 @@ mt_placeResource(GPUDeviceMT          *deviceMT,
     heap = mt_newPoolHeap(deviceMT, storageMode, size);
 
     if (heap) {
+      mt__poolResidency(pool, &heap, 1u, NULL, 0u); /* resident before it's listed */
       pool->heaps[kind][pool->count[kind]++] = heap;
       resource = mt_placeIn(heap, desc, length);
     }
@@ -534,4 +590,37 @@ mt_poolTexture(GPUDeviceMT *deviceMT, MTLTextureDescriptor *desc) {
     desc.storageMode = original;
 
   return texture;
+}
+
+/* the set holding every heap of the pool, for each Metal 4 queue to hold
+ * (addResidencySet); nil without a pool */
+
+GPU_HIDE
+id
+mt_poolResidencySet(GPUDeviceMT *deviceMT) {
+  return deviceMT && deviceMT->resourcePool ? deviceMT->resourcePool->resident : nil;
+}
+
+/* whether heap is one of the pool's, resident through that set: a command
+ * buffer asks once a heap */
+
+GPU_HIDE
+bool
+mt_poolHolds(GPUDeviceMT *deviceMT, id heap) {
+  MTResourcePool *pool;
+  uint32_t        kind, i;
+  bool            holds;
+
+  if (!deviceMT || !(pool = deviceMT->resourcePool) || !pool->resident || !heap)
+    return false;
+
+  holds = false;
+  os_unfair_lock_lock(&pool->lock);
+  for (kind = 0u; kind < MT_POOL_KINDS && !holds; kind++) {
+    for (i = 0u; i < pool->count[kind] && !holds; i++)
+      holds = pool->heaps[kind][i] == heap;
+  }
+  os_unfair_lock_unlock(&pool->lock);
+
+  return holds;
 }
