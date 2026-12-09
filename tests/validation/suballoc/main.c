@@ -248,12 +248,17 @@ check_large(const GPUSubAllocatorInfo *base) {
     return fprintf(stderr, "suballoc: %u large blocks of key 0 (%u gone), not 3 (2)\n", large, blocksGone - gone), 1;
   gpuSubFree(&alloc, &a);
 
+  /* key 2's only one, past the largest block: not kept by a trim either */
+  if (!gpuSubAllocate(&alloc, 2u, 12u * mb, 256u, &a))
+    return 1;
+  gpuSubFree(&alloc, &a);
+
   gpuSubTrim(&alloc, true);
   large = 0u;
   for (i = 0u; i < alloc.blockCount; i++)
     large += alloc.blocks[i]->large;
   if (large != 2u)
-    return fprintf(stderr, "suballoc: trimming kept %u large blocks, not one a key\n", large), 1;
+    return fprintf(stderr, "suballoc: trimming kept %u large blocks, not one a key up to the largest\n", large), 1;
   gpuSubTrim(&alloc, false);
   if (alloc.blockCount)
     return fprintf(stderr, "suballoc: trimming all kept %u blocks\n", alloc.blockCount), 1;

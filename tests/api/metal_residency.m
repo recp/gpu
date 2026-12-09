@@ -420,12 +420,13 @@ shared_buffer(GPUDevice *device, uint64_t bytes) {
 }
 
 /* pooled devices: a resource over the small ones' limit alone in a heap of about its size, the heap taken again by
- * the next of that size once it's gone, never by one much smaller nor by a small one, and let go by a trim */
+ * the next of that size once it's gone, never by one much smaller nor by a small one, and let go by a trim; one past
+ * the largest heap's size (64 MB) by a default trim too, newest or not */
 static bool
 check_large(GPUDevice *device) {
-  GPUTexture    *large = NULL, *again = NULL, *smaller = NULL, *small = NULL;
+  GPUTexture    *large = NULL, *again = NULL, *smaller = NULL, *small = NULL, *big = NULL;
   GPUBuffer     *buffer = NULL, *bufferAgain = NULL;
-  id<MTLHeap>    heap, bufferHeap;
+  id<MTLHeap>    heap, bufferHeap, bigHeap;
   bool           correct = false, released;
 
   if (!((GPUDeviceMT *)device->_priv)->resourcePool) {
@@ -469,10 +470,24 @@ cleanup:
     GPUDestroyTexture(small);
     GPUDestroyBuffer(buffer);
     GPUDestroyBuffer(bufferAgain);
+
+    /* 72 MB: its heap the kind's newest, empty, yet let go by a default trim, as is the 16 MB one */
+    if (correct) {
+      correct = false;
+      if ((big = float_texture(device, 2048u, 2304u)) && (bigHeap = owned_texture(big).heap)
+          && bigHeap.size > (64u << 20)) {
+        observe_release(bigHeap, &kTrimmed);
+        GPUDestroyTexture(big);
+        big = NULL;
+        GPUTrimDevice(device, GPU_TRIM_DEFAULT);
+        correct = wait_releases(&kTrimmed, 2u);
+      }
+      GPUDestroyTexture(big);
+    }
     GPUTrimDevice(device, GPU_TRIM_ALL);
   }
 
-  released = wait_releases(&kTrimmed, 1u);
+  released = wait_releases(&kTrimmed, 2u);
   printf("residency: large pooled result=%s (heap let go by a trim: %s)\n", correct && released ? "pass" : "fail",
          released ? "yes" : "no");
   return correct && released;
