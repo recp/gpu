@@ -537,6 +537,9 @@ gpuSubTrim(GPUSubAllocator *alloc, bool keepNewest) {
     newest = keepNewest;
     for (j = i + 1u; j < alloc->blockCount && newest; j++)
       newest = alloc->blocks[j]->key != block->key || alloc->blocks[j]->large != block->large;
+    /* a large one past the largest block's size waits for nothing like it */
+    if (block->large && block->size > alloc->info.largestBlockSize)
+      newest = false;
 
     if (block->used == 0u && !newest) {
       gpuSub__releaseBlock(alloc, block);

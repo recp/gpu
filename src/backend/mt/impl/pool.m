@@ -216,13 +216,15 @@ mt_destroyResourcePool(GPUDeviceMT *deviceMT) {
   deviceMT->resourcePool = NULL;
 }
 
-/* heaps nothing lives in, but the newest of each kind where keepNewest */
+/* heaps nothing lives in, but the newest of each kind where keepNewest: a large kind's only up to the largest heap's
+ * size (one past it, an image's say, waits for nothing like it) */
 
 GPU_HIDE
 void
 mt_trimResourcePool(GPUDeviceMT *deviceMT, bool keepNewest) {
   MTResourcePool *pool;
   uint32_t        kind, i, kept;
+  bool            newest;
 
   if (!deviceMT || !(pool = deviceMT->resourcePool))
     return;
@@ -231,7 +233,9 @@ mt_trimResourcePool(GPUDeviceMT *deviceMT, bool keepNewest) {
   for (kind = 0u; kind < MT_POOL_KINDS; kind++) {
     kept = 0u;
     for (i = 0u; i < pool->count[kind]; i++) {
-      if ((!keepNewest || i + 1u < pool->count[kind]) && pool->heaps[kind][i].usedSize == 0u) {
+      newest = keepNewest && i + 1u == pool->count[kind]
+               && (kind < MT_POOL_SMALL_KINDS || pool->heaps[kind][i].size <= pool->largest);
+      if (!newest && pool->heaps[kind][i].usedSize == 0u) {
         [pool->heaps[kind][i] release];
         continue;
       }
