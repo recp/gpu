@@ -54,6 +54,7 @@ static ReleaseState kTrimmed;
 static ReleaseState kHeld;
 static ReleaseState kBusy;
 static ReleaseState kKept;
+static ReleaseState kApart;
 static char         kReleaseKey;
 
 @implementation ReleaseObserver
@@ -439,6 +440,20 @@ shared_buffer(GPUDevice *device, uint64_t bytes) {
 /* pooled devices: a resource over the small ones' limit alone in a heap of about its size, the heap taken again by
  * the next of that size once it's gone, never by one much smaller nor by a small one, and let go by a trim; one past
  * the largest heap's size (64 MB) by a default trim too, newest or not */
+/* whether heap is in set within 2 s: a new heap is added at the set's next commit, a worker's. read 50 ms apart: a
+ * set read while the worker changes it fails Metal's validation, and the worker takes ~1 ms */
+static bool
+joins_set(id set, id<MTLHeap> heap) {
+  uint32_t i;
+  bool     joined;
+
+  for (i = 0u, joined = false; i < 40u && !joined; i++) {
+    usleep(50000u);
+    joined = [(id<MTLResidencySet>)set containsAllocation:heap];
+  }
+  return joined;
+}
+
 static bool
 check_large(GPUDevice *device) {
   GPUTexture    *large = NULL, *again = NULL, *smaller = NULL, *small = NULL, *big = NULL;
@@ -452,11 +467,10 @@ check_large(GPUDevice *device) {
   }
 
   @autoreleasepool {
-    /* 16 MB, then the same again */
+    /* 16 MB, then the same again; in the queues' set once the worker committed it */
     if (!(large = float_texture(device, 1024u, 1024u)) || !(heap = owned_texture(large).heap)
         || heap.size < (16u << 20) || heap.size > (17u << 20)
-        || ![(id<MTLResidencySet>)mt_commandQueue(GPUGetQueue(device, GPU_QUEUE_GRAPHICS, 0u))->poolResidency
-               containsAllocation:heap])
+        || !joins_set(mt_commandQueue(GPUGetQueue(device, GPU_QUEUE_GRAPHICS, 0u))->poolResidency, heap))
       goto cleanup;
     observe_release(heap, &kTrimmed);
     GPUDestroyTexture(large);
@@ -540,6 +554,113 @@ texture_heap(GPUTexture *texture) {
     heap = owned_texture(texture).heap;
   }
   return heap;
+}
+
+static GPUTexture*
+format_texture(GPUDevice *device, GPUFormat format, uint32_t width, uint32_t height) {
+  GPUTextureCreateInfo info    = {0};
+  GPUTexture          *texture = NULL;
+
+  info.dimension     = GPU_TEXTURE_DIMENSION_2D;
+  info.format        = format;
+  info.width         = width;
+  info.height        = height;
+  info.depthOrLayers = info.mipLevelCount = info.sampleCount = 1u;
+  info.usage         = GPU_TEXTURE_USAGE_SAMPLED | GPU_TEXTURE_USAGE_COPY_DST;
+  return GPUCreateTexture(device, &info, &texture) == GPU_OK ? texture : NULL;
+}
+
+enum {
+  APART_BURST = 48, /* 256 KB each: heaps grown to 8 MB */
+  APART_KEPT  = 16  /* 16 KB each, one made after every third of the burst */
+};
+
+/* pooled devices: textures of one format made among many of another (images kept, made during a burst of a pass's
+ * targets) sit in heaps of their own format; once the burst's are gone a full trim lets all of its heaps go, the kept
+ * ones holding only their format's first, small heaps. an empty heap of another format is taken over rather than one
+ * made; a small buffer's chain grows to fit the largest small one */
+static bool
+check_formats_apart(GPUDevice *device) {
+  GPUTexture *burst[APART_BURST] = {0}, *kept[APART_KEPT] = {0}, *other = NULL;
+  GPUBuffer  *little = NULL, *most = NULL;
+  id<MTLHeap> heaps[APART_BURST], keptHeaps[APART_KEPT], heap;
+  NSUInteger  keptBytes = 0u;
+  uint32_t    i, j, k, heapCount = 0u, keptCount = 0u;
+  bool        apart = false, small = false, adopted = false, fits = false, released;
+
+  if (!((GPUDeviceMT *)device->_priv)->resourcePool) {
+    printf("residency: formats apart skipped (no pool)\n");
+    return true;
+  }
+
+  @autoreleasepool {
+    GPUTrimDevice(device, GPU_TRIM_ALL);
+    for (i = 0u, k = 0u; i < APART_BURST; i++) {
+      if (!(burst[i] = format_texture(device, GPU_FORMAT_R8_UNORM, 512u, 512u)))
+        goto cleanup;
+      if (i % 3u == 0u && k < APART_KEPT && !(kept[k++] = format_texture(device, GPU_FORMAT_RGBA8_UNORM, 64u, 64u)))
+        goto cleanup;
+    }
+
+    for (i = 0u; i < APART_BURST; i++) {
+      if (!(heap = texture_heap(burst[i])))
+        goto cleanup;
+      for (j = 0u; j < heapCount && heaps[j] != heap; j++) {}
+      if (j == heapCount)
+        heaps[heapCount++] = heap;
+    }
+    apart = true;
+    for (i = 0u; i < APART_KEPT; i++) {
+      if (!(heap = texture_heap(kept[i])))
+        goto cleanup;
+      for (j = 0u; j < heapCount && apart; j++)
+        apart = heaps[j] != heap;
+      for (j = 0u; j < keptCount && keptHeaps[j] != heap; j++) {}
+      if (j == keptCount) {
+        keptHeaps[keptCount++] = heap;
+        keptBytes             += heap.size;
+      }
+    }
+    small = keptBytes <= (1u << 20);
+
+    for (i = 0u; i < heapCount; i++)
+      observe_release(heaps[i], &kApart);
+    for (i = 0u; i < APART_BURST; i++) {
+      GPUDestroyTexture(burst[i]);
+      burst[i] = NULL;
+    }
+
+    /* a third format's first: into one of the burst's empty heaps */
+    if (!(other = format_texture(device, GPU_FORMAT_RGBA16_FLOAT, 256u, 256u)) || !(heap = texture_heap(other)))
+      goto cleanup;
+    for (j = 0u; j < heapCount && !adopted; j++)
+      adopted = heaps[j] == heap;
+
+    /* the largest small buffer beside a small heap: a heap of its size */
+    if (!(little = shared_buffer(device, 4096u)) || !(most = shared_buffer(device, 4u << 20))
+        || !(heap = buffer_heap(most)))
+      goto cleanup;
+    fits = heap.size >= (4u << 20) && heap != buffer_heap(little);
+
+cleanup:
+    for (i = 0u; i < APART_BURST; i++)
+      GPUDestroyTexture(burst[i]);
+    GPUDestroyTexture(other);
+    GPUDestroyBuffer(little);
+    GPUDestroyBuffer(most);
+    GPUTrimDevice(device, GPU_TRIM_ALL);
+  }
+
+  released = heapCount && wait_releases(&kApart, heapCount);
+  for (i = 0u; i < APART_KEPT; i++)
+    GPUDestroyTexture(kept[i]);
+  GPUTrimDevice(device, GPU_TRIM_ALL);
+
+  printf("residency: formats apart=%s kept in %u heaps of %lu KB (burst %u heaps) let go=%s adopted=%s"
+         " largest small buffer fits=%s result=%s\n",
+         apart ? "yes" : "no", keptCount, (unsigned long)(keptBytes >> 10), heapCount, released ? "yes" : "no",
+         adopted ? "yes" : "no", fits ? "yes" : "no", apart && small && released && adopted && fits ? "pass" : "fail");
+  return apart && small && released && adopted && fits;
 }
 
 /* source's bytes into large at offset, then out of it into readback */
@@ -729,9 +850,9 @@ set_bytes(id set) {
   return (NSUInteger)[(id<MTLResidencySet>)set allocatedSize];
 }
 
-/* a new heap joins every queue's set at once, mapped (the set's commit) off the thread making its resource: on a
- * worker, which needs no submit; with none (GPU_POOL_RESIDENT_WORKER=0), by the first work committed after it, which
- * then reads and writes it */
+/* a new heap joins every queue's set, mapped (the set's commit) off the thread making its resource: on a worker, which
+ * needs no submit; with none (GPU_POOL_RESIDENT_WORKER=0), by the first work committed after it, which then reads and
+ * writes it */
 static bool
 check_resident_later(GPUAdapter *adapter, GPUDevice *device) {
   GPUQueueSubmitInfo submit  = {0};
@@ -759,9 +880,10 @@ check_resident_later(GPUAdapter *adapter, GPUDevice *device) {
     before = set_bytes(set);
     if (!(worked = probe_buffer(device, 32u << 20)) || !(heap = buffer_heap(worked)))
       goto cleanup;
-    for (i = 0u; i < 2000u && set_bytes(set) < before + heap.size; i++)
-      usleep(1000u);
-    byWorker = set_bytes(set) >= before + heap.size;
+    for (i = 0u; i < 40u && !byWorker; i++) {
+      usleep(50000u); /* apart, as in joins_set */
+      byWorker = set_bytes(set) >= before + heap.size;
+    }
 
     /* none: left to the first work */
     setenv("GPU_POOL_WARM", "0", 1);
@@ -781,8 +903,7 @@ check_resident_later(GPUAdapter *adapter, GPUDevice *device) {
     before = set_bytes(set);
     if (!(large = probe_buffer(later, 32u << 20)) || !(heap = buffer_heap(large)))
       goto cleanup;
-    listed   = [(id<MTLResidencySet>)set containsAllocation:heap];
-    unmapped = set_bytes(set) == before;
+    unmapped = set_bytes(set) == before && ![(id<MTLResidencySet>)set containsAllocation:heap];
 
     if (!encode_through(queue, source, large, readback, 20u << 20, &command))
       goto cleanup;
@@ -795,6 +916,7 @@ check_resident_later(GPUAdapter *adapter, GPUDevice *device) {
     if (GPUWaitFence(fence, UINT64_C(5000000000)) != GPU_OK)
       goto cleanup;
     finish_pending(queue);
+    listed = [(id<MTLResidencySet>)set containsAllocation:heap];
     mapped = set_bytes(set) >= before + heap.size;
     read   = probe_read(readback, 9u, "mapped by its first work");
 
@@ -810,9 +932,9 @@ cleanup:
     GPUTrimDevice(device, GPU_TRIM_ALL);
   }
 
-  printf("residency: resident later by a worker=%s; without one listed=%s unmapped=%s mapped by its work=%s read=%s"
+  printf("residency: resident later by a worker=%s; without one unmapped=%s listed=%s mapped by its work=%s read=%s"
          " result=%s\n",
-         byWorker ? "yes" : "no", listed ? "yes" : "no", unmapped ? "yes" : "no", mapped ? "yes" : "no",
+         byWorker ? "yes" : "no", unmapped ? "yes" : "no", listed ? "yes" : "no", mapped ? "yes" : "no",
          read ? "yes" : "no", byWorker && listed && unmapped && mapped && read ? "pass" : "fail");
   return byWorker && listed && unmapped && mapped && read;
 }
@@ -827,7 +949,7 @@ main(void) {
   const char          *requested;
   GPUResult            result;
   int                  status = 1;
-  bool                 empty, completed, discarded, large, trimmed, later;
+  bool                 empty, completed, discarded, large, apart, trimmed, later;
 
   requested = getenv("GPU_METAL_MODE");
   atomic_init(&kCompleted.count, 0u);
@@ -836,12 +958,14 @@ main(void) {
   atomic_init(&kHeld.count, 0u);
   atomic_init(&kBusy.count, 0u);
   atomic_init(&kKept.count, 0u);
+  atomic_init(&kApart.count, 0u);
   kCompleted.signal = dispatch_semaphore_create(0);
   kDiscarded.signal = dispatch_semaphore_create(0);
   kTrimmed.signal   = dispatch_semaphore_create(0);
   kHeld.signal      = dispatch_semaphore_create(0);
   kBusy.signal      = dispatch_semaphore_create(0);
   kKept.signal      = dispatch_semaphore_create(0);
+  kApart.signal     = dispatch_semaphore_create(0);
   @autoreleasepool {
     if (GPUCreateInstance(NULL, &instance) != GPU_OK)
       goto cleanup;
@@ -876,9 +1000,10 @@ main(void) {
     completed = check_completed(device);
     discarded = check_discarded(device);
     large     = check_large(device);
+    apart     = check_formats_apart(device);
     trimmed   = check_trim_in_use(device);
     later     = check_resident_later(adapter, device);
-    status = empty && completed && discarded && large && trimmed && later ? 0 : 1;
+    status = empty && completed && discarded && large && apart && trimmed && later ? 0 : 1;
 
 cleanup:
     GPUDestroyDevice(device);
@@ -890,5 +1015,6 @@ cleanup:
   dispatch_release(kHeld.signal);
   dispatch_release(kBusy.signal);
   dispatch_release(kKept.signal);
+  dispatch_release(kApart.signal);
   return status;
 }

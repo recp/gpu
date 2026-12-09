@@ -511,7 +511,7 @@ mt_createTexture(GPUDevice                  *__restrict device,
     return result;
   }
 
-  nativeTexture = storageMode != MTLStorageModeMemoryless ? mt_poolTexture(deviceMT, desc) : nil;
+  nativeTexture = storageMode != MTLStorageModeMemoryless ? mt_poolTexture(deviceMT, desc, info->format) : nil;
   if (!nativeTexture)
     nativeTexture = [deviceMT->device newTextureWithDescriptor:desc];
   [desc release];
