@@ -27,7 +27,8 @@
  * once the GPU is done with it, as for a dedicated allocation. empty blocks
  * stay until gpuSubTrim (device wait idle, GPUTrimDevice) or gpuSubDestroy.
  * a resource over maxResourceSize (to maxLargeSize) is alone in a block of
- * about its size, kept for the next one of its key that fits.
+ * about its size, kept for the next one of its key that fits; one a full
+ * trim finds in use goes with its resource instead.
  */
 
 #ifndef gpu_suballoc_internal_h
@@ -56,6 +57,7 @@ typedef struct GPUSubBlock {
   uint32_t     freeCapacity;
   uint32_t     key;
   bool         large; /* one resource over maxResourceSize at a time */
+  bool         letGo; /* large, in use at a full trim: goes when its resource does, not kept */
 } GPUSubBlock;
 
 typedef struct GPUSubAllocatorInfo {
@@ -131,7 +133,8 @@ GPU_HIDE
 void
 gpuSubFree(GPUSubAllocator *alloc, const GPUSubAllocation *allocation);
 
-/* empty blocks go back, but the newest of each key where keepNewest */
+/* empty blocks go back, but the newest of each key where keepNewest; without
+ * it (a full trim) a large one still in use goes once its range is freed */
 GPU_HIDE
 void
 gpuSubTrim(GPUSubAllocator *alloc, bool keepNewest);

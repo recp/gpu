@@ -462,6 +462,8 @@ gpuSubMakeQueued(GPUSubAllocator *alloc) {
   return made ? 1 : -1;
 }
 
+/* a large block a full trim found in use goes with its resource: freed after the trim (the GPU was still on it, or
+ * it was destroyed after), it would otherwise be kept empty, for a next one that resting may never ask for */
 GPU_HIDE
 void
 gpuSubFree(GPUSubAllocator *alloc, const GPUSubAllocation *allocation) {
@@ -516,7 +518,22 @@ gpuSubFree(GPUSubAllocator *alloc, const GPUSubAllocation *allocation) {
   }
 
   block->used -= size;
+
+  if (block->letGo && !block->used) {
+    for (lo = 0u; lo < alloc->blockCount && alloc->blocks[lo] != block; lo++) {}
+    if (lo < alloc->blockCount) {
+      memmove(&alloc->blocks[lo], &alloc->blocks[lo + 1u], (alloc->blockCount - lo - 1u) * sizeof(*alloc->blocks));
+      alloc->blockCount--;
+    } else {
+      block = NULL;
+    }
+  } else {
+    block = NULL;
+  }
   SUB_UNLOCK(alloc);
+
+  if (block)
+    gpuSub__releaseBlock(alloc, block);
 }
 
 GPU_HIDE
@@ -546,6 +563,8 @@ gpuSubTrim(GPUSubAllocator *alloc, bool keepNewest) {
       continue;
     }
 
+    if (!keepNewest && block->large)
+      block->letGo = true;
     alloc->blocks[kept++] = block;
   }
   alloc->blockCount = kept;
