@@ -263,6 +263,28 @@ check_large(const GPUSubAllocatorInfo *base) {
   if (alloc.blockCount)
     return fprintf(stderr, "suballoc: trimming all kept %u blocks\n", alloc.blockCount), 1;
 
+  /* a full trim with large ones in use: each block goes once its range is freed, not kept for a next one that may
+   * never come; one made after the trim is kept as before */
+  if (!gpuSubAllocate(&alloc, 0u, 5u * mb, 256u, &a) || !gpuSubAllocate(&alloc, 1u, 6u * mb, 256u, &b))
+    return 1;
+  i = blocksGone;
+  gpuSubTrim(&alloc, false);
+  if (alloc.blockCount != 2u || blocksGone != i)
+    return fprintf(stderr, "suballoc: a full trim let go of large blocks in use\n"), 1;
+  gpuSubFree(&alloc, &a);
+  if (alloc.blockCount != 1u || blocksGone != i + 1u)
+    return fprintf(stderr, "suballoc: a large block in use at a full trim kept once freed\n"), 1;
+  if (!gpuSubAllocate(&alloc, 0u, 5u * mb, 256u, &a) || alloc.blockCount != 2u)
+    return 1;
+  gpuSubFree(&alloc, &a);
+  gpuSubFree(&alloc, &b);
+  if (alloc.blockCount != 1u || blocksGone != i + 2u || alloc.blocks[0]->key != 0u)
+    return fprintf(stderr, "suballoc: after a full trim %u blocks kept (%u gone), not the one made after it\n",
+                   alloc.blockCount, blocksGone - i), 1;
+  gpuSubTrim(&alloc, false);
+  if (alloc.blockCount)
+    return fprintf(stderr, "suballoc: trimming all kept %u blocks\n", alloc.blockCount), 1;
+
   gpuSubDestroy(&alloc);
   if (blocksMade - made != blocksGone - gone)
     return fprintf(stderr, "suballoc: large blocks made %u, gone %u\n", blocksMade - made, blocksGone - gone), 1;
