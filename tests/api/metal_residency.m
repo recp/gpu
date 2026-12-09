@@ -16,6 +16,8 @@
 
 #include "../../src/backend/mt/common.h"
 #import <objc/runtime.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 enum {
   RESIDENCY_COMMANDS = 4,
@@ -23,7 +25,8 @@ enum {
   RESIDENCY_HEIGHT   = 4,
   RESIDENCY_LAYERS   = 4,
   RESIDENCY_ROW      = RESIDENCY_WIDTH * 4,
-  RESIDENCY_BYTES    = RESIDENCY_ROW * RESIDENCY_HEIGHT * RESIDENCY_LAYERS
+  RESIDENCY_BYTES    = RESIDENCY_ROW * RESIDENCY_HEIGHT * RESIDENCY_LAYERS,
+  LARGE_PROBE        = 64u << 10
 };
 
 typedef struct ReleaseState {
@@ -48,6 +51,9 @@ typedef struct Resources {
 static ReleaseState kCompleted;
 static ReleaseState kDiscarded;
 static ReleaseState kTrimmed;
+static ReleaseState kHeld;
+static ReleaseState kBusy;
+static ReleaseState kKept;
 static char         kReleaseKey;
 
 @implementation ReleaseObserver
@@ -69,15 +75,20 @@ observe_release(id allocation, ReleaseState *state) {
 }
 
 static bool
-wait_releases(ReleaseState *state, uint32_t expected) {
+wait_releases_for(ReleaseState *state, uint32_t expected, int64_t ns) {
   dispatch_time_t deadline;
 
-  deadline = dispatch_time(DISPATCH_TIME_NOW, INT64_C(1000000000));
+  deadline = dispatch_time(DISPATCH_TIME_NOW, ns);
   while (atomic_load_explicit(&state->count, memory_order_acquire) < expected) {
     if (dispatch_semaphore_wait(state->signal, deadline) != 0)
       return false;
   }
   return atomic_load_explicit(&state->count, memory_order_acquire) == expected;
+}
+
+static bool
+wait_releases(ReleaseState *state, uint32_t expected) {
+  return wait_releases_for(state, expected, INT64_C(1000000000));
 }
 
 static uint8_t
@@ -501,6 +512,311 @@ cleanup:
   return correct && released;
 }
 
+static GPUBuffer*
+probe_buffer(GPUDevice *device, uint64_t bytes) {
+  GPUBufferCreateInfo info   = {0};
+  GPUBuffer          *buffer = NULL;
+
+  info.sizeBytes = bytes;
+  info.usage     = GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST;
+  return GPUCreateBuffer(device, &info, &buffer) == GPU_OK ? buffer : NULL;
+}
+
+static id<MTLHeap>
+buffer_heap(GPUBuffer *buffer) {
+  id<MTLHeap> heap;
+
+  @autoreleasepool {
+    heap = ((id<MTLBuffer>)buffer->_priv).heap;
+  }
+  return heap;
+}
+
+static id<MTLHeap>
+texture_heap(GPUTexture *texture) {
+  id<MTLHeap> heap;
+
+  @autoreleasepool {
+    heap = owned_texture(texture).heap;
+  }
+  return heap;
+}
+
+/* source's bytes into large at offset, then out of it into readback */
+static bool
+encode_through(GPUQueue          *queue,
+               GPUBuffer         *source,
+               GPUBuffer         *large,
+               GPUBuffer         *readback,
+               uint64_t           offset,
+               GPUCommandBuffer **outCommand) {
+  GPUBufferCopyRegion     region  = {0};
+  GPUBufferBarrier        buffer  = {0};
+  GPUBarrierBatch         barrier = {0};
+  GPUTransferPassEncoder *pass;
+
+  if (GPUAcquireCommandBuffer(queue, "large probe", outCommand) != GPU_OK)
+    return false;
+
+  if (!(pass = GPUBeginTransferPass(*outCommand, "large write")))
+    return false;
+
+  region.dstOffset = offset;
+  region.sizeBytes = LARGE_PROBE;
+  GPUCopyBufferToBuffer(pass, source, large, &region);
+  GPUEndTransferPass(pass);
+
+  buffer.buffer              = large;
+  buffer.srcAccess           = GPU_ACCESS_TRANSFER_WRITE;
+  buffer.dstAccess           = GPU_ACCESS_TRANSFER_READ;
+  buffer.offset              = offset;
+  buffer.sizeBytes           = LARGE_PROBE;
+  barrier.pBufferBarriers    = &buffer;
+  barrier.bufferBarrierCount = 1u;
+  barrier.srcStages          = GPU_STAGE_TRANSFER;
+  barrier.dstStages          = GPU_STAGE_TRANSFER;
+  GPUEncodeBarriers(*outCommand, &barrier);
+
+  if (!(pass = GPUBeginTransferPass(*outCommand, "large readback")))
+    return false;
+
+  region.srcOffset = offset;
+  region.dstOffset = 0u;
+  GPUCopyBufferToBuffer(pass, large, readback, &region);
+  GPUEndTransferPass(pass);
+  return true;
+}
+
+static bool
+probe_filled(GPUBuffer *source, GPUBuffer *readback, uint32_t epoch) {
+  uint8_t *bytes;
+  uint32_t i;
+
+  if (!(bytes = GPUGetBufferHostAddress(source)) || !GPUGetBufferHostAddress(readback))
+    return false;
+
+  for (i = 0u; i < LARGE_PROBE; i++)
+    bytes[i] = payload(i, epoch);
+  memset(GPUGetBufferHostAddress(readback), 0xa5, LARGE_PROBE);
+  return true;
+}
+
+static bool
+probe_read(GPUBuffer *readback, uint32_t epoch, const char *what) {
+  const uint8_t *bytes;
+  uint32_t       i;
+
+  bytes = GPUGetBufferHostAddress(readback);
+  for (i = 0u; i < LARGE_PROBE; i++) {
+    if (bytes[i] != payload(i, epoch)) {
+      fprintf(stderr, "residency: %s readback %u got=%u expected=%u\n", what, i, bytes[i], payload(i, epoch));
+      return false;
+    }
+  }
+  return true;
+}
+
+/* a full trim with large pooled resources alive: their heaps stay resident while they live, and go with them, no
+ * later trim needed (kept, they'd wait empty for a next one that may never come); one the GPU is still on only once
+ * it's done. one made after the trim is kept when it goes, for the next that fits */
+static bool
+check_trim_in_use(GPUDevice *device) {
+  GPUQueueSubmitExInfo  submit = {0};
+  GPUQueueSemaphoreWait wait   = {0};
+  GPUCommandBuffer     *command = NULL;
+  GPUTexture           *held = NULL, *fresh = NULL, *again = NULL;
+  GPUBuffer            *busy = NULL, *source = NULL, *readback = NULL;
+  GPUSemaphore         *gate  = NULL;
+  GPUFence             *fence = NULL;
+  GPUQueue             *queue;
+  id                    set;
+  id<MTLHeap>           heldHeap, busyHeap, freshHeap = nil;
+  bool                  correct = false, resident = false, heldGone = false, busyWaited = false, busyGone = false;
+  bool                  read = false, kept = false, released = true;
+
+  if (!((GPUDeviceMT *)device->_priv)->resourcePool) {
+    printf("residency: trim in use skipped (no pool)\n");
+    return true;
+  }
+
+  queue = GPUGetQueue(device, GPU_QUEUE_GRAPHICS, 0u);
+  set   = mt_commandQueue(queue)->poolResidency;
+  @autoreleasepool {
+    if (GPUCreateFence(device, NULL, &fence) != GPU_OK || GPUCreateSemaphore(device, NULL, &gate) != GPU_OK
+        || !(source = probe_buffer(device, LARGE_PROBE)) || !(readback = probe_buffer(device, LARGE_PROBE))
+        || !probe_filled(source, readback, 5u)
+        || !(held = float_texture(device, 1024u, 1024u)) || !(busy = probe_buffer(device, 8u << 20))
+        || !(heldHeap = texture_heap(held)) || !(busyHeap = buffer_heap(busy)) || heldHeap == busyHeap)
+      goto cleanup;
+
+    observe_release(heldHeap, &kHeld);
+    observe_release(busyHeap, &kBusy);
+
+    /* work on the large buffer the GPU holds back till the gate opens */
+    if (!encode_through(queue, source, busy, readback, 6u << 20, &command))
+      goto cleanup;
+
+    wait.semaphore            = gate;
+    wait.value                = 1u;
+    wait.waitStages           = GPU_STAGE_TRANSFER;
+    submit.ppCommandBuffers   = &command;
+    submit.commandBufferCount = 1u;
+    submit.pWaits             = &wait;
+    submit.waitCount          = 1u;
+    submit.fence              = fence;
+    if (GPUQueueSubmitEx(queue, &submit) != GPU_OK)
+      goto cleanup;
+    command = NULL;
+
+    GPUTrimDevice(device, GPU_TRIM_ALL);
+    resident = [(id<MTLResidencySet>)set containsAllocation:heldHeap]
+               && [(id<MTLResidencySet>)set containsAllocation:busyHeap];
+
+    /* the texture's heap goes with it; the buffer's once the GPU is done with it */
+    GPUDestroyTexture(held);
+    GPUDestroyBuffer(busy);
+    held       = NULL;
+    busy       = NULL;
+    heldGone   = wait_releases(&kHeld, 1u);
+    busyWaited = !wait_releases_for(&kBusy, 1u, INT64_C(50000000));
+    [(id<MTLSharedEvent>)gate->_priv setSignaledValue:1u];
+    if (GPUWaitFence(fence, UINT64_C(5000000000)) != GPU_OK)
+      goto cleanup;
+    finish_pending(queue);
+    busyGone = wait_releases(&kBusy, 1u);
+    read     = probe_read(readback, 5u, "trimmed in use");
+
+    /* made after the trim: kept when it goes, taken again by the next of its size */
+    if (!(fresh = float_texture(device, 1024u, 1024u)) || !(freshHeap = texture_heap(fresh)))
+      goto cleanup;
+    observe_release(freshHeap, &kKept);
+    GPUDestroyTexture(fresh);
+    fresh = NULL;
+    if (!(again = float_texture(device, 1024u, 1024u)))
+      goto cleanup;
+    kept = texture_heap(again) == freshHeap && atomic_load_explicit(&kKept.count, memory_order_acquire) == 0u;
+
+    correct = resident && heldGone && busyWaited && busyGone && read && kept;
+
+cleanup:
+    if (gate)
+      [(id<MTLSharedEvent>)gate->_priv setSignaledValue:1u];
+    if (command)
+      GPUDiscardCommandBuffer(command);
+    finish_pending(queue);
+    GPUDestroyTexture(held);
+    GPUDestroyTexture(fresh);
+    GPUDestroyTexture(again);
+    GPUDestroyBuffer(busy);
+    GPUDestroyBuffer(source);
+    GPUDestroyBuffer(readback);
+    GPUDestroySemaphore(gate);
+    GPUDestroyFence(fence);
+    GPUTrimDevice(device, GPU_TRIM_ALL);
+  }
+
+  if (freshHeap)
+    released = wait_releases(&kKept, 1u);
+  printf("residency: trim in use resident=%s texture's heap gone=%s buffer's after the GPU=%s/%s read=%s kept after=%s"
+         " result=%s\n",
+         resident ? "yes" : "no", heldGone ? "yes" : "no", busyWaited ? "yes" : "no", busyGone ? "yes" : "no",
+         read ? "yes" : "no", kept ? "yes" : "no", correct && released ? "pass" : "fail");
+  return correct && released;
+}
+
+static NSUInteger
+set_bytes(id set) {
+  return (NSUInteger)[(id<MTLResidencySet>)set allocatedSize];
+}
+
+/* a new heap joins every queue's set at once, mapped (the set's commit) off the thread making its resource: on a
+ * worker, which needs no submit; with none (GPU_POOL_RESIDENT_WORKER=0), by the first work committed after it, which
+ * then reads and writes it */
+static bool
+check_resident_later(GPUAdapter *adapter, GPUDevice *device) {
+  GPUQueueSubmitInfo submit  = {0};
+  GPUCommandBuffer  *command = NULL;
+  GPUDevice         *later   = NULL;
+  GPUBuffer         *worked = NULL, *large = NULL, *source = NULL, *readback = NULL;
+  GPUFence          *fence = NULL;
+  GPUQueue          *queue;
+  GPUResult          result;
+  id                 set;
+  id<MTLHeap>        heap;
+  NSUInteger         before;
+  uint32_t           i;
+  bool               byWorker = false, listed = false, unmapped = false, mapped = false, read = false;
+
+  if (!((GPUDeviceMT *)device->_priv)->resourcePool) {
+    printf("residency: resident later skipped (no pool)\n");
+    return true;
+  }
+
+  @autoreleasepool {
+    /* the worker's */
+    GPUTrimDevice(device, GPU_TRIM_ALL);
+    set    = mt_commandQueue(GPUGetQueue(device, GPU_QUEUE_GRAPHICS, 0u))->poolResidency;
+    before = set_bytes(set);
+    if (!(worked = probe_buffer(device, 32u << 20)) || !(heap = buffer_heap(worked)))
+      goto cleanup;
+    for (i = 0u; i < 2000u && set_bytes(set) < before + heap.size; i++)
+      usleep(1000u);
+    byWorker = set_bytes(set) >= before + heap.size;
+
+    /* none: left to the first work */
+    setenv("GPU_POOL_WARM", "0", 1);
+    setenv("GPU_POOL_RESIDENT_WORKER", "0", 1);
+    result = GPUCreateDevice(adapter, NULL, &later);
+    unsetenv("GPU_POOL_WARM");
+    unsetenv("GPU_POOL_RESIDENT_WORKER");
+    if (result != GPU_OK || !((GPUDeviceMT *)later->_priv)->resourcePool)
+      goto cleanup;
+
+    queue = GPUGetQueue(later, GPU_QUEUE_GRAPHICS, 0u);
+    set   = mt_commandQueue(queue)->poolResidency;
+    if (GPUCreateFence(later, NULL, &fence) != GPU_OK || !(source = probe_buffer(later, LARGE_PROBE))
+        || !(readback = probe_buffer(later, LARGE_PROBE)) || !probe_filled(source, readback, 9u))
+      goto cleanup;
+
+    before = set_bytes(set);
+    if (!(large = probe_buffer(later, 32u << 20)) || !(heap = buffer_heap(large)))
+      goto cleanup;
+    listed   = [(id<MTLResidencySet>)set containsAllocation:heap];
+    unmapped = set_bytes(set) == before;
+
+    if (!encode_through(queue, source, large, readback, 20u << 20, &command))
+      goto cleanup;
+    submit.ppCommandBuffers   = &command;
+    submit.commandBufferCount = 1u;
+    submit.fence              = fence;
+    if (GPUQueueSubmit(queue, &submit) != GPU_OK)
+      goto cleanup;
+    command = NULL;
+    if (GPUWaitFence(fence, UINT64_C(5000000000)) != GPU_OK)
+      goto cleanup;
+    finish_pending(queue);
+    mapped = set_bytes(set) >= before + heap.size;
+    read   = probe_read(readback, 9u, "mapped by its first work");
+
+cleanup:
+    if (command)
+      GPUDiscardCommandBuffer(command);
+    GPUDestroyBuffer(worked);
+    GPUDestroyBuffer(large);
+    GPUDestroyBuffer(source);
+    GPUDestroyBuffer(readback);
+    GPUDestroyFence(fence);
+    GPUDestroyDevice(later);
+    GPUTrimDevice(device, GPU_TRIM_ALL);
+  }
+
+  printf("residency: resident later by a worker=%s; without one listed=%s unmapped=%s mapped by its work=%s read=%s"
+         " result=%s\n",
+         byWorker ? "yes" : "no", listed ? "yes" : "no", unmapped ? "yes" : "no", mapped ? "yes" : "no",
+         read ? "yes" : "no", byWorker && listed && unmapped && mapped && read ? "pass" : "fail");
+  return byWorker && listed && unmapped && mapped && read;
+}
+
 int
 main(void) {
   GPUAdapterProperties properties = {0};
@@ -511,15 +827,21 @@ main(void) {
   const char          *requested;
   GPUResult            result;
   int                  status = 1;
-  bool                 empty, completed, discarded, large;
+  bool                 empty, completed, discarded, large, trimmed, later;
 
   requested = getenv("GPU_METAL_MODE");
   atomic_init(&kCompleted.count, 0u);
   atomic_init(&kDiscarded.count, 0u);
   atomic_init(&kTrimmed.count, 0u);
+  atomic_init(&kHeld.count, 0u);
+  atomic_init(&kBusy.count, 0u);
+  atomic_init(&kKept.count, 0u);
   kCompleted.signal = dispatch_semaphore_create(0);
   kDiscarded.signal = dispatch_semaphore_create(0);
   kTrimmed.signal   = dispatch_semaphore_create(0);
+  kHeld.signal      = dispatch_semaphore_create(0);
+  kBusy.signal      = dispatch_semaphore_create(0);
+  kKept.signal      = dispatch_semaphore_create(0);
   @autoreleasepool {
     if (GPUCreateInstance(NULL, &instance) != GPU_OK)
       goto cleanup;
@@ -554,7 +876,9 @@ main(void) {
     completed = check_completed(device);
     discarded = check_discarded(device);
     large     = check_large(device);
-    status = empty && completed && discarded && large ? 0 : 1;
+    trimmed   = check_trim_in_use(device);
+    later     = check_resident_later(adapter, device);
+    status = empty && completed && discarded && large && trimmed && later ? 0 : 1;
 
 cleanup:
     GPUDestroyDevice(device);
@@ -563,5 +887,8 @@ cleanup:
   dispatch_release(kCompleted.signal);
   dispatch_release(kDiscarded.signal);
   dispatch_release(kTrimmed.signal);
+  dispatch_release(kHeld.signal);
+  dispatch_release(kBusy.signal);
+  dispatch_release(kKept.signal);
   return status;
 }
