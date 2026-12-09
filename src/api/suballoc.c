@@ -216,29 +216,57 @@ gpuSub__addBlock(GPUSubAllocator *alloc, GPUSubBlock *block) {
   return true;
 }
 
-/* where a key sits in a warm-up's queue: under the lock; -1 not there */
+/* keys of the same memory: apart only in the classes' bits */
+static bool
+gpuSub__sameMemory(const GPUSubAllocator *alloc, uint32_t a, uint32_t b) {
+  return ((a ^ b) & ~alloc->info.classMask) == 0u;
+}
+
+/* where a key's memory sits in a warm-up's queue (its first block, of any class): under the lock; -1 not there */
 static int
 gpuSub__warmFind(const GPUSubAllocator *alloc, uint32_t key) {
   uint32_t i;
 
   for (i = 0u; i < alloc->warmCount; i++) {
-    if (alloc->warmKeys[i] == key)
+    if (gpuSub__sameMemory(alloc, alloc->warmKeys[i], key))
       return (int)i;
   }
 
   return -1;
 }
 
+/* a small block of key's memory, of any class */
 static bool
 gpuSub__hasKey(const GPUSubAllocator *alloc, uint32_t key) {
   uint32_t i;
 
   for (i = 0u; i < alloc->blockCount; i++) {
-    if (alloc->blocks[i]->key == key && !alloc->blocks[i]->large)
+    if (gpuSub__sameMemory(alloc, alloc->blocks[i]->key, key) && !alloc->blocks[i]->large)
       return true;
   }
 
   return false;
+}
+
+/* an empty small block of key's memory but another class, of at least size and at most most, the largest such: key's
+ * now. Under the lock; NULL: none */
+static GPUSubBlock*
+gpuSub__adopt(GPUSubAllocator *alloc, uint32_t key, uint64_t size, uint64_t most) {
+  GPUSubBlock *block, *best;
+  uint32_t     i;
+
+  best = NULL;
+  for (i = 0u; i < alloc->blockCount; i++) {
+    block = alloc->blocks[i];
+    if (!block->large && !block->used && block->key != key && gpuSub__sameMemory(alloc, block->key, key)
+        && block->size >= size && block->size <= most && (!best || block->size > best->size))
+      best = block;
+  }
+
+  if (best)
+    best->key = key;
+
+  return best;
 }
 
 /* a resource over maxResourceSize: alone in a block of about its size, which stays when it goes, for the next of its
@@ -258,6 +286,7 @@ gpuSub__allocateLarge(GPUSubAllocator  *alloc,
   uint32_t     i, kept, goneCount;
   bool         placed;
 
+  key      &= ~alloc->info.classMask; /* alone in its block: no class to keep apart from */
   blockSize = (size + GPU_SUB_LARGE_GRAIN - 1u) & ~(GPU_SUB_LARGE_GRAIN - 1u);
   if (size > alloc->info.maxLargeSize || blockSize < size)
     return false;
@@ -357,9 +386,10 @@ gpuSubAllocate(GPUSubAllocator  *alloc,
       placed = gpuSub__place(block, size, alignment, &offset);
   }
 
-  /* a key a warm-up is making the first block of: the caller allocates
-   * this one itself, as without a pool, rather than wait for that block
-   * or make another (the allocation is small; a block is milliseconds) */
+  /* a key a warm-up is making the first block of (of its memory): the
+   * caller allocates this one itself, as without a pool, rather than wait
+   * for that block or make another (the allocation is small; a block is
+   * milliseconds) */
   if (!placed && gpuSub__warmFind(alloc, key) >= 0) {
     SUB_UNLOCK(alloc);
     return false;
@@ -367,19 +397,23 @@ gpuSubAllocate(GPUSubAllocator  *alloc,
 
   if (!placed) {
     blockSize = gpuSub__blockSize(alloc, key, size);
-    SUB_UNLOCK(alloc);
-
-    if (!(block = gpuSub__makeBlock(alloc, key, blockSize)))
-      return false;
-
-    SUB_LOCK(alloc);
-    if (!gpuSub__addBlock(alloc, block)) {
+    if ((block = gpuSub__adopt(alloc, key, size, blockSize))) {
+      placed = gpuSub__place(block, size, alignment, &offset);
+    } else {
       SUB_UNLOCK(alloc);
-      gpuSub__releaseBlock(alloc, block);
-      return false;
-    }
 
-    placed = gpuSub__place(block, size, alignment, &offset);
+      if (!(block = gpuSub__makeBlock(alloc, key, blockSize)))
+        return false;
+
+      SUB_LOCK(alloc);
+      if (!gpuSub__addBlock(alloc, block)) {
+        SUB_UNLOCK(alloc);
+        gpuSub__releaseBlock(alloc, block);
+        return false;
+      }
+
+      placed = gpuSub__place(block, size, alignment, &offset);
+    }
   }
 
   SUB_UNLOCK(alloc);
@@ -396,8 +430,9 @@ gpuSubAllocate(GPUSubAllocator  *alloc,
 
 /* the first blocks of keys, queued by a warm-up and made by its threads
  * (gpuSubMakeQueued) before anything asks for them; until a key's block is
- * there, its allocations go to the caller (gpuSubAllocate). Keys with a
- * block already, or queued, are passed over */
+ * there, its allocations go to the caller (gpuSubAllocate), those of its
+ * other classes too, which then take it over. Keys with a block of their
+ * memory already, or queued, are passed over */
 GPU_HIDE
 void
 gpuSubQueue(GPUSubAllocator *alloc, const uint32_t *keys, uint32_t count) {

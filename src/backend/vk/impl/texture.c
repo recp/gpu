@@ -1433,7 +1433,7 @@ vk_createTexture(GPUDevice                  *__restrict device,
     return GPU_ERROR_UNSUPPORTED;
   }
 
-  if (vk_poolBindImage(deviceVk, state.image, imageInfo.tiling, memoryTypeIndex, memoryFlags,
+  if (vk_poolBindImage(deviceVk, state.image, imageInfo.format, imageInfo.tiling, memoryTypeIndex, memoryFlags,
                        &state.memory, &state.poolRange))
     goto bound;
 

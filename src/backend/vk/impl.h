@@ -344,6 +344,7 @@ GPU_HIDE
 bool
 vk_poolBindImage(GPUDeviceVk          *deviceVk,
                  VkImage               image,
+                 VkFormat              format,
                  VkImageTiling         tiling,
                  uint32_t              memoryTypeIndex,
                  VkMemoryPropertyFlags memoryFlags,

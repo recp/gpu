@@ -30,8 +30,10 @@
 #include <string.h>
 
 enum {
-  DX12_POOL_TYPE_MASK = 0xfu,
-  DX12_POOL_TEXTURES  = 1u << 4
+  DX12_POOL_TYPE_MASK   = 0xfu,
+  DX12_POOL_TEXTURES    = 1u << 4,
+  DX12_POOL_CLASS_SHIFT = 8u,
+  DX12_POOL_CLASS       = 0xffffu << DX12_POOL_CLASS_SHIFT /* a texture's format (GPUSubAllocatorInfo.classMask) */
 };
 
 #define DX12_POOL_FIRST_BLOCK   ((uint64_t)2u << 20)
@@ -98,6 +100,7 @@ dx12_initResourcePool(GPUDeviceDX12 *deviceDX12) {
   info.largestBlockSize = DX12_POOL_LARGEST_BLOCK;
   info.maxResourceSize  = DX12_POOL_MAX_RESOURCE;
   info.maxLargeSize     = GPU_SUB_LARGE_MAX;
+  info.classMask        = DX12_POOL_CLASS;
 
   if (!gpuSubInit(pool, &info)) {
     free(pool);
@@ -242,7 +245,8 @@ dx12_poolPlaceTexture(GPUDeviceDX12             *deviceDX12,
       || allocationInfo.SizeInBytes > DX12_POOL_MAX_RESOURCE)
     return false;
 
-  return dx12__poolPlace(deviceDX12, (uint32_t)D3D12_HEAP_TYPE_DEFAULT | DX12_POOL_TEXTURES,
+  return dx12__poolPlace(deviceDX12, (uint32_t)D3D12_HEAP_TYPE_DEFAULT | DX12_POOL_TEXTURES
+                                     | (((uint32_t)desc->Format << DX12_POOL_CLASS_SHIFT) & DX12_POOL_CLASS),
                          allocationInfo.SizeInBytes, allocationInfo.Alignment,
                          &placed, initialState, outResource, outRange);
 }

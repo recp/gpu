@@ -22,10 +22,11 @@
  * instead of an allocation of its own: allocating is a kernel call and
  * drivers cap how many allocations a device holds. a key names what may
  * share a block (memory type, buffers or images, mapping, allocation
- * flags); blocks grow from firstBlockSize to largestBlockSize as a key
- * needs more. a free range goes back at once, so a resource is freed only
- * once the GPU is done with it, as for a dedicated allocation. empty blocks
- * stay until gpuSubTrim (device wait idle, GPUTrimDevice) or gpuSubDestroy.
+ * flags, an image's format class); blocks grow from firstBlockSize to
+ * largestBlockSize as a key needs more. a free range goes back at once, so
+ * a resource is freed only once the GPU is done with it, as for a dedicated
+ * allocation. empty blocks stay until gpuSubTrim (device wait idle,
+ * GPUTrimDevice) or gpuSubDestroy.
  * a resource over maxResourceSize (to maxLargeSize) is alone in a block of
  * about its size, kept for the next one of its key that fits; one a full
  * trim finds in use goes with its resource instead.
@@ -69,6 +70,11 @@ typedef struct GPUSubAllocatorInfo {
   uint64_t  largestBlockSize;
   uint64_t  maxResourceSize;
   uint64_t  maxLargeSize; /* 0: one over maxResourceSize is the caller's to allocate */
+  /* key bits that only sort what tends to live alike, an image's format: a pass's intermediate targets go after it,
+   * images uploaded stay. side by side, the few kept ones made during a burst would each pin one of its blocks, grown
+   * to the largest, once the rest went; apart, the burst's blocks empty and go. an empty block of a key differing
+   * only in these is taken over (a warm-up's too) rather than a block made; large ones go by the rest of the key */
+  uint32_t  classMask;
 } GPUSubAllocatorInfo;
 
 #define GPU_SUB_LARGE_MAX   ((uint64_t)256u << 20) /* maxLargeSize the backends ask for */

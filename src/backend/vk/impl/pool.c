@@ -35,6 +35,8 @@ enum {
   VK_POOL_MAPPED    = 1u << 10
 };
 
+#define VK_POOL_CLASS 0xffff0000u /* an image's format (GPUSubAllocatorInfo.classMask) */
+
 /* 2 MB first blocks: the first resources made are mostly kept for a device's life and pin their block (as Metal's
  * heaps). Android: blocks up to 8 MB, none made ahead, so less memory is held for the same first frames.
  * GPU_POOL_FIRST_KB, GPU_POOL_LARGEST_KB and GPU_POOL_WARM override both (measuring) */
@@ -137,6 +139,7 @@ vk_initResourcePool(GPUDeviceVk *deviceVk) {
     info.largestBlockSize = info.firstBlockSize;
   info.maxResourceSize  = VK_POOL_MAX_RESOURCE;
   info.maxLargeSize     = GPU_SUB_LARGE_MAX;
+  info.classMask        = VK_POOL_CLASS;
 
   if (!gpuSubInit(pool, &info)) {
     free(pool);
@@ -144,6 +147,15 @@ vk_initResourcePool(GPUDeviceVk *deviceVk) {
   }
 
   deviceVk->resourcePool = pool;
+}
+
+/* a pooled image's block: by memory type and format, core formats as they are, an extension's folded into the same
+ * bits (two that meet only share blocks) */
+static uint32_t
+vk__poolImageKey(uint32_t memoryTypeIndex, VkFormat format) {
+  uint32_t f = (uint32_t)format;
+
+  return memoryTypeIndex | VK_POOL_IMAGE | (((f ^ (f >> 16)) << 16) & VK_POOL_CLASS);
 }
 
 /* a pooled buffer's block: by memory type, device addresses and mapping */
@@ -254,7 +266,7 @@ vk__warmPool(GPUDevice *device) {
     if (vk_findMemoryType(device, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u, &index,
                           &flags)
         && index <= VK_POOL_TYPE_MASK && !(flags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT))
-      keys[count++] = index | VK_POOL_IMAGE;
+      keys[count++] = vk__poolImageKey(index, imageInfo.format);
   }
 
   gpuSubQueue(deviceVk->resourcePool, keys, count);
@@ -479,6 +491,7 @@ GPU_HIDE
 bool
 vk_poolBindImage(GPUDeviceVk          *deviceVk,
                  VkImage               image,
+                 VkFormat              format,
                  VkImageTiling         tiling,
                  uint32_t              memoryTypeIndex,
                  VkMemoryPropertyFlags memoryFlags,
@@ -504,7 +517,7 @@ vk_poolBindImage(GPUDeviceVk          *deviceVk,
       || !(requirements.memoryRequirements.memoryTypeBits & (1u << memoryTypeIndex)))
     return false;
 
-  if (!vk__poolPlace(deviceVk, memoryTypeIndex | VK_POOL_IMAGE, &requirements.memoryRequirements,
+  if (!vk__poolPlace(deviceVk, vk__poolImageKey(memoryTypeIndex, format), &requirements.memoryRequirements,
                      outMemory, NULL, outRange))
     return false;
 

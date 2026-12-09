@@ -17,7 +17,8 @@
 /* the block suballocator: random sizes, alignments and keys placed and
  * freed in random order; no two live ranges meet, each is aligned and inside
  * its block, a block's free ranges are sorted and coalesced and with its
- * live ranges cover it exactly, and trimming keeps the newest block of a key */
+ * live ranges cover it exactly, and trimming keeps the newest block of a key;
+ * classes of one memory stay apart and take over each other's empty blocks */
 
 #include "../../../src/api/suballoc_internal.h"
 
@@ -292,6 +293,102 @@ check_large(const GPUSubAllocatorInfo *base) {
   return 0;
 }
 
+/* keys apart only in classMask's bits (an image's format): a burst of one class made among a few kept of another
+ * leaves, once gone and trimmed, only the kept class's first block; an empty block of another class (a warm-up's
+ * too) is taken over rather than one made, but not a much larger one, one in use or one of other memory; large ones
+ * go by memory alone */
+#define CLASS(c) ((uint32_t)(c) << 8)
+static int
+check_classes(const GPUSubAllocatorInfo *base) {
+  GPUSubAllocatorInfo info = *base;
+  GPUSubAllocator     alloc;
+  GPUSubAllocation    burst[48], kept[16], a, b, c;
+  uint64_t            mb = 1u << 20, keptBytes;
+  uint32_t            made, i, k;
+
+  info.classMask    = CLASS(0xff);
+  info.maxLargeSize = 64u * mb;
+  if (!gpuSubInit(&alloc, &info))
+    return 1;
+
+  for (i = 0u, k = 0u; i < 48u; i++) {
+    if (!gpuSubAllocate(&alloc, 1u | CLASS(1), 256u << 10, 256u, &burst[i]))
+      return 1;
+    if (i % 3u == 0u && !gpuSubAllocate(&alloc, 1u | CLASS(2), 16u << 10, 256u, &kept[k++]))
+      return 1;
+  }
+  for (i = 0u; i < 16u; i++) {
+    for (k = 0u; k < 48u; k++) {
+      if (kept[i].block == burst[k].block)
+        return fprintf(stderr, "suballoc: classes share a block\n"), 1;
+    }
+  }
+  for (i = 0u; i < 48u; i++)
+    gpuSubFree(&alloc, &burst[i]);
+  gpuSubTrim(&alloc, false);
+  for (i = 0u, keptBytes = 0u; i < alloc.blockCount; i++)
+    keptBytes += alloc.blocks[i]->size;
+  if (alloc.blockCount != 1u || keptBytes != info.firstBlockSize || alloc.blocks[0]->key != (1u | CLASS(2)))
+    return fprintf(stderr, "suballoc: after a burst and a full trim %u blocks of %llu bytes kept, not the first\n",
+                   alloc.blockCount, (unsigned long long)keptBytes), 1;
+
+  /* an empty block of class 1 taken over by class 3; not by class 4 while in use, nor by other memory */
+  made = blocksMade;
+  if (!gpuSubAllocate(&alloc, 1u | CLASS(1), 4096u, 256u, &a) || blocksMade != made + 1u)
+    return 1;
+  gpuSubFree(&alloc, &a);
+  if (!gpuSubAllocate(&alloc, 1u | CLASS(3), 4096u, 256u, &b) || b.block != a.block || blocksMade != made + 1u
+      || b.block->key != (1u | CLASS(3)))
+    return fprintf(stderr, "suballoc: an empty block of another class not taken over\n"), 1;
+  if (!gpuSubAllocate(&alloc, 1u | CLASS(4), 4096u, 256u, &c) || c.block == b.block)
+    return fprintf(stderr, "suballoc: a block in use taken over\n"), 1;
+  gpuSubFree(&alloc, &b);
+  if (!gpuSubAllocate(&alloc, CLASS(5), 4096u, 256u, &a) || a.block == b.block || a.block->key != CLASS(5))
+    return fprintf(stderr, "suballoc: a block of other memory taken over\n"), 1;
+  gpuSubFree(&alloc, &a);
+  gpuSubFree(&alloc, &c);
+
+  /* class 6's 2 MB block (twice 768 KB), emptied: not taken by class 7's first (1 MB) */
+  gpuSubTrim(&alloc, false);
+  if (!gpuSubAllocate(&alloc, 1u | CLASS(6), 768u << 10, 256u, &a) || a.block->size != 2u * mb)
+    return fprintf(stderr, "suballoc: a block of %llu bytes for 768 KB\n", (unsigned long long)a.block->size), 1;
+  gpuSubFree(&alloc, &a);
+  if (!gpuSubAllocate(&alloc, 1u | CLASS(7), 4096u, 256u, &b) || b.block == a.block || b.block->size != mb)
+    return fprintf(stderr, "suballoc: a much larger empty block taken over\n"), 1;
+  gpuSubFree(&alloc, &b);
+
+  /* large ones by memory alone */
+  if (!gpuSubAllocate(&alloc, 1u | CLASS(1), 3u * mb, 256u, &a) || !a.block->large)
+    return 1;
+  gpuSubFree(&alloc, &a);
+  if (!gpuSubAllocate(&alloc, 1u | CLASS(2), 3u * mb, 256u, &b) || b.block != a.block)
+    return fprintf(stderr, "suballoc: a large block not taken by another class\n"), 1;
+  gpuSubFree(&alloc, &b);
+  gpuSubTrim(&alloc, false);
+
+  /* a warm-up's block, queued for one class: another's allocation goes to the caller meanwhile, then takes it */
+  {
+    const uint32_t warm = 4u | CLASS(1);
+
+    made = blocksMade;
+    gpuSubQueue(&alloc, &warm, 1u);
+    if (gpuSubAllocate(&alloc, 4u | CLASS(2), 4096u, 256u, &a) || gpuSubMakeQueued(&alloc) != 1
+        || !gpuSubAllocate(&alloc, 4u | CLASS(2), 4096u, 256u, &a) || blocksMade != made + 1u
+        || blocksOf(&alloc, 4u | CLASS(2)) != 1u)
+      return fprintf(stderr, "suballoc: a warm-up's block made again for another class\n"), 1;
+    gpuSubFree(&alloc, &a);
+  }
+
+  for (i = 0u; i < 16u; i++)
+    gpuSubFree(&alloc, &kept[i]);
+  gpuSubTrim(&alloc, false);
+  if (alloc.blockCount)
+    return fprintf(stderr, "suballoc: trimming all kept %u blocks\n", alloc.blockCount), 1;
+  gpuSubDestroy(&alloc);
+  printf("suballoc: classes apart, empty blocks taken over\n");
+  return 0;
+}
+
 int
 main(void) {
   GPUSubAllocatorInfo info = {0};
@@ -387,7 +484,7 @@ main(void) {
   }
 
   gpuSubDestroy(&alloc);
-  if (!check_warm(&info) || check_large(&info))
+  if (!check_warm(&info) || check_large(&info) || check_classes(&info))
     return 1;
   if (blocksGone != blocksMade)
     return fprintf(stderr, "suballoc: %u blocks made, %u gone\n", blocksMade, blocksGone), 1;
