@@ -372,9 +372,9 @@ vk_trimDevice(GPUDevice *__restrict device, GPUTrimFlags flags) {
   uint32_t     i;
 
   deviceVk = device ? device->_priv : NULL;
-  vk_trimResourcePool(deviceVk, (flags & GPU_TRIM_ALL) == 0u);
 
-  /* GPU_TRIM_ALL: the queues' idle staging and idle command buffers' memory too */
+  /* GPU_TRIM_ALL: the queues' idle staging and idle command buffers' memory too, first: staging buffers lie in the
+     pool's blocks, and one that held only them then goes with this trim */
   if (deviceVk && (flags & GPU_TRIM_ALL)) {
     for (i = 0u; i < deviceVk->nCreatedQueues; i++) {
       if (!deviceVk->createdQueues[i])
@@ -383,6 +383,8 @@ vk_trimDevice(GPUDevice *__restrict device, GPUTrimFlags flags) {
       vk_trimTransfers(deviceVk->createdQueues[i]);
     }
   }
+
+  vk_trimResourcePool(deviceVk, (flags & GPU_TRIM_ALL) == 0u);
 }
 
 /* a range of a block of memoryTypeIndex; false: the caller allocates */

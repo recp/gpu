@@ -135,9 +135,9 @@ dx12_trimDevice(GPUDevice *__restrict device, GPUTrimFlags flags) {
   uint32_t       i;
 
   deviceDX12 = device ? device->_priv : NULL;
-  dx12_trimResourcePool(deviceDX12, (flags & GPU_TRIM_ALL) == 0u);
 
-  /* GPU_TRIM_ALL: the queues' idle staging and idle command buffers' memory too */
+  /* GPU_TRIM_ALL: the queues' idle staging and idle command buffers' memory too, first, as on Vulkan (where staging
+     lies in the pool's blocks): the pool then lets go of what they freed */
   if (deviceDX12 && (flags & GPU_TRIM_ALL)) {
     for (i = 0u; i < deviceDX12->nCreatedQueues; i++) {
       if (!deviceDX12->createdQueues[i])
@@ -146,6 +146,8 @@ dx12_trimDevice(GPUDevice *__restrict device, GPUTrimFlags flags) {
       dx12_trimTransfers(deviceDX12->createdQueues[i]);
     }
   }
+
+  dx12_trimResourcePool(deviceDX12, (flags & GPU_TRIM_ALL) == 0u);
 }
 
 static bool
