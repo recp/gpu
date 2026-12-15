@@ -45,8 +45,15 @@ uslParseLeadingU32(const char *text) {
 
 static inline uint32_t
 uslAppleRuntimePlatformMajor(void) {
-  char   version[64];
-  size_t versionSize = sizeof(version);
+  static uint32_t cached;
+  char            version[64];
+  size_t          versionSize = sizeof(version);
+  uint32_t        major;
+
+  /* every library on the same host sees the same OS. concurrent first
+   * probes may race, but a failed probe must not pin the SDK fallback. */
+  if ((major = __atomic_load_n(&cached, __ATOMIC_RELAXED)))
+    return major;
 
   memset(version, 0, sizeof(version));
 
@@ -56,7 +63,11 @@ uslAppleRuntimePlatformMajor(void) {
                    NULL,
                    0) == 0
       && versionSize > 0) {
-    return uslParseLeadingU32(version);
+    major = uslParseLeadingU32(version);
+    if (major)
+      __atomic_store_n(&cached, major, __ATOMIC_RELAXED);
+
+    return major;
   }
 
 #  if TARGET_OS_TV && defined(__TV_OS_VERSION_MAX_ALLOWED)

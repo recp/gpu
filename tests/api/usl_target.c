@@ -14,9 +14,34 @@
  * limitations under the License.
  */
 
+#if defined(__APPLE__)
+#  include <sys/sysctl.h>
+static int probe_version(const char *name, void *data, size_t *size, void *input, size_t length);
+#  define sysctlbyname probe_version
+#endif
 #include "../../src/api/usl_target.h"
+#if defined(__APPLE__)
+#  undef sysctlbyname
+#endif
 
 #include <stdio.h>
+
+#if defined(__APPLE__)
+static unsigned probes;
+
+static int
+probe_version(const char *name, void *data, size_t *size, void *input, size_t length) {
+  static const char version[] = "26.2.1";
+
+  if (++probes == 1u || strcmp(name, "kern.osproductversion") || !data
+      || !size || *size < sizeof(version) || input || length)
+    return -1;
+
+  memcpy(data, version, sizeof(version));
+  *size = sizeof(version);
+  return 0;
+}
+#endif
 
 static int
 expect_profile(const char      *name,
@@ -47,6 +72,13 @@ main(void) {
 
   ok = uslDefaultTarget(GPU_BACKEND_VULKAN, &target);
   ok &= target.profile == USL_TARGET_PROFILE_VULKAN_1_0;
+#if defined(__APPLE__)
+  /* the first lookup fails. retry once and reuse the successful result. */
+  (void)uslAppleRuntimePlatformMajor();
+  ok &= uslAppleRuntimePlatformMajor() == 26u;
+  ok &= uslDefaultTarget(GPU_BACKEND_METAL, &target);
+  ok &= target.platform_major == 26u && probes == 2u;
+#endif
   ok &= expect_profile("invalid",
                        0u,
                        0u,
