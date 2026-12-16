@@ -682,15 +682,14 @@ enum {
  * one still has a heap the pool holds */
 static bool
 check_mediums(GPUDevice *device) {
-  GPUDeviceMT *deviceMT;
-  GPUTexture  *medium = NULL, *again = NULL, *small = NULL, *large = NULL, *alive[MEDIUM_ALIVE] = {0};
-  id<MTLHeap>  heap, heaps[MEDIUM_ALIVE];
-  NSUInteger   used = 0u, size = 0u;
-  uint32_t     i, j, heapCount = 0u;
-  bool         alone = false, reused = false, apart = false, held = false, largeHeld = false, correct;
+  GPUTexture *medium = NULL, *again = NULL, *small = NULL, *large = NULL, *alive[MEDIUM_ALIVE] = {0};
+  id<MTLHeap> heap, heaps[MEDIUM_ALIVE + 1u];
+  id          set;
+  NSUInteger  used = 0u, size = 0u;
+  uint32_t    i, j, heapCount = 0u, tries;
+  bool        alone = false, reused = false, apart = false, held = false, largeHeld = false, correct;
 
-  deviceMT = device->_priv;
-  if (!deviceMT->resourcePool) {
+  if (!((GPUDeviceMT *)device->_priv)->resourcePool) {
     printf("residency: mediums skipped (no pool)\n");
     return true;
   }
@@ -718,22 +717,28 @@ check_mediums(GPUDevice *device) {
     again = small = NULL;
     GPUTrimDevice(device, GPU_TRIM_ALL);
 
-    held = true;
-    for (i = 0u; i < MEDIUM_ALIVE && held; i++) {
-      if (!(alive[i] = float_texture(device, MEDIUM_SIDE, MEDIUM_SIDE)) || !(heap = texture_heap(alive[i]))) {
-        held = false;
-        break;
-      }
-      held = mt_poolHolds(deviceMT, heap);
+    for (i = 0u; i < MEDIUM_ALIVE; i++) {
+      if (!(alive[i] = float_texture(device, MEDIUM_SIDE, MEDIUM_SIDE)) || !(heap = texture_heap(alive[i])))
+        goto cleanup;
       for (j = 0u; j < heapCount && heaps[j] != heap; j++) {}
       if (j == heapCount)
         heaps[heapCount++] = heap;
     }
-    held = held && heapCount < MEDIUM_ALIVE;
 
     if (!(large = float_texture(device, 1024u, 1024u)) || !(heap = texture_heap(large)))
       goto cleanup;
-    largeHeld = mt_poolHolds(deviceMT, heap);
+    heaps[heapCount] = heap;
+
+    /* every heap in the set within 2 s, read 50 ms apart (as in joins_set); one the pool didn't list never joins */
+    set = mt_commandQueue(GPUGetQueue(device, GPU_QUEUE_GRAPHICS, 0u))->poolResidency;
+    for (tries = 0u, held = false; tries < 40u && !held; tries++) {
+      usleep(50000u);
+      for (j = 0u, held = true; j <= heapCount && held; j++)
+        held = [(id<MTLResidencySet>)set containsAllocation:heaps[j]];
+    }
+    largeHeld = [(id<MTLResidencySet>)set containsAllocation:heaps[heapCount]];
+    for (j = 0u, held = heapCount < MEDIUM_ALIVE; j < heapCount && held; j++)
+      held = [(id<MTLResidencySet>)set containsAllocation:heaps[j]];
 
 cleanup:
     GPUDestroyTexture(medium);
