@@ -578,10 +578,10 @@ enum {
 /* pooled devices: textures of one format made among many of another (images kept, made during a burst of a pass's
  * targets) sit in heaps of their own format; once the burst's are gone a full trim lets all of its heaps go, the kept
  * ones holding only their format's first, small heaps. an empty heap of another format is taken over rather than one
- * made; a small buffer's chain grows to fit the largest small one */
+ * made, by a medium one only of about its size; a small buffer's chain grows to fit the largest small one */
 static bool
 check_formats_apart(GPUDevice *device) {
-  GPUTexture *burst[APART_BURST] = {0}, *kept[APART_KEPT] = {0}, *other = NULL;
+  GPUTexture *burst[APART_BURST] = {0}, *kept[APART_KEPT] = {0}, *other = NULL, *medium = NULL;
   GPUBuffer  *little = NULL, *most = NULL;
   id<MTLHeap> heaps[APART_BURST], keptHeaps[APART_KEPT], heap;
   NSUInteger  keptBytes = 0u;
@@ -631,10 +631,17 @@ check_formats_apart(GPUDevice *device) {
     }
 
     /* a third format's first: into one of the burst's empty heaps */
-    if (!(other = format_texture(device, GPU_FORMAT_RGBA16_FLOAT, 256u, 256u)) || !(heap = texture_heap(other)))
+    if (!(other = format_texture(device, GPU_FORMAT_RGBA16_FLOAT, 200u, 200u)) || !(heap = texture_heap(other)))
       goto cleanup;
     for (j = 0u; j < heapCount && !adopted; j++)
-      adopted = heaps[j] == heap;
+      adopted = heaps[j] == heap && heap.size == (512u << 10);
+
+    /* then a medium one of it, ~700 KB, past the room left: into the 1 MB one */
+    if (!(medium = format_texture(device, GPU_FORMAT_RGBA16_FLOAT, 300u, 300u)) || !(heap = texture_heap(medium)))
+      goto cleanup;
+    for (j = 0u, i = 0u; j < heapCount && !i; j++)
+      i = heaps[j] == heap && heap.size == (1u << 20);
+    adopted = adopted && i;
 
     /* the largest small buffer beside a small heap: a heap of its size */
     if (!(little = shared_buffer(device, 4096u)) || !(most = shared_buffer(device, 4u << 20))
@@ -646,6 +653,7 @@ cleanup:
     for (i = 0u; i < APART_BURST; i++)
       GPUDestroyTexture(burst[i]);
     GPUDestroyTexture(other);
+    GPUDestroyTexture(medium);
     GPUDestroyBuffer(little);
     GPUDestroyBuffer(most);
     GPUTrimDevice(device, GPU_TRIM_ALL);
@@ -661,6 +669,89 @@ cleanup:
          apart ? "yes" : "no", keptCount, (unsigned long)(keptBytes >> 10), heapCount, released ? "yes" : "no",
          adopted ? "yes" : "no", fits ? "yes" : "no", apart && small && released && adopted && fits ? "pass" : "fail");
   return apart && small && released && adopted && fits;
+}
+
+enum {
+  MEDIUM_SIDE  = 280u, /* RGBA32F: ~1.2 MB, which a chain's new heap rounded up to 2 MB */
+  MEDIUM_ALIVE = 24u   /* more than a kind's mediums alone (16): the rest in the chain */
+};
+
+/* pooled devices: a medium texture a chain would grow for is alone in a heap of about its size, not in the chain's
+ * new heap twice it; that heap is taken again by the next of its size once it's gone, never by a small one. many
+ * alive at once: past the ones alone they go in the chain, every heap the pool's (in the queues' set), and a large
+ * one still has a heap the pool holds */
+static bool
+check_mediums(GPUDevice *device) {
+  GPUDeviceMT *deviceMT;
+  GPUTexture  *medium = NULL, *again = NULL, *small = NULL, *large = NULL, *alive[MEDIUM_ALIVE] = {0};
+  id<MTLHeap>  heap, heaps[MEDIUM_ALIVE];
+  NSUInteger   used = 0u, size = 0u;
+  uint32_t     i, j, heapCount = 0u;
+  bool         alone = false, reused = false, apart = false, held = false, largeHeld = false, correct;
+
+  deviceMT = device->_priv;
+  if (!deviceMT->resourcePool) {
+    printf("residency: mediums skipped (no pool)\n");
+    return true;
+  }
+
+  @autoreleasepool {
+    GPUTrimDevice(device, GPU_TRIM_ALL);
+    if (!(medium = float_texture(device, MEDIUM_SIDE, MEDIUM_SIDE)) || !(heap = texture_heap(medium)))
+      goto cleanup;
+    used  = owned_texture(medium).allocatedSize;
+    size  = heap.size;
+    alone = size >= used && size - used < (64u << 10);
+
+    if (!(small = float_texture(device, 64u, 64u)))
+      goto cleanup;
+    apart = texture_heap(small) != heap;
+
+    GPUDestroyTexture(medium);
+    medium = NULL;
+    if (!(again = float_texture(device, MEDIUM_SIDE, MEDIUM_SIDE - 8u)))
+      goto cleanup;
+    reused = texture_heap(again) == heap;
+
+    GPUDestroyTexture(again);
+    GPUDestroyTexture(small);
+    again = small = NULL;
+    GPUTrimDevice(device, GPU_TRIM_ALL);
+
+    held = true;
+    for (i = 0u; i < MEDIUM_ALIVE && held; i++) {
+      if (!(alive[i] = float_texture(device, MEDIUM_SIDE, MEDIUM_SIDE)) || !(heap = texture_heap(alive[i]))) {
+        held = false;
+        break;
+      }
+      held = mt_poolHolds(deviceMT, heap);
+      for (j = 0u; j < heapCount && heaps[j] != heap; j++) {}
+      if (j == heapCount)
+        heaps[heapCount++] = heap;
+    }
+    held = held && heapCount < MEDIUM_ALIVE;
+
+    if (!(large = float_texture(device, 1024u, 1024u)) || !(heap = texture_heap(large)))
+      goto cleanup;
+    largeHeld = mt_poolHolds(deviceMT, heap);
+
+cleanup:
+    GPUDestroyTexture(medium);
+    GPUDestroyTexture(again);
+    GPUDestroyTexture(small);
+    GPUDestroyTexture(large);
+    for (i = 0u; i < MEDIUM_ALIVE; i++)
+      GPUDestroyTexture(alive[i]);
+    GPUTrimDevice(device, GPU_TRIM_ALL);
+  }
+
+  correct = alone && apart && reused && held && largeHeld;
+  printf("residency: medium alone=%s (heap %lu KB for %lu KB) apart from small=%s reused=%s; %u alive in %u heaps"
+         " held=%s, large held=%s result=%s\n",
+         alone ? "yes" : "no", (unsigned long)(size >> 10), (unsigned long)(used >> 10), apart ? "yes" : "no",
+         reused ? "yes" : "no", MEDIUM_ALIVE, heapCount, held ? "yes" : "no", largeHeld ? "yes" : "no",
+         correct ? "pass" : "fail");
+  return correct;
 }
 
 /* source's bytes into large at offset, then out of it into readback */
@@ -949,7 +1040,7 @@ main(void) {
   const char          *requested;
   GPUResult            result;
   int                  status = 1;
-  bool                 empty, completed, discarded, large, apart, trimmed, later;
+  bool                 empty, completed, discarded, large, apart, mediums, trimmed, later;
 
   requested = getenv("GPU_METAL_MODE");
   atomic_init(&kCompleted.count, 0u);
@@ -1001,9 +1092,10 @@ main(void) {
     discarded = check_discarded(device);
     large     = check_large(device);
     apart     = check_formats_apart(device);
+    mediums   = check_mediums(device);
     trimmed   = check_trim_in_use(device);
     later     = check_resident_later(adapter, device);
-    status = empty && completed && discarded && large && apart && trimmed && later ? 0 : 1;
+    status = empty && completed && discarded && large && apart && mediums && trimmed && later ? 0 : 1;
 
 cleanup:
     GPUDestroyDevice(device);

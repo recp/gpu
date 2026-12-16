@@ -55,7 +55,8 @@ enum {
   MT_POOL_LARGE_PRIVATE_TEXTURES = 6,
   MT_POOL_KINDS                  = 7,
   MT_POOL_MAX_HEAPS              = 16,
-  MT_POOL_MAX_DRAINING           = (MT_POOL_KINDS - MT_POOL_SMALL_KINDS) * MT_POOL_MAX_HEAPS,
+  MT_POOL_MEDIUMS                = 1, /* a large kind's chain of medium ones (MT_POOL_MEDIUM), apart from its large */
+  MT_POOL_MAX_DRAINING           = (MT_POOL_KINDS - MT_POOL_SMALL_KINDS) * 2 * MT_POOL_MAX_HEAPS,
   /* a small texture kind's chains: one a pixel format, past that many the last one shared */
   MT_POOL_FORMATS = 8,
   MT_POOL_PENDING = 64 /* heaps made since the set's last commit; more: added by the thread making them */
@@ -84,9 +85,17 @@ typedef struct MTPoolChain {
 #define MT_POOL_MAX_LARGE    ((NSUInteger)256u << 20) /* larger: an allocation of its own */
 #define MT_POOL_LARGE_GRAIN  ((NSUInteger)1u << 20)   /* a large heap's size: its resource's, rounded up to this */
 
+/* from MT_POOL_MEDIUM, one a chain would grow for, over half the heap it would make, is alone as a large one
+ * (mt_placeLarge), in a heap of its size to MT_POOL_MEDIUM_GRAIN, kept for the next of about its size as large ones
+ * are: in the chain's new heap it took half of it or more, and one kept (an image, a tile array) held the rest empty
+ * at rest. once the chain made heaps twice its size it goes in, as it does when its kind's MT_POOL_MAX_HEAPS mediums
+ * are alone already (large ones keep their own) */
+#define MT_POOL_MEDIUM       ((NSUInteger)512u << 10)
+#define MT_POOL_MEDIUM_GRAIN ((NSUInteger)64u << 10)
+
 struct MTResourcePool {
   os_unfair_lock    lock;
-  MTPoolChain       chains[MT_POOL_KINDS][MT_POOL_FORMATS]; /* buffers' and large kinds': the first alone */
+  MTPoolChain       chains[MT_POOL_KINDS][MT_POOL_FORMATS]; /* buffers': the first alone; large kinds': and mediums */
   id<MTLHeap>       draining[MT_POOL_MAX_DRAINING]; /* large heaps a full trim found in use: go with their resource */
   NSUInteger        first, largest; /* heap sizes: a chain's first, the most one grows to */
   uint32_t          drainingCount;
@@ -562,6 +571,14 @@ mt_placeIn(id<MTLHeap> heap, MTLTextureDescriptor *desc, NSUInteger length) {
               : (id)[heap newBufferWithLength:length options:heap.resourceOptions];
 }
 
+/* where a small kind's large ones go */
+static uint32_t
+mt__largeKind(uint32_t kind) {
+  return kind == MT_POOL_SHARED_TEXTURES    ? MT_POOL_LARGE_SHARED_TEXTURES
+         : kind == MT_POOL_PRIVATE_TEXTURES ? MT_POOL_LARGE_PRIVATE_TEXTURES
+                                            : MT_POOL_LARGE_BUFFERS;
+}
+
 /* a resource over MT_POOL_MAX_RESOURCE: alone in a heap of about its size, which stays when it goes, for the next one
  * that fits (half as large again at most, so no more than that lies idle under it). one made again and again (a
  * layer each pass, say) is then placed in memory already made resident, where a fresh allocation's first residency
@@ -573,6 +590,7 @@ mt_placeIn(id<MTLHeap> heap, MTLTextureDescriptor *desc, NSUInteger length) {
 static id
 mt_placeLarge(GPUDeviceMT          *deviceMT,
               uint32_t              kind,
+              bool                  medium,
               MTLStorageMode        storageMode,
               MTLSizeAndAlign       sizeAndAlign,
               MTLTextureDescriptor *desc,
@@ -580,13 +598,13 @@ mt_placeLarge(GPUDeviceMT          *deviceMT,
   MTResourcePool *pool;
   MTPoolChain    *chain;
   id<MTLHeap>     heap, gone[MT_POOL_MAX_HEAPS];
-  NSUInteger      need, spare;
+  NSUInteger      need, spare, grain;
   id              resource;
   uint32_t        i, kept, goneCount;
-  bool            room;
+  bool            room, full;
 
   pool  = deviceMT->resourcePool;
-  chain = &pool->chains[kind][0];
+  chain = &pool->chains[kind][medium ? MT_POOL_MEDIUMS : 0u];
   need  = sizeAndAlign.size;
   if (need > MT_POOL_MAX_LARGE)
     return nil;
@@ -629,6 +647,7 @@ mt_placeLarge(GPUDeviceMT          *deviceMT,
     chain->count = kept;
   }
 
+  full = medium && !resource && chain->count == MT_POOL_MAX_HEAPS;
   os_unfair_lock_unlock(&pool->lock);
 
   mt__poolResidency(pool, NULL, 0u, gone, goneCount, true);
@@ -640,8 +659,13 @@ mt_placeLarge(GPUDeviceMT          *deviceMT,
     return resource;
   }
 
+  /* mediums' chain full: the medium goes in its own kind's chain */
+  if (full)
+    return nil;
+
   /* made outside the lock: the heap is this resource's alone till it's listed */
-  if (!(heap = mt_newPoolHeap(deviceMT, storageMode, (need + MT_POOL_LARGE_GRAIN - 1u) & ~(MT_POOL_LARGE_GRAIN - 1u))))
+  grain = medium ? MT_POOL_MEDIUM_GRAIN : MT_POOL_LARGE_GRAIN;
+  if (!(heap = mt_newPoolHeap(deviceMT, storageMode, (need + grain - 1u) & ~(grain - 1u))))
     return nil;
 
   if (!(resource = mt_placeIn(heap, desc, length))) {
@@ -752,11 +776,7 @@ mt_placeResource(GPUDeviceMT          *deviceMT,
     return nil;
 
   if (sizeAndAlign.size > MT_POOL_MAX_RESOURCE)
-    return mt_placeLarge(deviceMT,
-                         kind == MT_POOL_SHARED_TEXTURES    ? MT_POOL_LARGE_SHARED_TEXTURES
-                         : kind == MT_POOL_PRIVATE_TEXTURES ? MT_POOL_LARGE_PRIVATE_TEXTURES
-                                                            : MT_POOL_LARGE_BUFFERS,
-                         storageMode, sizeAndAlign, desc, length);
+    return mt_placeLarge(deviceMT, mt__largeKind(kind), false, storageMode, sizeAndAlign, desc, length);
 
   resource = nil;
   os_unfair_lock_lock(&pool->lock);
@@ -785,16 +805,28 @@ mt_placeResource(GPUDeviceMT          *deviceMT,
     }
     if (size > pool->largest)
       size = pool->largest;
+
+    /* a medium: an empty heap of about its size taken over, as a large one's is, else alone */
+    heap = nil;
+    if (sizeAndAlign.size >= MT_POOL_MEDIUM && sizeAndAlign.size > size / 2u
+        && !(heap = mt__poolAdopt(pool, kind, chain, sizeAndAlign.size, sizeAndAlign.size + sizeAndAlign.size / 2u))) {
+      os_unfair_lock_unlock(&pool->lock);
+      if ((resource = mt_placeLarge(deviceMT, mt__largeKind(kind), true, storageMode, sizeAndAlign, desc, length)))
+        return resource;
+      os_unfair_lock_lock(&pool->lock);
+    }
+
     while (size < sizeAndAlign.size)
       size *= 2u;
 
-    if ((heap = mt__poolAdopt(pool, kind, chain, sizeAndAlign.size, size))) {
-      resource = mt_placeIn(heap, desc, length);
-    } else if ((heap = mt_newPoolHeap(deviceMT, storageMode, size))) {
+    /* the lock let go meanwhile: the chain may have filled */
+    if (!heap && chain->count < MT_POOL_MAX_HEAPS && !(heap = mt__poolAdopt(pool, kind, chain, sizeAndAlign.size, size))
+        && (heap = mt_newPoolHeap(deviceMT, storageMode, size))) {
       mt__poolResidency(pool, &heap, 1u, NULL, 0u, false); /* in the set before it's listed */
       chain->heaps[chain->count++] = heap;
-      resource = mt_placeIn(heap, desc, length);
     }
+    if (heap)
+      resource = mt_placeIn(heap, desc, length);
   }
 
   os_unfair_lock_unlock(&pool->lock);
