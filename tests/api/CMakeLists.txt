@@ -694,8 +694,7 @@ endif()
 target_link_libraries(gpu-tile-kernels-test PRIVATE gpu)
 
 if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
-  # metal4 loses render writes around tile dispatches: it joins with that fix
-  foreach(mode classic)
+  foreach(mode classic metal4)
     add_test(NAME tile-kernels-metal-${mode} COMMAND gpu-tile-kernels-test metal ${GPU_TILE_KERNELS_FIXTURE})
     set_tests_properties(tile-kernels-metal-${mode} PROPERTIES
       ENVIRONMENT "GPU_METAL_MODE=${mode};MTL_DEBUG_LAYER=1"

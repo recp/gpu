@@ -465,9 +465,11 @@ tk_run(TKTest *t, const TKCase *c) {
 
   memset(bufferBarriers, 0, sizeof(bufferBarriers));
   bufferBarriers[0].buffer    = config;
+  bufferBarriers[0].sizeBytes = sizeof(configWords);
   bufferBarriers[0].srcAccess = GPU_ACCESS_TRANSFER_WRITE;
   bufferBarriers[0].dstAccess = GPU_ACCESS_SHADER_READ;
   bufferBarriers[1].buffer    = out;
+  bufferBarriers[1].sizeBytes = outSize;
   bufferBarriers[1].srcAccess = GPU_ACCESS_TRANSFER_WRITE;
   bufferBarriers[1].dstAccess = GPU_ACCESS_SHADER_WRITE;
   batch.srcStages          = GPU_STAGE_TRANSFER;
@@ -526,6 +528,7 @@ tk_run(TKTest *t, const TKCase *c) {
 
   memset(bufferBarriers, 0, sizeof(bufferBarriers));
   bufferBarriers[0].buffer       = out;
+  bufferBarriers[0].sizeBytes    = outSize;
   bufferBarriers[0].srcAccess    = GPU_ACCESS_SHADER_WRITE;
   bufferBarriers[0].dstAccess    = GPU_ACCESS_TRANSFER_READ;
   textureBarrier.texture         = target;
@@ -621,6 +624,7 @@ main(int argc, char **argv) {
   static const GPUFeature features[] = {GPU_FEATURE_COMPUTE, GPU_FEATURE_TILE_SHADERS, GPU_FEATURE_IMAGEBLOCKS};
   GPUInstanceCreateInfo  instanceInfo = {0};
   GPUDeviceCreateInfo    deviceInfo   = {0};
+  GPURuntimeConfig       runtime      = {0};
   GPUFormatCapabilities  caps         = {0};
   TKTest                 t            = {0};
   GPUInstance           *instance     = NULL;
@@ -671,6 +675,15 @@ main(int argc, char **argv) {
 
   GPUSetDeviceErrorCallback(t.device, tk_error, &t);
   t.queue = GPUGetQueue(t.device, GPU_QUEUE_GRAPHICS, 0u);
+
+  /* a refused call (a barrier batch with an empty range, say) reports itself and fails its case */
+  runtime.chain.sType      = GPU_STRUCTURE_TYPE_RUNTIME_CONFIG;
+  runtime.chain.structSize = sizeof(runtime);
+  runtime.validationMode   = GPU_VALIDATION_BASIC;
+  if (GPUConfigureRuntime(t.device, &runtime) != GPU_OK) {
+    fprintf(stderr, "tile kernels: runtime validation unavailable\n");
+    goto cleanup;
+  }
 
   if (!(bytecode = gpu_test_read_file(argv[2], &size))) {
     fprintf(stderr, "tile kernels: %s unreadable\n", argv[2]);
