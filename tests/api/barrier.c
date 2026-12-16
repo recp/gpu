@@ -25,6 +25,15 @@ static const GPUBarrierBatch  *gLastBarrierBatch;
 static GPUBarrierBatch         gCapturedBarrierBatch;
 static GPUTextureBarrier       gCapturedTextureBarrier;
 static uint32_t                gBarrierForwardCount;
+static uint32_t                gBarrierErrorCount;
+static const char             *gBarrierErrorMessage;
+
+/* refused batches said only where validation is built */
+#if GPU_BUILD_WITH_VALIDATION
+#  define BARRIER_REPORTED(n) (n)
+#else
+#  define BARRIER_REPORTED(n) 0u
+#endif
 
 static void
 count_barriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers) {
@@ -39,6 +48,17 @@ count_barriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers) {
   }
 }
 
+static void
+count_barrier_error(GPUDevice *device, const GPUDeviceErrorInfo *info, void *userData) {
+  (void)device;
+  (void)userData;
+
+  if (info && info->type == GPU_DEVICE_ERROR_VALIDATION) {
+    gBarrierErrorCount++;
+    gBarrierErrorMessage = info->message;
+  }
+}
+
 static int
 check_barrier_forwarding(GPUDevice *device) {
   GPUApi              *api;
@@ -46,6 +66,10 @@ check_barrier_forwarding(GPUDevice *device) {
   GPUTexture          *texture = NULL;
 
   void (*savedEncodeBarriers)(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers);
+
+  GPUDeviceErrorCallback savedCallback;
+  void                  *savedUserData;
+  GPUValidationMode      savedValidationMode;
 
   GPUQueue             fakeQueue      = {0};
   GPUCommandBuffer     fakeCmdb       = {0};
@@ -72,6 +96,15 @@ check_barrier_forwarding(GPUDevice *device) {
   gCapturedTextureBarrier        = (GPUTextureBarrier){0};
   fakeQueue._device              = device;
   fakeCmdb._queue                = &fakeQueue;
+
+  /* every batch refused on a device is a validation error */
+  savedCallback                        = device->errorCallback;
+  savedUserData                        = device->errorUserData;
+  savedValidationMode                  = device->runtimeConfig.validationMode;
+  gBarrierErrorCount                   = 0u;
+  gBarrierErrorMessage                 = NULL;
+  device->runtimeConfig.validationMode = GPU_VALIDATION_BASIC;
+  GPUSetDeviceErrorCallback(device, count_barrier_error, NULL);
 
   bufferInfo.chain.sType      = GPU_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
   bufferInfo.chain.structSize = sizeof(bufferInfo);
@@ -140,6 +173,13 @@ check_barrier_forwarding(GPUDevice *device) {
   bufferBarrier.sizeBytes = 0u;
   GPUEncodeBarriers(&fakeCmdb, &batch);
 
+  if (gBarrierErrorCount != BARRIER_REPORTED(3u)
+      || (BARRIER_REPORTED(1u)
+          && (!gBarrierErrorMessage || !strstr(gBarrierErrorMessage, "sizeBytes 0")))) {
+    fprintf(stderr, "barrier test: an empty buffer range refused unsaid (%u errors)\n", gBarrierErrorCount);
+    goto done;
+  }
+
   bufferBarrier.sizeBytes = 256u;
   bufferBarrier.offset    = 240u;
   bufferBarrier.sizeBytes = 32u;
@@ -168,6 +208,11 @@ check_barrier_forwarding(GPUDevice *device) {
       || gLastBarrierCmdb != &fakeCmdb
       || gLastBarrierBatch != &batch) {
     fprintf(stderr, "barrier test callback count mismatch\n");
+    goto done;
+  }
+
+  if (gBarrierErrorCount != BARRIER_REPORTED(9u)) {
+    fprintf(stderr, "barrier test: %u validation errors for 9 refused batches\n", gBarrierErrorCount);
     goto done;
   }
 
@@ -210,7 +255,7 @@ check_barrier_forwarding(GPUDevice *device) {
                        GPU_ACCESS_TRANSFER_WRITE,
                        GPU_ACCESS_INDIRECT_READ);
 
-  if (gBarrierForwardCount != 3u) {
+  if (gBarrierForwardCount != 3u || gBarrierErrorCount != BARRIER_REPORTED(10u)) {
     fprintf(stderr, "invalid texture transition should not forward\n");
     goto done;
   }
@@ -226,7 +271,9 @@ check_barrier_forwarding(GPUDevice *device) {
   ok = 1;
 
 done:
-  api->renderPass.encodeBarriers = savedEncodeBarriers;
+  api->renderPass.encodeBarriers       = savedEncodeBarriers;
+  device->runtimeConfig.validationMode = savedValidationMode;
+  GPUSetDeviceErrorCallback(device, savedCallback, savedUserData);
   GPUDestroyTexture(texture);
   GPUDestroyBuffer(buffer);
   return ok;

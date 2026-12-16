@@ -198,75 +198,93 @@ validAliasingBarrier(GPUDevice                *device,
          && afterOffset < beforeOffset + beforeSize;
 }
 
-static bool
-validBarrierBatch(GPUDevice *device, const GPUBarrierBatch *barriers) {
+/* why a batch is refused, NULL when it isn't */
+static const char*
+barrierBatchError(GPUDevice *device, const GPUBarrierBatch *barriers) {
   const GPUTextureBarrier *textureBarrier;
   const GPUBufferBarrier  *bufferBarrier;
   uint32_t                 i;
 
   if (!barriers) {
-    return false;
+    return "GPUEncodeBarriers: no batch";
   }
 
   if (!validStageMask(barriers->srcStages)
-      || !validStageMask(barriers->dstStages)
-      || (((barriers->srcStages | barriers->dstStages) & GPU_STAGE_TILE) != 0u
-          && !GPUIsFeatureEnabled(device, GPU_FEATURE_TILE_SHADERS))
-      || (((barriers->srcStages | barriers->dstStages) & GPU_STAGE_ML_EXT) != 0u
-          && !GPUIsFeatureEnabled(device, GPU_FEATURE_ML_MODEL_EXT))) {
-    return false;
+      || !validStageMask(barriers->dstStages)) {
+    return "GPUEncodeBarriers: srcStages or dstStages empty or unknown";
+  }
+
+  if (((barriers->srcStages | barriers->dstStages) & GPU_STAGE_TILE) != 0u
+      && !GPUIsFeatureEnabled(device, GPU_FEATURE_TILE_SHADERS)) {
+    return "GPUEncodeBarriers: GPU_STAGE_TILE without GPU_FEATURE_TILE_SHADERS";
+  }
+
+  if (((barriers->srcStages | barriers->dstStages) & GPU_STAGE_ML_EXT) != 0u
+      && !GPUIsFeatureEnabled(device, GPU_FEATURE_ML_MODEL_EXT)) {
+    return "GPUEncodeBarriers: GPU_STAGE_ML_EXT without GPU_FEATURE_ML_MODEL_EXT";
   }
 
   if ((barriers->bufferBarrierCount > 0u && !barriers->pBufferBarriers)
       || (barriers->textureBarrierCount > 0u && !barriers->pTextureBarriers)
       || (barriers->aliasingBarrierCount > 0u && !barriers->pAliasingBarriers)) {
-    return false;
+    return "GPUEncodeBarriers: a barrier count without its array";
   }
 
   for (i = 0; i < barriers->bufferBarrierCount; i++) {
     bufferBarrier = &barriers->pBufferBarriers[i];
 
-    if (!bufferBarrier->buffer || bufferBarrier->buffer->device != device
-        || !bufferRangeValid(bufferBarrier->buffer,
-                             bufferBarrier->offset,
-                             bufferBarrier->sizeBytes)
-        || !validAccessMask(bufferBarrier->srcAccess)
+    if (!bufferBarrier->buffer || bufferBarrier->buffer->device != device) {
+      return "GPUEncodeBarriers: a buffer barrier without a buffer of this device";
+    }
+
+    /* sizeBytes 0 is no range, not the whole buffer */
+    if (!bufferRangeValid(bufferBarrier->buffer,
+                          bufferBarrier->offset,
+                          bufferBarrier->sizeBytes)) {
+      return "GPUEncodeBarriers: a buffer barrier's range is empty (sizeBytes 0) or past the buffer";
+    }
+
+    if (!validAccessMask(bufferBarrier->srcAccess)
         || !validAccessMask(bufferBarrier->dstAccess)) {
-      return false;
+      return "GPUEncodeBarriers: a buffer barrier's access unknown";
     }
   }
 
   for (i = 0; i < barriers->textureBarrierCount; i++) {
     textureBarrier = &barriers->pTextureBarriers[i];
 
-    if (!textureBarrier->texture || textureBarrier->texture->device != device
-        || !textureSubresourceRangeValid(textureBarrier->texture,
-                                         textureBarrier->baseMip,
-                                         textureBarrier->mipCount,
-                                         textureBarrier->baseLayer,
-                                         textureBarrier->layerCount)
-        || !validTextureAccess(textureBarrier->texture, textureBarrier->srcAccess)
+    if (!textureBarrier->texture || textureBarrier->texture->device != device) {
+      return "GPUEncodeBarriers: a texture barrier without a texture of this device";
+    }
+
+    if (!textureSubresourceRangeValid(textureBarrier->texture,
+                                      textureBarrier->baseMip,
+                                      textureBarrier->mipCount,
+                                      textureBarrier->baseLayer,
+                                      textureBarrier->layerCount)) {
+      return "GPUEncodeBarriers: a texture barrier's mips or layers empty or past the texture";
+    }
+
+    if (!validTextureAccess(textureBarrier->texture, textureBarrier->srcAccess)
         || !validTextureAccess(textureBarrier->texture, textureBarrier->dstAccess)) {
-      return false;
+      return "GPUEncodeBarriers: a texture barrier's access unknown or not in the texture's usage";
     }
   }
 
   for (i = 0; i < barriers->aliasingBarrierCount; i++) {
     if (!validAliasingBarrier(device, &barriers->pAliasingBarriers[i])) {
-      return false;
+      return "GPUEncodeBarriers: an aliasing barrier's resources not one before and one after, overlapping in one heap";
     }
   }
 
-  return barriers->bufferBarrierCount > 0u
-         || barriers->textureBarrierCount > 0u
-         || barriers->aliasingBarrierCount > 0u
-         || ((barriers->srcStages | barriers->dstStages) & GPU_STAGE_ML_EXT) != 0u;
+  return NULL;
 }
 
 static void
 gpu_encodeBarriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers) {
-  GPUDevice *device;
-  GPUApi    *api;
+  GPUDevice  *device;
+  GPUApi     *api;
+  const char *error;
 
   if (!cmdb || cmdb->_submitted || cmdb->_activeEncoder) {
     return;
@@ -274,8 +292,22 @@ gpu_encodeBarriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers) {
 
   device = cmdb->_queue ? cmdb->_queue->_device : NULL;
 
-  if (!validBarrierBatch(device, barriers)
-      || !(api = deviceApi(device))
+  /* a refused batch orders nothing: said under validation, as backends
+   * without hazard tracking (Metal 4, Vulkan, DX12) then race */
+  if ((error = barrierBatchError(device, barriers))) {
+    deviceRecordValidationError(device, error);
+    return;
+  }
+
+  /* nothing to order: no barriers, no ML stage */
+  if (!barriers->bufferBarrierCount
+      && !barriers->textureBarrierCount
+      && !barriers->aliasingBarrierCount
+      && ((barriers->srcStages | barriers->dstStages) & GPU_STAGE_ML_EXT) == 0u) {
+    return;
+  }
+
+  if (!(api = deviceApi(device))
       || !api->renderPass.encodeBarriers) {
     return;
   }
