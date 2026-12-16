@@ -29,7 +29,8 @@
  * GPUTrimDevice) or gpuSubDestroy.
  * a resource over maxResourceSize (to maxLargeSize) is alone in a block of
  * about its size, kept for the next one of its key that fits; one a full
- * trim finds in use goes with its resource instead.
+ * trim finds in use goes with its resource instead. so is a medium one
+ * (GPU_SUB_MEDIUM) a key would make a block for, over half that block.
  */
 
 #ifndef gpu_suballoc_internal_h
@@ -80,7 +81,16 @@ typedef struct GPUSubAllocatorInfo {
 #define GPU_SUB_LARGE_MAX   ((uint64_t)256u << 20) /* maxLargeSize the backends ask for */
 #define GPU_SUB_LARGE_GRAIN ((uint64_t)1u << 20)   /* a large block's size: its resource's, rounded up to this */
 
+/* from GPU_SUB_MEDIUM, one a key would make a block for, over half of it before the block is doubled to fit: alone as
+ * a large one (maxLargeSize permitting), in a block of its size to GPU_SUB_MEDIUM_GRAIN, unless an empty block of
+ * about its size is taken over. the key's new block, doubled for it, was two to four times its size, and one kept (an
+ * image, a tile array) held the rest empty at rest. once the key made blocks twice its size it goes in, as it does
+ * while GPU_SUB_MEDIUM_MAX of its memory are alone in use */
+#define GPU_SUB_MEDIUM       ((uint64_t)512u << 10)
+#define GPU_SUB_MEDIUM_GRAIN ((uint64_t)64u << 10)
+
 enum {
+  GPU_SUB_MEDIUM_MAX  = 16,
   GPU_SUB_WARM_MAX    = 8,
   GPU_SUB_WARM_QUEUED = 1,
   GPU_SUB_WARM_MAKING = 2

@@ -148,7 +148,7 @@ gpuSub__place(GPUSubBlock *block, uint64_t size, uint64_t alignment, uint64_t *o
 }
 
 /* a new block's size: each of a key twice the last, up to the largest, and
- * twice what it's made for. Under the lock */
+ * twice what it's made for (size 0: before that). Under the lock */
 static uint64_t
 gpuSub__blockSize(const GPUSubAllocator *alloc, uint32_t key, uint64_t size) {
   uint64_t blockSize;
@@ -274,26 +274,30 @@ gpuSub__adopt(GPUSubAllocator *alloc, uint32_t key, uint64_t size, uint64_t most
  * pass's target, say) then takes memory the driver made, cleared and mapped once, where a new allocation is a kernel
  * call each time (on some phones one that clears the memory: milliseconds for a few MB). never beside small ones,
  * which would keep it (why maxResourceSize stops at a quarter of the largest block). empty large blocks of the key a
- * new one passes over stay while they come to largestBlockSize, newest first; gpuSubTrim lets them go */
+ * new one passes over stay while they come to largestBlockSize, newest first; gpuSubTrim lets them go. medium: one
+ * from GPU_SUB_MEDIUM (false: GPU_SUB_MEDIUM_MAX of them alone in use already, nothing made) */
 static bool
 gpuSub__allocateLarge(GPUSubAllocator  *alloc,
                       uint32_t          key,
                       uint64_t          size,
                       uint64_t          alignment,
+                      bool              medium,
                       GPUSubAllocation *out) {
   GPUSubBlock *block, *gone[16];
-  uint64_t     offset, spare, blockSize;
-  uint32_t     i, kept, goneCount;
+  uint64_t     offset, spare, blockSize, grain;
+  uint32_t     i, kept, goneCount, mediums;
   bool         placed;
 
   key      &= ~alloc->info.classMask; /* alone in its block: no class to keep apart from */
-  blockSize = (size + GPU_SUB_LARGE_GRAIN - 1u) & ~(GPU_SUB_LARGE_GRAIN - 1u);
+  grain     = medium ? GPU_SUB_MEDIUM_GRAIN : GPU_SUB_LARGE_GRAIN;
+  blockSize = (size + grain - 1u) & ~(grain - 1u);
   if (size > alloc->info.maxLargeSize || blockSize < size)
     return false;
 
   placed    = false;
   block     = NULL;
   goneCount = 0u;
+  mediums   = 0u;
   SUB_LOCK(alloc);
 
   for (i = alloc->blockCount; i > 0u && !placed; i--) {
@@ -316,8 +320,11 @@ gpuSub__allocateLarge(GPUSubAllocator  *alloc,
 
     kept = 0u;
     for (i = 0u; i < alloc->blockCount; i++) {
-      if (alloc->blocks[i])
-        alloc->blocks[kept++] = alloc->blocks[i];
+      if (!(block = alloc->blocks[i]))
+        continue;
+      alloc->blocks[kept++] = block;
+      mediums += medium && block->large && block->used && block->key == key
+                 && block->size <= alloc->info.maxResourceSize;
     }
     alloc->blockCount = kept;
   }
@@ -326,6 +333,10 @@ gpuSub__allocateLarge(GPUSubAllocator  *alloc,
 
   for (i = 0u; i < goneCount; i++)
     gpuSub__releaseBlock(alloc, gone[i]);
+
+  /* as many mediums alone in use as there may be: this one goes in its key's blocks */
+  if (!placed && mediums >= GPU_SUB_MEDIUM_MAX)
+    return false;
 
   if (!placed) {
     if (!(block = gpuSub__makeBlock(alloc, key, blockSize)))
@@ -373,7 +384,7 @@ gpuSubAllocate(GPUSubAllocator  *alloc,
     return false;
 
   if (size > alloc->info.maxResourceSize)
-    return gpuSub__allocateLarge(alloc, key, size, alignment, out);
+    return gpuSub__allocateLarge(alloc, key, size, alignment, false, out);
 
   placed = false;
   block  = NULL;
@@ -396,8 +407,18 @@ gpuSubAllocate(GPUSubAllocator  *alloc,
   }
 
   if (!placed) {
+    /* a medium: an empty block of about its size taken over, as a large one's is, else alone */
+    block = NULL;
+    if (size >= GPU_SUB_MEDIUM && size <= alloc->info.maxLargeSize && size > gpuSub__blockSize(alloc, key, 0u) / 2u
+        && !(block = gpuSub__adopt(alloc, key, size, size + size / 2u))) {
+      SUB_UNLOCK(alloc);
+      if (gpuSub__allocateLarge(alloc, key, size, alignment, true, out))
+        return true;
+      SUB_LOCK(alloc);
+    }
+
     blockSize = gpuSub__blockSize(alloc, key, size);
-    if ((block = gpuSub__adopt(alloc, key, size, blockSize))) {
+    if (block || (block = gpuSub__adopt(alloc, key, size, blockSize))) {
       placed = gpuSub__place(block, size, alignment, &offset);
     } else {
       SUB_UNLOCK(alloc);

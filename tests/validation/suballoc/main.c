@@ -348,12 +348,17 @@ check_classes(const GPUSubAllocatorInfo *base) {
   gpuSubFree(&alloc, &a);
   gpuSubFree(&alloc, &c);
 
-  /* class 6's 2 MB block (twice 768 KB), emptied: not taken by class 7's first (1 MB) */
+  /* class 6's 2 MB block (its second, after 1 MB), emptied: not taken by class 7's first (1 MB) */
   gpuSubTrim(&alloc, false);
-  if (!gpuSubAllocate(&alloc, 1u | CLASS(6), 768u << 10, 256u, &a) || a.block->size != 2u * mb)
-    return fprintf(stderr, "suballoc: a block of %llu bytes for 768 KB\n", (unsigned long long)a.block->size), 1;
+  if (!gpuSubAllocate(&alloc, 1u | CLASS(6), 384u << 10, 256u, &a) || a.block->size != mb
+      || !gpuSubAllocate(&alloc, 1u | CLASS(6), 384u << 10, 256u, &b) || b.block != a.block
+      || !gpuSubAllocate(&alloc, 1u | CLASS(6), 384u << 10, 256u, &c) || c.block->size != 2u * mb)
+    return fprintf(stderr, "suballoc: blocks of %llu and %llu bytes for 384 KB\n", (unsigned long long)a.block->size,
+                   (unsigned long long)c.block->size), 1;
   gpuSubFree(&alloc, &a);
-  if (!gpuSubAllocate(&alloc, 1u | CLASS(7), 4096u, 256u, &b) || b.block == a.block || b.block->size != mb)
+  gpuSubFree(&alloc, &b);
+  gpuSubFree(&alloc, &c);
+  if (!gpuSubAllocate(&alloc, 1u | CLASS(7), 4096u, 256u, &b) || b.block == c.block || b.block->size != mb)
     return fprintf(stderr, "suballoc: a much larger empty block taken over\n"), 1;
   gpuSubFree(&alloc, &b);
 
@@ -386,6 +391,73 @@ check_classes(const GPUSubAllocatorInfo *base) {
     return fprintf(stderr, "suballoc: trimming all kept %u blocks\n", alloc.blockCount), 1;
   gpuSubDestroy(&alloc);
   printf("suballoc: classes apart, empty blocks taken over\n");
+  return 0;
+}
+
+/* a medium one a key would make a block for, over half of it: alone in a block of about its size (not one doubled
+ * to fit it), taken again by the next of its memory once it's gone, or an empty block of about its size taken over
+ * instead; past GPU_SUB_MEDIUM_MAX alone in use, in its key's blocks. none of it without maxLargeSize */
+static int
+check_mediums(const GPUSubAllocatorInfo *base) {
+  GPUSubAllocatorInfo info = *base;
+  GPUSubAllocator     alloc;
+  GPUSubAllocation    a, b, c, alive[20];
+  uint64_t            mb = 1u << 20, medium = 5u * mb / 4u;
+  uint32_t            made, i, alone;
+
+  info.classMask        = CLASS(0xff);
+  info.firstBlockSize   = 2u * mb;
+  info.largestBlockSize = 64u * mb;
+  info.maxResourceSize  = 4u * mb;
+  info.maxLargeSize     = 64u * mb;
+  if (!gpuSubInit(&alloc, &info))
+    return 1;
+
+  if (!gpuSubAllocate(&alloc, 1u | CLASS(1), medium, 256u, &a) || !a.block->large || a.offset
+      || a.block->size != medium)
+    return fprintf(stderr, "suballoc: a medium one in a block of %llu bytes, not alone in one of its size\n",
+                   (unsigned long long)a.block->size), 1;
+  if (!gpuSubAllocate(&alloc, 1u | CLASS(1), 4096u, 256u, &b) || b.block == a.block)
+    return fprintf(stderr, "suballoc: a small one beside a medium one\n"), 1;
+  gpuSubFree(&alloc, &a);
+  if (!gpuSubAllocate(&alloc, 1u | CLASS(2), medium - 4096u, 256u, &c) || c.block != a.block)
+    return fprintf(stderr, "suballoc: a medium one's block not taken again\n"), 1;
+  gpuSubFree(&alloc, &c);
+  gpuSubFree(&alloc, &b);
+
+  /* class 1's 2 MB block, empty: taken by class 3's medium one of 1.5 MB, nothing made */
+  made = blocksMade;
+  if (!gpuSubAllocate(&alloc, 1u | CLASS(3), 3u * mb / 2u, 256u, &a) || a.block != b.block || a.block->large
+      || blocksMade != made || a.block->key != (1u | CLASS(3)))
+    return fprintf(stderr, "suballoc: an empty block of about a medium one's size not taken over\n"), 1;
+  gpuSubFree(&alloc, &a);
+  gpuSubTrim(&alloc, false);
+
+  for (i = 0u, alone = 0u; i < 20u; i++) {
+    if (!gpuSubAllocate(&alloc, 1u | CLASS(4), medium, 256u, &alive[i]))
+      return 1;
+    alone += alive[i].block->large;
+  }
+  if (alone != GPU_SUB_MEDIUM_MAX || !gpuSubAllocate(&alloc, 1u | CLASS(4), 8u * mb, 256u, &a) || !a.block->large)
+    return fprintf(stderr, "suballoc: %u of 20 medium ones alone, not %u, or a large one not\n", alone,
+                   GPU_SUB_MEDIUM_MAX), 1;
+  gpuSubFree(&alloc, &a);
+  for (i = 0u; i < 20u; i++)
+    gpuSubFree(&alloc, &alive[i]);
+  gpuSubTrim(&alloc, false);
+  if (alloc.blockCount)
+    return fprintf(stderr, "suballoc: trimming all kept %u blocks\n", alloc.blockCount), 1;
+  gpuSubDestroy(&alloc);
+
+  info.maxLargeSize = 0u;
+  if (!gpuSubInit(&alloc, &info))
+    return 1;
+  if (!gpuSubAllocate(&alloc, 1u, medium, 256u, &a) || a.block->large || a.block->size != 4u * mb)
+    return fprintf(stderr, "suballoc: a medium one alone without maxLargeSize\n"), 1;
+  gpuSubFree(&alloc, &a);
+  gpuSubDestroy(&alloc);
+
+  printf("suballoc: medium ones alone, taken again, at most %u\n", GPU_SUB_MEDIUM_MAX);
   return 0;
 }
 
@@ -484,7 +556,7 @@ main(void) {
   }
 
   gpuSubDestroy(&alloc);
-  if (!check_warm(&info) || check_large(&info) || check_classes(&info))
+  if (!check_warm(&info) || check_large(&info) || check_classes(&info) || check_mediums(&info))
     return 1;
   if (blocksGone != blocksMade)
     return fprintf(stderr, "suballoc: %u blocks made, %u gone\n", blocksMade, blocksGone), 1;
