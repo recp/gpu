@@ -1,0 +1,468 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* tile kernels alone, on every backend: tile_kernel.usl's kernels between
+ * kernels that fill the imageblock and dump it per sample, and draws around
+ * them (a pass split where tile work is compute) */
+
+struct KernelMaster {
+  rgba: float4 #raster_order(0)
+}
+
+struct KernelMixedMaster {
+  position:      float3 #raster_order(2)
+  signedValue:   int2   #raster_order(4)
+  unsignedValue: uint2  #raster_order(5)
+  color:         half3  #raster_order(0)
+  marker:        uint   #raster_order(7)
+  bias:          half   #raster_order(1)
+}
+
+struct KernelSmallMaster {
+  color:       half2 #raster_order(0)
+  weight:      float #raster_order(2)
+  signedValue: int   #raster_order(4)
+  marker:      uint  #raster_order(7)
+}
+
+struct Paint {
+  color: float4
+}
+
+vert paint_vs(vertexId: uint #vertex_id) -> float4 {
+  return float4(float(vertexId & 1u) * 4.0 - 1.0,
+                float((vertexId >> 1u) & 1u) * 4.0 - 1.0, 0.0, 1.0)
+}
+
+frag paint_fs(paint: Paint #push_constant) -> float4 {
+  return paint.color
+}
+
+@tile
+kern init_master(inout block: imageblock<KernelMaster>,
+                 config:      [uint] #buffer(3),
+                 seed:        Paint  #push_constant,
+                 local:       uint3  #local_id) {
+  let width   = block.get_width()
+  let height  = block.get_height()
+  let samples = block.get_num_samples()
+  let stride  = config[2]
+  for (var y = local.y; y < height; y += stride) {
+    for (var x = local.x; x < width; x += stride) {
+      for (var s = 0u; s < samples; s += 1u) {
+        block.write(KernelMaster { seed.color }, ushort2(x, y), ushort(s))
+      }
+    }
+  }
+}
+
+@tile
+kern init_mixed(inout block: imageblock<KernelMixedMaster>,
+                config:      [uint] #buffer(3),
+                local:       uint3  #local_id) {
+  let width   = block.get_width()
+  let height  = block.get_height()
+  let samples = block.get_num_samples()
+  let stride  = config[2]
+  for (var y = local.y; y < height; y += stride) {
+    for (var x = local.x; x < width; x += stride) {
+      for (var s = 0u; s < samples; s += 1u) {
+        block.write(KernelMixedMaster {
+          float3(1.0, 2.0, 3.0), int2(-8, 4), uint2(7u, 11u),
+          half3(0.125, 0.25, 0.375), 1234u, half(0.5)
+        }, ushort2(x, y), ushort(s))
+      }
+    }
+  }
+}
+
+@tile
+kern init_small(inout block: imageblock<KernelSmallMaster>,
+                config:      [uint] #buffer(3),
+                local:       uint3  #local_id) {
+  let width   = block.get_width()
+  let height  = block.get_height()
+  let samples = block.get_num_samples()
+  let stride  = config[2]
+  for (var y = local.y; y < height; y += stride) {
+    for (var x = local.x; x < width; x += stride) {
+      for (var s = 0u; s < samples; s += 1u) {
+        block.write(KernelSmallMaster { half2(0.125, 0.25), 0.375, -8, 1234u }, ushort2(x, y), ushort(s))
+      }
+    }
+  }
+}
+
+/* each sample of each pixel of the pass, its fields as words */
+
+@tile
+kern dump_master(block:     imageblock<KernelMaster>,
+                 config:    [uint] #buffer(3),
+                 inout out: [uint] #buffer(1),
+                 local:     uint3  #local_id,
+                 group:     uint3  #workgroup_id) {
+  let width   = block.get_width()
+  let height  = block.get_height()
+  let samples = block.get_num_samples()
+  let stride  = config[2]
+  for (var y = local.y; y < height; y += stride) {
+    for (var x = local.x; x < width; x += stride) {
+      let px = group.x * width + x
+      let py = group.y * height + y
+      if (px < config[0] && py < config[1]) {
+        for (var s = 0u; s < samples; s += 1u) {
+          let v    = block.read(ushort2(x, y), ushort(s))
+          let base = ((py * config[0] + px) * samples + s) * 4u
+          out[base + 0u] = v.rgba.x.to_bits()
+          out[base + 1u] = v.rgba.y.to_bits()
+          out[base + 2u] = v.rgba.z.to_bits()
+          out[base + 3u] = v.rgba.w.to_bits()
+        }
+      }
+    }
+  }
+}
+
+@tile
+kern dump_mixed(block:     imageblock<KernelMixedMaster>,
+                config:    [uint] #buffer(3),
+                inout out: [uint] #buffer(1),
+                local:     uint3  #local_id,
+                group:     uint3  #workgroup_id) {
+  let width   = block.get_width()
+  let height  = block.get_height()
+  let samples = block.get_num_samples()
+  let stride  = config[2]
+  for (var y = local.y; y < height; y += stride) {
+    for (var x = local.x; x < width; x += stride) {
+      let px = group.x * width + x
+      let py = group.y * height + y
+      if (px < config[0] && py < config[1]) {
+        for (var s = 0u; s < samples; s += 1u) {
+          let v    = block.read(ushort2(x, y), ushort(s))
+          let base = ((py * config[0] + px) * samples + s) * 12u
+          out[base + 0u]  = v.position.x.to_bits()
+          out[base + 1u]  = v.position.y.to_bits()
+          out[base + 2u]  = v.position.z.to_bits()
+          out[base + 3u]  = uint(v.signedValue.x)
+          out[base + 4u]  = uint(v.signedValue.y)
+          out[base + 5u]  = v.unsignedValue.x
+          out[base + 6u]  = v.unsignedValue.y
+          out[base + 7u]  = float(v.color.x).to_bits()
+          out[base + 8u]  = float(v.color.y).to_bits()
+          out[base + 9u]  = float(v.color.z).to_bits()
+          out[base + 10u] = v.marker
+          out[base + 11u] = float(v.bias).to_bits()
+        }
+      }
+    }
+  }
+}
+
+@tile
+kern dump_small(block:     imageblock<KernelSmallMaster>,
+                config:    [uint] #buffer(3),
+                inout out: [uint] #buffer(1),
+                local:     uint3  #local_id,
+                group:     uint3  #workgroup_id) {
+  let width   = block.get_width()
+  let height  = block.get_height()
+  let samples = block.get_num_samples()
+  let stride  = config[2]
+  for (var y = local.y; y < height; y += stride) {
+    for (var x = local.x; x < width; x += stride) {
+      let px = group.x * width + x
+      let py = group.y * height + y
+      if (px < config[0] && py < config[1]) {
+        for (var s = 0u; s < samples; s += 1u) {
+          let v    = block.read(ushort2(x, y), ushort(s))
+          let base = ((py * config[0] + px) * samples + s) * 5u
+          out[base + 0u] = float(v.color.x).to_bits()
+          out[base + 1u] = float(v.color.y).to_bits()
+          out[base + 2u] = v.weight.to_bits()
+          out[base + 3u] = uint(v.signedValue)
+          out[base + 4u] = v.marker
+        }
+      }
+    }
+  }
+}
+
+@tile
+kern kernel_mixed_small(inout block: imageblock<KernelSmallMaster>,
+                        config:      [uint] #buffer(3),
+                        local:       uint3  #local_id,
+                        group:       uint3  #workgroup_id) {
+  let width   = block.get_width()
+  let height  = block.get_height()
+  let samples = block.get_num_samples()
+  let xy      = ushort2(local.xy)
+  let pixel   = group.xy * uint2(width, height) + local.xy
+
+  for (var sample = 0u; sample < samples; sample += 1u) {
+    var value = KernelSmallMaster { half2(0.125, 0.25), 0.375, -8, 1234u }
+    if (pixel.x < config[0] && pixel.y < config[1]) {
+      value = block.read(xy, ushort(sample))
+    }
+    value.color       += half2(float(local.x) / 32.0, float(local.y) / 64.0)
+    value.weight      += float(sample) / 16.0 + float(group.x + group.y * 2u) / 128.0
+    value.signedValue += int(local.x)
+    value.marker      += local.x + local.y * width + sample * width * height
+    block.write(value, xy, ushort(sample))
+  }
+  imageblock_barrier()
+
+  let next     = (local.y * width + local.x + 17u) % (width * height)
+  let neighbor = ushort2(next % width, next / width)
+  let value0   = block.read(neighbor, ushort(0))
+  var value1   = value0
+  var value2   = value0
+  var value3   = value0
+  if (samples == 4u) {
+    value1 = block.read(neighbor, ushort(1))
+    value2 = block.read(neighbor, ushort(2))
+    value3 = block.read(neighbor, ushort(3))
+  }
+  imageblock_barrier()
+
+  block.write(value0, xy, ushort(0))
+  if (samples == 4u) {
+    block.write(value1, xy, ushort(1))
+    block.write(value2, xy, ushort(2))
+    block.write(value3, xy, ushort(3))
+  }
+}
+
+@tile
+kern kernel_mixed(inout block: imageblock<KernelMixedMaster>,
+                  config:      [uint] #buffer(3),
+                  local:       uint3  #local_id,
+                  group:       uint3  #workgroup_id) {
+  let width   = block.get_width()
+  let height  = block.get_height()
+  let samples = block.get_num_samples()
+  let xy      = ushort2(local.xy)
+  let pixel   = group.xy * uint2(width, height) + local.xy
+
+  for (var sample = 0u; sample < samples; sample += 1u) {
+    var value = KernelMixedMaster {
+      float3(1.0, 2.0, 3.0), int2(-8, 4), uint2(7u, 11u),
+      half3(0.125, 0.25, 0.375), 1234u, half(0.5)
+    }
+    if (pixel.x < config[0] && pixel.y < config[1]) {
+      value = block.read(xy, ushort(sample))
+    }
+    value.color         += half3(float(local.x) / 32.0, float(local.y) / 64.0, float(sample) / 16.0)
+    value.bias          += half(float(group.x + group.y * 2u) / 16.0)
+    value.position      += float3(float(local.x), float(local.y), float(sample))
+    value.signedValue   += int2(int(local.x), int(local.y))
+    value.unsignedValue += group.xy
+    value.marker        += local.x + local.y * width + sample * width * height
+    block.write(value, xy, ushort(sample))
+  }
+  imageblock_barrier()
+
+  let next     = (local.y * width + local.x + 17u) % (width * height)
+  let neighbor = ushort2(next % width, next / width)
+  let value0   = block.read(neighbor, ushort(0))
+  var value1   = value0
+  var value2   = value0
+  var value3   = value0
+  if (samples == 4u) {
+    value1 = block.read(neighbor, ushort(1))
+    value2 = block.read(neighbor, ushort(2))
+    value3 = block.read(neighbor, ushort(3))
+  }
+  imageblock_barrier()
+
+  block.write(value0, xy, ushort(0))
+  if (samples == 4u) {
+    block.write(value1, xy, ushort(1))
+    block.write(value2, xy, ushort(2))
+    block.write(value3, xy, ushort(3))
+  }
+}
+
+@tile
+kern kernel_update(inout block: imageblock<KernelMaster>,
+                   config:      [uint] #buffer(3),
+                   local:       uint3  #local_id,
+                   group:       uint3  #workgroup_id) {
+  let width   = block.get_width()
+  let height  = block.get_height()
+  let samples = block.get_num_samples()
+  let stride  = config[2]
+  var cached: [float4; 16]
+
+  for (var y = local.y; y < height; y += stride) {
+    for (var x = local.x; x < width; x += stride) {
+      let pixel = group.xy * uint2(width, height) + uint2(x, y)
+      for (var sample = 0u; sample < samples; sample += 1u) {
+        var value = KernelMaster { float4(-0.125, -0.25, -0.375, -0.5) }
+        if (pixel.x < config[0] && pixel.y < config[1]) {
+          value = block.read(ushort2(x, y), ushort(sample))
+        }
+        value.rgba += float4(float(x) / 32.0, float(y) / 64.0,
+                             float(sample) / 16.0, float(group.x + group.y * 2u) / 16.0)
+        block.write(value, ushort2(x, y), ushort(sample))
+      }
+    }
+  }
+  imageblock_barrier()
+
+  var index = 0u
+  for (var y = local.y; y < height; y += stride) {
+    for (var x = local.x; x < width; x += stride) {
+      let neighbor = ushort2((x + 7u) % width, (y + 5u) % height)
+      for (var sample = 0u; sample < samples; sample += 1u) {
+        let value = block.read(neighbor, ushort(sample))
+        cached[index] = value.rgba
+        index += 1u
+      }
+    }
+  }
+  imageblock_barrier()
+
+  index = 0u
+  for (var y = local.y; y < height; y += stride) {
+    for (var x = local.x; x < width; x += stride) {
+      for (var sample = 0u; sample < samples; sample += 1u) {
+        let value = KernelMaster {
+          cached[index] * 0.5 + float4(float(config[3]) / 256.0, 0.0625, 0.03125, 0.125)
+        }
+        block.write(value, ushort2(x, y), ushort(sample))
+        index += 1u
+      }
+    }
+  }
+}
+
+@tile
+kern kernel_uniform(inout block: imageblock<KernelMaster>,
+                    local:       uint3 #local_id,
+                    group:       uint3 #workgroup_id) {
+  let width   = block.get_width()
+  let height  = block.get_height()
+  let samples = block.get_num_samples()
+  let xy      = ushort2(local.x, local.y)
+  let initial = float4(float(local.x) / 32.0, float(local.y) / 64.0,
+                       0.25, 0.5 + float(group.x + group.y * 2u) / 16.0)
+  let offset  = float4(0.125, 0.0625, 0.03125, 0.25)
+
+  block.write(KernelMaster { initial }, xy, ushort(0))
+  if (samples == 4u) {
+    block.write(KernelMaster { initial + float4(0.0, 0.0, 0.0625, 0.0) }, xy, ushort(1))
+    block.write(KernelMaster { initial + float4(0.0, 0.0, 0.125, 0.0) }, xy, ushort(2))
+    block.write(KernelMaster { initial + float4(0.0, 0.0, 0.1875, 0.0) }, xy, ushort(3))
+  }
+  imageblock_barrier()
+
+  let next     = (local.y * width + local.x + 17u) % (width * height)
+  let neighbor = ushort2(next % width, next / width)
+
+  if (((group.x + group.y) & 1u) == 0u) {
+    var value0 = block.read(neighbor, ushort(0))
+    var value1 = value0
+    var value2 = value0
+    var value3 = value0
+    if (samples == 4u) {
+      value1 = block.read(neighbor, ushort(1))
+      value2 = block.read(neighbor, ushort(2))
+      value3 = block.read(neighbor, ushort(3))
+    }
+    imageblock_barrier()
+
+    block.write(KernelMaster { value0.rgba * 0.5 + offset }, xy, ushort(0))
+    if (samples == 4u) {
+      block.write(KernelMaster { value1.rgba * 0.5 + offset }, xy, ushort(1))
+      block.write(KernelMaster { value2.rgba * 0.5 + offset }, xy, ushort(2))
+      block.write(KernelMaster { value3.rgba * 0.5 + offset }, xy, ushort(3))
+    }
+    imageblock_barrier()
+  }
+
+  if (width == height) {
+    var value0 = block.read(neighbor, ushort(0))
+    var value1 = value0
+    var value2 = value0
+    var value3 = value0
+    if (samples == 4u) {
+      value1 = block.read(neighbor, ushort(1))
+      value2 = block.read(neighbor, ushort(2))
+      value3 = block.read(neighbor, ushort(3))
+    }
+    imageblock_barrier()
+
+    block.write(KernelMaster { value0.rgba * 0.5 + offset }, xy, ushort(0))
+    if (samples == 4u) {
+      block.write(KernelMaster { value1.rgba * 0.5 + offset }, xy, ushort(1))
+      block.write(KernelMaster { value2.rgba * 0.5 + offset }, xy, ushort(2))
+      block.write(KernelMaster { value3.rgba * 0.5 + offset }, xy, ushort(3))
+    }
+    imageblock_barrier()
+  }
+}
+
+@tile
+kern kernel_loop(inout block: imageblock<KernelMaster>,
+                 local:       uint3 #local_id,
+                 group:       uint3 #workgroup_id) {
+  let width   = block.get_width()
+  let height  = block.get_height()
+  let samples = block.get_num_samples()
+  let limit   = (group.x + group.y * 2u) & 3u
+  let xy      = ushort2(local.x, local.y)
+  let initial = float4(float(local.x) / 32.0, float(local.y) / 64.0,
+                       0.25, 0.5 + float(group.x + group.y * 2u) / 16.0)
+  let offset  = float4(0.125, 0.0625, 0.03125, 0.25)
+
+  block.write(KernelMaster { initial }, xy, ushort(0))
+  if (samples == 4u) {
+    block.write(KernelMaster { initial + float4(0.0, 0.0, 0.0625, 0.0) }, xy, ushort(1))
+    block.write(KernelMaster { initial + float4(0.0, 0.0, 0.125, 0.0) }, xy, ushort(2))
+    block.write(KernelMaster { initial + float4(0.0, 0.0, 0.1875, 0.0) }, xy, ushort(3))
+  }
+  imageblock_barrier()
+
+  let next     = (local.y * width + local.x + 17u) % (width * height)
+  let neighbor = ushort2(next % width, next / width)
+
+  for (var iteration = 0u; iteration < limit; iteration += 1u) {
+    var value0 = block.read(neighbor, ushort(0))
+    var value1 = value0
+    var value2 = value0
+    var value3 = value0
+    if (samples == 4u) {
+      value1 = block.read(neighbor, ushort(1))
+      value2 = block.read(neighbor, ushort(2))
+      value3 = block.read(neighbor, ushort(3))
+    }
+    imageblock_barrier()
+
+    block.write(KernelMaster { value0.rgba * 0.5 + offset }, xy, ushort(0))
+    if (samples == 4u) {
+      block.write(KernelMaster { value1.rgba * 0.5 + offset }, xy, ushort(1))
+      block.write(KernelMaster { value2.rgba * 0.5 + offset }, xy, ushort(2))
+      block.write(KernelMaster { value3.rgba * 0.5 + offset }, xy, ushort(3))
+    }
+    imageblock_barrier()
+  }
+}
+
+kern(1)
+ordinary_kernel(config: [uint] #buffer(3)) {
+  let unused = config[0]
+}

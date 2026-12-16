@@ -222,6 +222,7 @@ vk_setComputePipelineState(GPUComputePassEncoder   *encoder,
                         VK_PIPELINE_BIND_POINT_COMPUTE,
                         &pipeline->shaderLayout);
   native->pipelineLayout             = pipeline->shaderLayout.layout;
+  native->pushStages                 = pipeline->shaderLayout.pushStages;
   native->descriptors.pipelineLayout = pipeline->shaderLayout.baseLayout;
   native->bindPoint                  = VK_PIPELINE_BIND_POINT_COMPUTE;
   native->executionGraph             = NULL;
@@ -245,9 +246,10 @@ vk_computePushConstants(GPUComputePassEncoder *encoder,
     return;
   }
 
+  /* the layout's range: a layout shared with graphics names their stages too */
   vkCmdPushConstants(native->command,
                      native->pipelineLayout,
-                     VK_SHADER_STAGE_COMPUTE_BIT,
+                     native->pushStages ? native->pushStages : VK_SHADER_STAGE_COMPUTE_BIT,
                      0u,
                      sizeBytes,
                      data);

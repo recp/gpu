@@ -45,6 +45,14 @@ GPU_HIDE
 GPUComputePipeline*
 computePipelineResolve(GPUComputePipeline *pipeline);
 
+/* a tile kernel compiled for one tile, as emulated tile shading runs it
+ * (api/tile.c); compiled here, no cache */
+GPU_HIDE
+GPUResult
+createTileComputePipeline(GPUDevice                          *device,
+                          const GPUComputePipelineCreateInfo *info,
+                          GPUComputePipeline                **outPipeline);
+
 GPU_HIDE
 void
 setComputeBuffer(GPUComputePassEncoder *pass,

@@ -19,6 +19,7 @@
 #include "cmdqueue_internal.h"
 #include "device_internal.h"
 #include "query_internal.h"
+#include "tile_internal.h"
 
 static bool
 validQueryType(GPUQueryType type) {
@@ -209,6 +210,9 @@ GPUBeginOcclusionQuery(GPURenderPassEncoder *pass,
       || set->type != GPU_QUERY_OCCLUSION || queryIndex >= set->count) {
     return;
   }
+
+  if (!tilePassRender(pass))
+    return;
 
   if (!(api = deviceApi(device)) || !api->cmdbuf.beginOcclusionQuery) {
     return;

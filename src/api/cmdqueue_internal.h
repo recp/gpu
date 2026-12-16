@@ -42,6 +42,7 @@ struct GPUCommandBuffer {
   GPUFrameFeedback             *_frameFeedback;
   void                         *_onCompleteSender;
   GPUCommandBufferCompletionFn  _onComplete;
+  struct GPUTileBlock          *_tileBlocks; /* emulated tile shading's imageblocks it holds (tile.c) */
   uint32_t                      _pipelineStatsQueryIndex;
   uint32_t                      _transientFrameIndex;
   bool                          _submitted;

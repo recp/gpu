@@ -19,6 +19,32 @@
 
 #include "../common.h"
 
+/* emulated tile shading (tile.c): where a backend has no tile memory a tile
+ * kernel is a compute kernel of its threads per tile, dispatched over the
+ * pass's tiles between its rendering, and its imageblock a storage buffer
+ * of every tile's records (USL's imageblock_<w>x<h>s<s>g<g>t<x>x<y> atom) */
+
+/* a tile kernel compiled for one tile size and threads per tile */
+typedef struct GPUTileVariant {
+  struct GPUTileVariant *next;
+  GPUShaderLibrary      *library;  /* its own compile; NULL: the pipeline's library's */
+  GPUComputePipeline    *pipeline; /* NULL: it failed */
+  uint32_t               key;      /* tileWidth, tileHeight, threads x, y: a byte each */
+} GPUTileVariant;
+
+typedef struct GPUTileEmulation {
+  struct ShaderUSLSource *source;   /* the library's artifact and target, the pipeline's own copy */
+  GPUShaderLibrary       *library;  /* what the default tile compiled from (the pipeline's layout's) */
+  GPUPipelineLayout      *layout;   /* the pipeline's groups, empty ones, then the imageblock's */
+  GPUTileVariant         *variants; /* added under lock, read without */
+  void                   *lock;
+  char                   *entryPoint;
+  uint32_t                groupCount; /* the pipeline layout's */
+  uint32_t                group;      /* the imageblock's; UINT32_MAX: no imageblock */
+  uint32_t                stride;     /* a record's bytes */
+  uint32_t                libraryGroup; /* the library's own compile's imageblock group */
+} GPUTileEmulation;
+
 struct GPUTilePipeline {
   GPUApi                    *api;
   GPUDevice                 *device;
@@ -31,8 +57,79 @@ struct GPUTilePipeline {
   uint32_t                   requiredGroupMask;
   uint32_t                   pushConstantSize;
   GPUShaderStageFlags        sourceStage;
+  GPUTileEmulation          *emulated; /* a backend without tile memory */
   bool                       nonSquareDispatch;
 };
+
+/* an imageblock buffer: 16-byte header (pitch, samples), then the records */
+typedef struct GPUTileBlock {
+  struct GPUTileBlock *next;
+  GPUBuffer           *buffer;
+  GPUBindGroup        *group;
+  uint64_t             size;
+  uint32_t             pitch;
+  uint32_t             samples;
+} GPUTileBlock;
+
+/* an emulated tile pass: how its rendering resumes after tile work */
+typedef struct GPUTilePass {
+  struct GPUTilePass                   *next;
+  GPUComputePassEncoder                *compute; /* while suspended */
+  GPUTileBlock                         *block;
+  GPURenderPassCreateInfo               info;    /* every attachment stored; loaded after the first segment */
+  GPURenderPassColorAttachment          colors[GPU_RENDER_ENCODER_MAX_COLOR_ATTACHMENTS];
+  GPURenderPassDepthStencilAttachment   depthStencil;
+  GPUPassTimestampWrites                timestamps;
+  GPUShadingRateAttachmentEXT           shadingRate;
+  GPURasterizationRateMapRenderPassEXT  rateMap;
+  uint32_t                              width, height;
+  uint32_t                              tileWidth, tileHeight;
+} GPUTilePass;
+
+GPU_HIDE
+void
+initTileDevice(GPUDevice *device);
+
+GPU_HIDE
+void
+destroyTileDevice(GPUDevice *device);
+
+/* a render pass's emulated tile state: made before its first segment begins
+ * (info: the one to begin with), let go when it ends */
+GPU_HIDE
+GPUTilePass*
+tilePassBegin(GPUDevice                     *device,
+              const GPURenderPassCreateInfo *info,
+              const GPUTileRenderPassEXT    *tile);
+
+GPU_HIDE
+void
+tilePassBegun(GPUTilePass *tilePass);
+
+GPU_HIDE
+void
+tilePassRelease(GPUDevice *device, GPUTilePass *tilePass);
+
+/* GPUEndRenderPass of an emulated tile pass */
+GPU_HIDE
+void
+tilePassEnd(GPURenderPassEncoder *pass);
+
+/* rendering after tile work: the pass's next segment */
+GPU_HIDE
+bool
+tilePassResume(GPURenderPassEncoder *pass);
+
+/* every render command of a pass emulating tile shading begins here */
+static GPU_INLINE bool
+tilePassRender(GPURenderPassEncoder *pass) {
+  return !pass->_tileSuspended || tilePassResume(pass);
+}
+
+/* a command buffer done with: its imageblock buffers back to the device */
+GPU_HIDE
+void
+tileReleaseBlocks(GPUCommandBuffer *cmdb);
 
 GPU_HIDE
 bool

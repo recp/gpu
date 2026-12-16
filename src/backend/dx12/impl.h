@@ -149,6 +149,10 @@ dx12_initRCE(GPURCEApi *api);
 
 GPU_HIDE
 void
+dx12_initTile(GPUTileApi *api);
+
+GPU_HIDE
+void
 dx12_initBuff(GPUBufferApi *api);
 
 GPU_HIDE

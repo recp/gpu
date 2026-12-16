@@ -522,9 +522,10 @@ typedef struct GPUBindGroupLayoutVk {
 } GPUBindGroupLayoutVk;
 
 typedef struct GPUPipelineLayoutVk {
-  VkDevice         device;
-  VkPipelineLayout layout;
-  bool             descriptorBuffer;
+  VkDevice           device;
+  VkPipelineLayout   layout;
+  VkShaderStageFlags pushStages; /* its push constant range's: each push names them all */
+  bool               descriptorBuffer;
 } GPUPipelineLayoutVk;
 
 typedef struct GPUBindGroupVk {
@@ -604,6 +605,7 @@ typedef struct GPURenderEncoderVk {
   GPUBuffer           *indexBuffer;
   VkCommandBuffer      command;
   VkPipelineLayout     pipelineLayout;
+  VkShaderStageFlags   pushStages;
   GPUDescriptorStateVk descriptors;
   VkDeviceSize         indexOffset;
   VkExtent2D           extent;
@@ -617,6 +619,7 @@ typedef struct GPUComputeEncoderVk {
   GPUExecutionGraphInstanceEXT *executionGraphInstance;
   VkCommandBuffer               command;
   VkPipelineLayout              pipelineLayout;
+  VkShaderStageFlags            pushStages;
   GPUDescriptorStateVk          descriptors;
   VkPipelineBindPoint           bindPoint;
   bool                          debugLabelActive;
@@ -795,6 +798,7 @@ typedef struct GPUShaderLayoutVk {
   VkDescriptorSetLayout emptyLayout;
   VkDescriptorPool      samplerPool;
   VkDescriptorSet       samplerSet;
+  VkShaderStageFlags    pushStages;
   uint32_t              samplerCount;
   uint32_t              samplerGroup;
   bool                  ownsLayout;

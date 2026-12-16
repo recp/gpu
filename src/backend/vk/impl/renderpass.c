@@ -1677,7 +1677,8 @@ vk_barrierStages(const GPUDeviceVk *device, GPUPipelineStageMask stages) {
               | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
   }
 
-  if ((stages & GPU_STAGE_COMPUTE) != 0u) {
+  /* tile work: compute dispatches (api/tile.c) */
+  if ((stages & (GPU_STAGE_COMPUTE | GPU_STAGE_TILE)) != 0u) {
     result |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
   }
 

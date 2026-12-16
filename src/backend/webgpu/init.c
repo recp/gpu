@@ -41,6 +41,7 @@ webgpu__setup(void) {
   webgpu_initCompute(&webgpu.compute);
   webgpu_initRenderPass(&webgpu.renderPass);
   webgpu_initRenderEncoder(&webgpu.rce);
+  webgpu_initTile(&webgpu.tile);
 #if !GPU_WEBGPU_PROVIDER_WGPU_NATIVE
   /* Dawn's device and a browser's are called from one thread only */
   webgpu.callerThreadPipelines = true;

@@ -75,6 +75,8 @@ struct GPURenderPassEncoder {
   GPUBuffer              *_indexBuffer;
   GPUPipelineLayout      *_pipelineLayout;
   GPUPipelineLayout      *_tileLayout;
+  struct GPUTilePass     *_tilePass;     /* emulated tile shading: the pass's segments (api/tile.c) */
+  struct GPUTilePipeline *_tilePipeline; /* emulated: the bound one */
   GPUDrawPrimitivesFn     _drawPrimitives;
   GPUDrawIndexedPrimsFn   _drawIndexedPrims;
   GPUVertexInputBufferFn  _vertexInputBuffer;
@@ -118,6 +120,7 @@ struct GPURenderPassEncoder {
   bool                    _tileExplicitSize     : 1;
   bool                    _tileMatchesSize      : 1;
   bool                    _tileNonSquare        : 1;
+  bool                    _tileSuspended        : 1; /* emulated: tile work recorded, rendering not resumed */
   bool                    _pushConstantsEmitted : 1;
   bool                    _occlusionQueryActive : 1;
   bool                    _meshPipeline         : 1;

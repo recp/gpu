@@ -31,6 +31,7 @@ dx12__setup(void) {
   dx12_initRenderPipeline(&dx12.render);
   dx12_initCompute(&dx12.compute);
   dx12_initRCE(&dx12.rce);
+  dx12_initTile(&dx12.tile);
   dx12_initCmdbuf(&dx12.cmdbuf);
   dx12_initQuery(&dx12.cmdbuf);
   dx12_initCmdQue(&dx12.cmdque);

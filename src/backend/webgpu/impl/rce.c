@@ -427,6 +427,79 @@ webgpu_endEncoding(GPURenderPassEncoder *encoder) {
   command->renderEncoder = NULL;
 }
 
+/* emulated tile shading (api/tile.c): tile work is a compute pass between
+ * render passes; a pass's state ends with it, so the next segment sets the
+ * caller's again. WebGPU orders storage between passes and dispatches */
+static GPUResult
+webgpu_tileResumeRender(GPURenderPassEncoder *encoder, const GPURenderPassCreateInfo *info) {
+  GPURenderPassDesc *desc;
+  GPUCommandWebGPU  *command;
+  uint32_t           mask, slot;
+
+  if (!(command = webgpu_renderCommand(encoder)) || command->renderEncoder
+      || !(desc = encoder->_api->renderPass.beginRenderPass(encoder->_cmdb, info)))
+    return GPU_ERROR_BACKEND_FAILURE;
+
+  /* the pass's begin is timed once; its end by its last segment */
+  if (command->renderPassDesc.timestampWrites)
+    command->timestampWrites.beginningOfPassWriteIndex = WGPU_QUERY_SET_INDEX_UNDEFINED;
+
+  command->renderEncoder = wgpuCommandEncoderBeginRenderPass(command->encoder, &command->renderPassDesc);
+  encoder->_api->renderPass.destroyRenderPass(desc);
+
+  if (!command->renderEncoder)
+    return GPU_ERROR_BACKEND_FAILURE;
+
+  command->boundIndexBuffer = NULL;
+  command->boundIndexOffset = 0u;
+  command->boundIndexFormat = WGPUIndexFormat_Undefined;
+
+  if (encoder->_dynamicStateMask & GPU_DYNAMIC_STATE_VIEWPORT_BIT)
+    webgpu_viewport(encoder, &encoder->_viewport);
+  if (encoder->_dynamicStateMask & GPU_DYNAMIC_STATE_SCISSOR_BIT)
+    webgpu_scissor(encoder, &encoder->_scissor);
+  if (encoder->_dynamicStateMask & GPU_DYNAMIC_STATE_BLEND_CONSTANT_BIT)
+    webgpu_blendConstant(encoder, encoder->_blendConstant);
+  if (encoder->_dynamicStateMask & GPU_DYNAMIC_STATE_STENCIL_REFERENCE_BIT)
+    webgpu_stencilReference(encoder, encoder->_stencilReference);
+
+  for (mask = encoder->_vertexBufferMask, slot = 0u; mask; mask >>= 1u, slot++) {
+    if (mask & 1u)
+      webgpu_vertexInputBuffer(encoder, encoder->_vertexBuffers[slot], encoder->_vertexBufferOffsets[slot], slot);
+  }
+
+  return GPU_OK;
+}
+
+static void
+webgpu_tileEndSuspended(GPURenderPassEncoder *encoder) {
+  GPU__UNUSED(encoder);
+}
+
+static void
+webgpu_tileBarrier(GPUCommandBuffer *cmdb, GPUTileBarrier kind) {
+  GPU__UNUSED(cmdb);
+  GPU__UNUSED(kind);
+}
+
+static uint32_t
+webgpu_tileMaxThreads(GPUDevice *device) {
+  GPUDeviceWebGPU *native;
+
+  return (native = webgpuDevice(device)) ? native->limits.maxComputeInvocationsPerWorkgroup : 256u;
+}
+
+void
+webgpu_initTile(GPUTileApi *api) {
+  api->emulated          = true;
+  api->pushConstantGroup = GPU_WEBGPU_PUSH_CONSTANT_GROUP;
+  api->maxThreads        = webgpu_tileMaxThreads;
+  api->suspendRender     = webgpu_endEncoding;
+  api->resumeRender      = webgpu_tileResumeRender;
+  api->endSuspended      = webgpu_tileEndSuspended;
+  api->barrier           = webgpu_tileBarrier;
+}
+
 void
 webgpu_initRenderEncoder(GPURCEApi *api) {
   api->renderCommandEncoder          = webgpu_renderCommandEncoder;

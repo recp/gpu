@@ -41,6 +41,7 @@ vk__setup(void) {
   vk_initRenderPipeline(&vk.render);
   vk_initRenderPass(&vk.renderPass);
   vk_initRCE(&vk.rce);
+  vk_initTile(&vk.tile);
   vk_initCompute(&vk.compute);
   vk_initSwapchain(&vk.swapchain);
   vk_initFrame(&vk.frame);

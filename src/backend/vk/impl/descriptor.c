@@ -2124,6 +2124,7 @@ vk_createPipelineLayout(GPUDevice         *device,
 
   native->device              = ((GPUDeviceVk *)device->_priv)->device;
   native->descriptorBuffer    = descriptorBuffer;
+  native->pushStages          = pushSize > 0u ? pushRange.stageFlags : 0u;
   info.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
   info.setLayoutCount         = groupCount;
   info.pSetLayouts            = groupCount > 0u ? setLayouts : NULL;
@@ -2251,6 +2252,7 @@ vk_createShaderLayout(GPUDevice              *device,
 
   outLayout->baseLayout = base;
   outLayout->device     = base->device;
+  outLayout->pushStages = base->pushStages;
   selectedSamplerCount  = 0u;
   samplerGroup          = UINT32_MAX;
 

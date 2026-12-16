@@ -703,6 +703,7 @@ vk_bindExecutionGraph(GPUComputePassEncoder *pass,
                         VK_PIPELINE_BIND_POINT_EXECUTION_GRAPH_AMDX,
                         &native->shaderLayout);
   encoder->pipelineLayout             = native->shaderLayout.layout;
+  encoder->pushStages                 = native->shaderLayout.pushStages;
   encoder->descriptors.pipelineLayout = native->shaderLayout.baseLayout;
   encoder->bindPoint                  = VK_PIPELINE_BIND_POINT_EXECUTION_GRAPH_AMDX;
   encoder->executionGraph             = graph;

@@ -25,6 +25,7 @@
 #include "pass/blit_internal.h"
 #include "pipeline_cache_internal.h"
 #include "pacer_internal.h"
+#include "tile_internal.h"
 #include <stddef.h>
 
 #if !defined(_WIN32) && !defined(WIN32)
@@ -1293,6 +1294,7 @@ finalizeDevice(GPUAdapter *adapter,
                  (uint32_t)GPU_ARRAY_LEN(device->enabledFeatureStorage),
                  &device->enabledFeatures);
   initImageBufferDevice(device);
+  initTileDevice(device);
 
   return GPU_OK;
 }
@@ -2744,6 +2746,7 @@ GPUDestroyDevice(GPUDevice *__restrict device) {
   }
 
   compilePoolDestroy(device);
+  destroyTileDevice(device);
   destroyTransientAllocator(device);
   destroyBlitDevice(device);
   destroyBindGroupCacheDevice(device);

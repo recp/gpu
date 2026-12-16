@@ -727,6 +727,9 @@ webgpu_supportsFeature(const GPUAdapter *adapter, GPUFeature feature) {
 
   switch (feature) {
     case GPU_FEATURE_COMPUTE:
+    /* tile kernels as compute dispatches, imageblocks as storage buffers (api/tile.c) */
+    case GPU_FEATURE_TILE_SHADERS:
+    case GPU_FEATURE_IMAGEBLOCKS:
       return true;
     case GPU_FEATURE_TIMESTAMPS:
       return wgpuAdapterHasFeature(native->adapter,
@@ -965,7 +968,9 @@ webgpu_requestDevice(GPUAdapter                     *adapter,
 
   supportedMask = (1ull << GPU_FEATURE_COMPUTE) |
                   (1ull << GPU_FEATURE_INDIRECT_DRAW) |
-                  (1ull << GPU_FEATURE_DESCRIPTOR_INDEXING);
+                  (1ull << GPU_FEATURE_DESCRIPTOR_INDEXING) |
+                  (1ull << GPU_FEATURE_TILE_SHADERS) |
+                  (1ull << GPU_FEATURE_IMAGEBLOCKS);
 
   if (GPUIsFeatureSupported(adapter, GPU_FEATURE_FRAME_PACER)) {
     supportedMask |= 1ull << GPU_FEATURE_FRAME_PACER;

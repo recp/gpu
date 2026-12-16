@@ -291,6 +291,7 @@ setComputeAccelerationStructure(GPUComputePassEncoder       *pass,
 static GPUResult
 computePipelineChecks(GPUDevice                                 *device,
                       const GPUComputePipelineCreateInfo        *info,
+                      bool                                       tile,
                       const GPUIntersectionFunctionPipelineEXT **outIntersection) {
   GPUShaderExecutionGraphEntryInfo graphEntry;
   GPUShaderStageFlags              stage;
@@ -321,9 +322,10 @@ computePipelineChecks(GPUDevice                                 *device,
     return result;
   }
 
+  /* tile kernels only as emulated tile shading's own (api/tile.c) */
   if (shaderEntryView(info->library, info->entryPoint, &stage, NULL, &executionFlags)
       && (stage != GPU_SHADER_STAGE_COMPUTE_BIT
-          || (executionFlags & GPUShaderEntryExecutionTileBit))) {
+          || ((executionFlags & GPUShaderEntryExecutionTileBit) != 0u) != tile)) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
@@ -339,6 +341,7 @@ computePipelineChecks(GPUDevice                                 *device,
 static GPUResult
 createComputePipelineOnce(GPUDevice                          *__restrict device,
                           const GPUComputePipelineCreateInfo *__restrict info,
+                          bool                                           tile,
                           GPUComputePipeline                **__restrict outPipeline) {
   GPUPipelineCacheKey                      cacheKey;
   const char                              *entries[1];
@@ -350,6 +353,7 @@ createComputePipelineOnce(GPUDevice                          *__restrict device,
   const GPUIntersectionFunctionPipelineEXT *intersection;
   GPUResult                                result;
   uint32_t                                 requiredBindGroupMask;
+  uint32_t                                 blockStride, blockGroup, blockBinding;
 
   if (!outPipeline) {
     return GPU_ERROR_INVALID_ARGUMENT;
@@ -358,7 +362,7 @@ createComputePipelineOnce(GPUDevice                          *__restrict device,
   *outPipeline = NULL;
   memset(&cacheKey, 0, sizeof(cacheKey));
 
-  if ((result = computePipelineChecks(device, info, &intersection)) != GPU_OK) {
+  if ((result = computePipelineChecks(device, info, tile, &intersection)) != GPU_OK) {
     return result;
   }
 
@@ -392,6 +396,11 @@ createComputePipelineOnce(GPUDevice                          *__restrict device,
     pipelineCacheReleaseKey(&cacheKey);
     return GPU_ERROR_INVALID_ARGUMENT;
   }
+
+  /* emulated tile shading: the imageblock's group, which the runtime binds */
+  if (tile && shaderEntryImageblock(info->library, info->entryPoint, &blockStride, &blockGroup, &blockBinding)
+      && blockGroup < GPU_ENCODER_MAX_BIND_GROUPS)
+    requiredBindGroupMask |= 1u << blockGroup;
 
   if (!(api = deviceApi(device))) {
     pipelineCacheReleaseKey(&cacheKey);
@@ -521,7 +530,16 @@ createComputePipeline(GPUDevice                          *__restrict device,
                       const GPUComputePipelineCreateInfo *__restrict info,
                       GPUComputePipeline                **__restrict outPipeline) {
   pipelineDriverMessage(NULL);
-  return computePipelineReport(device, info, createComputePipelineOnce(device, info, outPipeline));
+  return computePipelineReport(device, info, createComputePipelineOnce(device, info, false, outPipeline));
+}
+
+GPU_HIDE
+GPUResult
+createTileComputePipeline(GPUDevice                          *device,
+                          const GPUComputePipelineCreateInfo *info,
+                          GPUComputePipeline                **outPipeline) {
+  pipelineDriverMessage(NULL);
+  return computePipelineReport(device, info, createComputePipelineOnce(device, info, true, outPipeline));
 }
 
 /* a compute pipeline compiled on the device's threads: the caller gets a
@@ -609,7 +627,7 @@ computeCompileDeferred(GPUDevice                          *device,
   uint32_t                                  requiredBindGroupMask;
   bool                                      submit;
 
-  if ((result = computePipelineChecks(device, info, &intersection)) != GPU_OK)
+  if ((result = computePipelineChecks(device, info, false, &intersection)) != GPU_OK)
     return computePipelineReport(device, info, result);
 
   /* intersection functions keep caller memory: compiled here */

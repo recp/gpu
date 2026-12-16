@@ -21,6 +21,7 @@
 #include "../device_internal.h"
 #include "pipeline_internal.h"
 #include "rce_internal.h"
+#include "../tile_internal.h"
 
 #if GPU_BUILD_WITH_VALIDATION
 #  include <math.h>
@@ -603,6 +604,9 @@ GPUBindRenderPipeline(GPURenderPassEncoder *pass, GPURenderPipeline *pipeline) {
       || !pipeline->_layout)
     return;
 
+  if (!tilePassRender(pass))
+    return;
+
   if (pass->_pipeline == pipeline) {
     frameStatsRecordBindRequest(pass->_stats);
     return;
@@ -676,6 +680,9 @@ GPUBindVertexBuffers(GPURenderPassEncoder   *pass,
   uint32_t               i;
 
   if (!pass || pass->_ended || !bindings)
+    return;
+
+  if (!tilePassRender(pass))
     return;
 
   if (count == 0 || firstSlot > UINT32_MAX - (count - 1u))
@@ -753,6 +760,9 @@ GPUSetViewport(GPURenderPassEncoder *pass, const GPUViewport *viewport) {
   if (!pass || pass->_ended || !viewport)
     return;
 
+  if (!tilePassRender(pass))
+    return;
+
   gpu_setViewport(pass, renderPassApi(pass), viewport);
 }
 
@@ -760,6 +770,9 @@ GPU_EXPORT
 void
 GPUSetScissor(GPURenderPassEncoder *pass, const GPUScissorRect *scissor) {
   if (!pass || pass->_ended || !scissor)
+    return;
+
+  if (!tilePassRender(pass))
     return;
 
   setScissor(pass, renderPassApi(pass), scissor);
@@ -771,6 +784,9 @@ GPUSetBlendConstant(GPURenderPassEncoder *pass, const float rgba[4]) {
   if (!pass || pass->_ended || !rgba)
     return;
 
+  if (!tilePassRender(pass))
+    return;
+
   setBlendConstant(pass, renderPassApi(pass), rgba);
 }
 
@@ -778,6 +794,9 @@ GPU_EXPORT
 void
 GPUSetStencilReference(GPURenderPassEncoder *pass, uint32_t reference) {
   if (!pass || pass->_ended)
+    return;
+
+  if (!tilePassRender(pass))
     return;
 
   setStencilReference(pass, renderPassApi(pass), reference);
@@ -796,6 +815,9 @@ GPUSetRenderPushConstants(GPURenderPassEncoder *pass,
       || pass->_pushConstantStages == 0u) {
     return;
   }
+
+  if (!tilePassRender(pass))
+    return;
 
   if (!validPushConstantRange(pass->_pushConstantSizeBytes,
                               offset,
@@ -839,6 +861,9 @@ GPUDraw(GPURenderPassEncoder *pass,
   GPUDrawPrimitivesFn draw;
 
   if (!pass || pass->_ended)
+    return;
+
+  if (!tilePassRender(pass))
     return;
 
   if (!pass->_hasPipeline) {
@@ -889,6 +914,9 @@ GPUDrawIndexed(GPURenderPassEncoder *pass,
   GPUDrawIndexedPrimsFn draw;
 
   if (!pass || pass->_ended)
+    return;
+
+  if (!tilePassRender(pass))
     return;
 
   if (!pass->_hasPipeline) {
@@ -951,6 +979,9 @@ GPUDrawMeshEXT(GPURenderPassEncoder *pass,
     return;
   }
 
+  if (!tilePassRender(pass))
+    return;
+
   if (!pass->_hasPipeline || !pass->_meshPipeline) {
     renderValidationError(pass,
                           "GPUDrawMeshEXT skipped: no mesh pipeline bound");
@@ -991,6 +1022,9 @@ GPUDrawIndirect(GPURenderPassEncoder *pass,
   GPUApi *api;
 
   if (!pass || pass->_ended)
+    return;
+
+  if (!tilePassRender(pass))
     return;
 
   if (!pass->_hasPipeline) {
@@ -1034,6 +1068,9 @@ GPUDrawIndexedIndirect(GPURenderPassEncoder *pass,
   GPUApi *api;
 
   if (!pass || pass->_ended)
+    return;
+
+  if (!tilePassRender(pass))
     return;
 
   if (!pass->_hasPipeline) {
@@ -1080,6 +1117,9 @@ GPUMultiDrawIndirect(GPURenderPassEncoder *pass,
   if (!pass || pass->_ended) {
     return;
   }
+
+  if (!tilePassRender(pass))
+    return;
 
   if (!pass->_hasPipeline) {
     renderValidationError(pass,
@@ -1155,6 +1195,9 @@ GPUMultiDrawIndexedIndirect(GPURenderPassEncoder *pass,
     return;
   }
 
+  if (!tilePassRender(pass))
+    return;
+
   if (!pass->_hasPipeline) {
     renderValidationError(pass,
                           "GPUMultiDrawIndexedIndirect skipped: no render pipeline bound");
@@ -1224,6 +1267,9 @@ GPUApplyDynamicState(GPURenderPassEncoder           *pass,
   if (!pass || pass->_ended || !info || info->chain.pNext) {
     return;
   }
+
+  if (!tilePassRender(pass))
+    return;
 
 #if GPU_BUILD_WITH_VALIDATION
   if (!validDynamicStateApplyInfo(info))

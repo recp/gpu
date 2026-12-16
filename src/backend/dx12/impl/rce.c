@@ -858,6 +858,66 @@ dx12_endRenderEncoding(GPURenderPassEncoder *encoder) {
   }
 }
 
+/* emulated tile shading (api/tile.c): tile work is a compute dispatch
+ * between draws; the render targets, viewports and input buffers stay set */
+static void
+dx12_tileSuspendRender(GPURenderPassEncoder *encoder) {
+  GPU__UNUSED(encoder);
+}
+
+static GPUResult
+dx12_tileResumeRender(GPURenderPassEncoder *encoder, const GPURenderPassCreateInfo *info) {
+  GPURenderEncoderDX12 *native;
+
+  GPU__UNUSED(info);
+
+  if (!(native = encoder ? encoder->_priv : NULL))
+    return GPU_ERROR_BACKEND_FAILURE;
+
+  /* the compute work set its own pipeline state and maybe heaps */
+  native->pipeline           = NULL;
+  native->resourceHeap       = NULL;
+  native->samplerHeap        = NULL;
+  native->resourceOffsetMask = 0u;
+  return GPU_OK;
+}
+
+/* every storage write before seen after: unordered-access writes of draws
+ * and dispatches alike */
+static void
+dx12_tileBarrier(GPUCommandBuffer *cmdb, GPUTileBarrier kind) {
+  D3D12_RESOURCE_BARRIER barrier;
+  GPUCommandBufferDX12  *command;
+
+  GPU__UNUSED(kind);
+
+  if (!(command = cmdb ? cmdb->_priv : NULL) || !command->commandList)
+    return;
+
+  memset(&barrier, 0, sizeof(barrier));
+  barrier.Type          = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  barrier.UAV.pResource = NULL;
+  command->commandList->lpVtbl->ResourceBarrier(command->commandList, 1u, &barrier);
+}
+
+static uint32_t
+dx12_tileMaxThreads(GPUDevice *device) {
+  GPU__UNUSED(device);
+  return D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP;
+}
+
+GPU_HIDE
+void
+dx12_initTile(GPUTileApi *api) {
+  api->emulated          = true;
+  api->pushConstantGroup = UINT32_MAX;
+  api->maxThreads        = dx12_tileMaxThreads;
+  api->suspendRender     = dx12_tileSuspendRender;
+  api->resumeRender      = dx12_tileResumeRender;
+  api->endSuspended      = dx12_endRenderEncoding;
+  api->barrier           = dx12_tileBarrier;
+}
+
 GPU_HIDE
 void
 dx12_initRCE(GPURCEApi *api) {

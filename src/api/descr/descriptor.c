@@ -27,6 +27,7 @@
 #include "../texture_internal.h"
 #include "../uid_internal.h"
 #include "../image_buffer_internal.h"
+#include "../tile_internal.h"
 #include "descriptor_internal.h"
 
 #include <us/compiler.h>
@@ -5060,6 +5061,9 @@ GPUBindRenderGroup(GPURenderPassEncoder *pass,
       || groupIndex >= GPU_ENCODER_MAX_BIND_GROUPS) {
     return;
   }
+
+  if (!tilePassRender(pass))
+    return;
 
   /* emulated read-write textures: the pass writes their buffers */
 

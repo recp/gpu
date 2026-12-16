@@ -20,6 +20,7 @@
 #include "device_internal.h"
 #include "render/rce_internal.h"
 #include "vrs_internal.h"
+#include "tile_internal.h"
 
 #include <math.h>
 
@@ -320,6 +321,9 @@ GPUSetFragmentShadingRateEXT(GPURenderPassEncoder     *pass,
       || attachmentCombiner > GPU_SHADING_RATE_COMBINER_MAX_EXT) {
     return;
   }
+
+  if (!tilePassRender(pass))
+    return;
 
   device = pass->_device;
 

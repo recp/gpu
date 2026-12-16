@@ -2731,6 +2731,9 @@ vk_supportsFeature(const GPUAdapter * __restrict adapter, GPUFeature feature) {
       /* the display's time of a present: VK_GOOGLE_display_timing */
       return adapter->supportsDisplayTiming;
     case GPU_FEATURE_COMPUTE:
+    /* tile kernels as compute dispatches, imageblocks as storage buffers (api/tile.c) */
+    case GPU_FEATURE_TILE_SHADERS:
+    case GPU_FEATURE_IMAGEBLOCKS:
       return vk_hasQueueCapability(adapterVk, VK_QUEUE_COMPUTE_BIT);
     case GPU_FEATURE_THREADED_UPLOADS:
       /* a pool per command buffer, every VkQueue call under its queue's submit lock */

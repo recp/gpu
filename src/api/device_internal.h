@@ -161,6 +161,7 @@ struct GPUDevice {
   void                       *_imageBufferLock;
   uint32_t                    _imageBufferGeneration; /* buffers made so far; 0: none */
   GPUBuffer                  *_imageBufferCounts;     /* 0, 1, 2...: layer counts copied into headers */
+  struct GPUTileDevice       *_tileDevice;            /* emulated tile shading (tile.c); NULL: none */
 };
 
 GPU_HIDE

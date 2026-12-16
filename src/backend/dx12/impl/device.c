@@ -1375,6 +1375,8 @@ dx12_supportsFeature(const GPUAdapter *__restrict adapter,
 
   switch (feature) {
     case GPU_FEATURE_COMPUTE:
+    case GPU_FEATURE_TILE_SHADERS: /* tile kernels as compute dispatches (api/tile.c) */
+    case GPU_FEATURE_IMAGEBLOCKS:  /* imageblocks as storage buffers */
     case GPU_FEATURE_THREADED_UPLOADS: /* allocators per command buffer, queues free-threaded */
     case GPU_FEATURE_INDIRECT_DRAW:
     case GPU_FEATURE_MULTI_DRAW:

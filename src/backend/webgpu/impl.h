@@ -74,4 +74,7 @@ webgpu_blitTexture(GPUCommandBuffer         *cmdb,
 void
 webgpu_initRenderEncoder(GPURCEApi *api);
 
+void
+webgpu_initTile(GPUTileApi *api);
+
 #endif /* gpu_webgpu_impl_h */

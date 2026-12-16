@@ -101,6 +101,10 @@ vk_initRCE(GPURCEApi *api);
 
 GPU_HIDE
 void
+vk_initTile(GPUTileApi *api);
+
+GPU_HIDE
+void
 vk_initCompute(GPUComputeApi *api);
 
 GPU_HIDE

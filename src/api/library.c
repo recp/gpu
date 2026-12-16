@@ -58,6 +58,9 @@ typedef struct ShaderEntryInfo {
   uint32_t nodeIndex;
   uint32_t nodeLaunch;
   uint32_t nameLength;
+  uint32_t imageblockStride;  /* emulated tile shading: a record's bytes; 0: no imageblock buffer */
+  uint32_t imageblockGroup;
+  uint32_t imageblockBinding; /* the backend's */
   bool     nodeProgramEntry;
   bool     usesImageblock;
 } ShaderEntryInfo;
@@ -84,6 +87,8 @@ typedef struct ShaderUSLSource {
   USLTargetSpec         target;
   USLCompileOptions     options;
   size_t                artifactSize;
+  uint32_t              moduleGroups; /* groups the module's resources and samplers take */
+  uint32_t              tileGroup;    /* its compile's imageblocks' group; UINT32_MAX: no tile kernels */
   bool                  disableDiskCache;
   USLCapabilityAtomDesc atoms[];
 } ShaderUSLSource;
@@ -207,13 +212,22 @@ static int
 shaderVisibilityFromUSLStage(uint32_t             stage,
                              GPUShaderStageFlags *outVisibility);
 
+/* a tile kernel's compile for one tile (emulated tile shading): the entry
+ * alone, from a library's kept artifact, its imageblock atom replaced */
+typedef struct ShaderTileCompile {
+  const ShaderUSLSource *source;
+  const char            *entry;
+  const char            *atom;
+} ShaderTileCompile;
+
 static GPUResult
-createShaderLibraryFromUSLImpl(GPUDevice         *device,
-                               const void        *bytecodeData,
-                               uint64_t           bytecodeSize,
-                               bool               disableDiskCache,
-                               bool               texelReads,
-                               GPUShaderLibrary **outLibrary);
+createShaderLibraryFromUSLImpl(GPUDevice               *device,
+                               const void              *bytecodeData,
+                               uint64_t                 bytecodeSize,
+                               bool                     disableDiskCache,
+                               bool                     texelReads,
+                               const ShaderTileCompile *tile,
+                               GPUShaderLibrary       **outLibrary);
 
 GPU_HIDE
 bool
@@ -232,7 +246,7 @@ createShaderLibraryFromUSLTexel(GPUDevice         *device,
 
   if (device && device->uslTexelReads) {
     quiet = pipelineReportsQuiet(true);
-    rc    = createShaderLibraryFromUSLImpl(device, bytecodeData, bytecodeSize, disableDiskCache, true, outLibrary);
+    rc    = createShaderLibraryFromUSLImpl(device, bytecodeData, bytecodeSize, disableDiskCache, true, NULL, outLibrary);
     pipelineReportsQuiet(quiet);
 
     if (rc == GPU_OK)
@@ -242,7 +256,7 @@ createShaderLibraryFromUSLTexel(GPUDevice         *device,
       fprintf(stderr, "GPU: USL texel reads: none for this artifact (%d), compiled without them\n", (int)rc);
   }
 
-  return createShaderLibraryFromUSLImpl(device, bytecodeData, bytecodeSize, disableDiskCache, false, outLibrary);
+  return createShaderLibraryFromUSLImpl(device, bytecodeData, bytecodeSize, disableDiskCache, false, NULL, outLibrary);
 }
 
 static void
@@ -280,6 +294,8 @@ setShaderUSLSource(GPUShaderLibrary        *library,
                    uint64_t                 artifactSize,
                    const USLTargetSpec     *target,
                    const USLCompileOptions *options,
+                   uint32_t                 moduleGroups,
+                   uint32_t                 tileGroup,
                    bool                     disableDiskCache) {
   ShaderUSLSource    *source;
   size_t              atomBytes;
@@ -309,6 +325,8 @@ setShaderUSLSource(GPUShaderLibrary        *library,
   source->target           = *target;
   source->options          = *options;
   source->artifactSize     = (size_t)artifactSize;
+  source->moduleGroups     = moduleGroups;
+  source->tileGroup        = tileGroup;
   source->disableDiskCache = disableDiskCache;
 
   if (atomBytes > 0u) {
@@ -1894,6 +1912,14 @@ runtimeEntryUsesImageblock(const USRuntimeInfo        *runtime,
   return false;
 }
 
+/* emulated tile shading: a tile kernel's imageblock as a storage buffer, which
+ * the runtime binds itself (api/tile.c): no resource of the library's own */
+static inline bool
+uslImageblockBuffer(const USLRuntimeResource *resource) {
+  return resource->kind == USL_RUNTIME_RESOURCE_BUFFER
+         && (resource->buffer_access & USL_RUNTIME_BUFFER_ACCESS_IMAGEBLOCK);
+}
+
 static int
 setShaderLibraryMetadata(GPUShaderLibrary   *library,
                          const USReflection *usReflection) {
@@ -1980,11 +2006,13 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
 
     textEntry = &runtimeInfo->entry_points[textEntryIndex];
 
+    /* emulated, a tile kernel is a compute kernel of its threads per tile */
     if ((textEntry->execution_flags & ~GPUShaderEntryExecutionTileBit)
         || ((textEntry->execution_flags & GPUShaderEntryExecutionTileBit)
             && (textEntry->stage != USL_RUNTIME_STAGE_COMPUTE
-                || textEntry->workgroup_size[0] || textEntry->workgroup_size[1]
-                || textEntry->workgroup_size[2]
+                || (backend == GPU_BACKEND_METAL
+                    && (textEntry->workgroup_size[0] || textEntry->workgroup_size[1]
+                        || textEntry->workgroup_size[2]))
                 || !GPUIsFeatureEnabled(library->_device, GPU_FEATURE_TILE_SHADERS)))) {
       return 0;
     }
@@ -2021,7 +2049,7 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
 
     resource = &runtimeInfo->resources[textResourceIndex];
 
-    if (!resource->used) {
+    if (!resource->used || uslImageblockBuffer(resource)) {
       continue;
     }
 
@@ -2255,12 +2283,33 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
 
   for (uint32_t usedResourceIndex = 0u; usedResourceIndex < runtimeInfo->resource_count; usedResourceIndex++) {
     const USLRuntimeResource *usedResource;
+    ShaderEntryInfo          *blockEntry;
 
     usedResource = &runtimeInfo->resources[usedResourceIndex];
 
-    if (usedResource->used) {
-      entryInfo->entries[usedResource->entry_index].resourceCount++;
+    if (!usedResource->used) {
+      continue;
     }
+
+    if (!uslImageblockBuffer(usedResource)) {
+      entryInfo->entries[usedResource->entry_index].resourceCount++;
+      continue;
+    }
+
+    blockEntry = &entryInfo->entries[usedResource->entry_index];
+
+    if (!(blockEntry->executionFlags & GPUShaderEntryExecutionTileBit)
+        || usedResource->buffer_stride_bytes == 0u
+        || (usedResource->buffer_stride_bytes & 3u)
+        || !shaderBackendBindingFromUSLResource(backend,
+                                                usedResource,
+                                                &blockEntry->imageblockBinding)) {
+      free(metadata);
+      return 0;
+    }
+
+    blockEntry->imageblockStride = usedResource->buffer_stride_bytes;
+    blockEntry->imageblockGroup  = usedResource->group;
   }
 
   for (uint32_t entryResourceIndex = 0u; entryResourceIndex < entryInfo->count; entryResourceIndex++) {
@@ -2297,7 +2346,7 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
 
     sourceResource = &runtimeInfo->resources[resourceIndex];
 
-    if (!sourceResource->used) {
+    if (!sourceResource->used || uslImageblockBuffer(sourceResource)) {
       continue;
     }
 
@@ -3420,6 +3469,95 @@ deviceUSLTarget(const GPUDevice       *device,
   return GPU_OK;
 }
 
+/* emulated tile shading: the groups a module's resources and static samplers
+ * take, and the lowest other one its tile kernels' imageblocks can have
+ * (UINT32_MAX: none, or no tile kernel) */
+static GPUResult
+uslTileGroups(GPUDevice  *device,
+              GPUApi     *api,
+              const void *bytecodeData,
+              size_t      bytecodeSize,
+              uint32_t   *outModuleGroups,
+              uint32_t   *outTileGroup) {
+  GPUDeviceCapabilities caps;
+  USReflection          reflection = {0};
+  const USRuntimeInfo  *runtime;
+  uint32_t              groups, limit, i;
+  bool                  tile;
+
+  *outModuleGroups = 0u;
+  *outTileGroup    = UINT32_MAX;
+
+  if (us_reflect(bytecodeData, bytecodeSize, &reflection) != USLOk)
+    return GPU_ERROR_BACKEND_FAILURE;
+
+  runtime = &reflection.runtime;
+  groups  = 0u;
+  tile    = false;
+
+  for (i = 0u; i < runtime->entry_point_count; i++)
+    tile = tile || (runtime->entry_points[i].execution_flags & GPUShaderEntryExecutionTileBit);
+
+  for (i = 0u; i < runtime->resource_count; i++) {
+    if (runtime->resources[i].group < 32u)
+      groups |= 1u << runtime->resources[i].group;
+  }
+
+  for (i = 0u; i < runtime->static_sampler_count; i++) {
+    if (runtime->static_samplers[i].spirv_set < 32u)
+      groups |= 1u << runtime->static_samplers[i].spirv_set;
+    if (runtime->static_samplers[i].wgsl_group >= 0 && runtime->static_samplers[i].wgsl_group < 32)
+      groups |= 1u << runtime->static_samplers[i].wgsl_group;
+  }
+
+  us_free_reflection(&reflection);
+  *outModuleGroups = groups;
+
+  if (!tile || GPUGetDeviceCapabilities(device, &caps) != GPU_OK)
+    return GPU_OK;
+
+  limit = caps.limits.maxBindGroups < GPU_ENCODER_MAX_BIND_GROUPS
+            ? caps.limits.maxBindGroups : GPU_ENCODER_MAX_BIND_GROUPS;
+
+  for (i = 0u; i < limit; i++) {
+    if (!(groups & (1u << i)) && i != api->tile.pushConstantGroup) {
+      *outTileGroup = i;
+      break;
+    }
+  }
+
+  return GPU_OK;
+}
+
+/* a target's atoms with one imageblock atom: the given one in place of any */
+static GPUResult
+uslTileTarget(USLTargetSpec         *target,
+              USLCapabilityAtomDesc  atoms[GPU_USL_TARGET_ATOMS],
+              const char            *atom) {
+  const USLCapabilityAtomDesc *source;
+  uint32_t                     count, i;
+
+  source = target->extra_atoms;
+  count  = 0u;
+
+  for (i = 0u; i < target->extra_atom_count && count < GPU_USL_TARGET_ATOMS; i++) {
+    if (source[i].family == USL_CAPABILITY_ATOM_FAMILY_CUSTOM
+        && strncmp(source[i].text, USL_IMAGEBLOCK_ATOM_PREFIX, sizeof(USL_IMAGEBLOCK_ATOM_PREFIX) - 1u) == 0)
+      continue;
+
+    if (&atoms[count] != &source[i])
+      atoms[count] = source[i];
+    count++;
+  }
+
+  if (count >= GPU_USL_TARGET_ATOMS || count >= USL_RUNTIME_TARGET_MAX_ATOMS
+      || us_cap_atom_text(&atoms[count++], atom) != USLOk
+      || us_target_extra_atoms(target, atoms, count) != USLOk)
+    return GPU_ERROR_UNSUPPORTED;
+
+  return GPU_OK;
+}
+
 GPU_HIDE
 bool
 shaderTargetSupportsFeature(const GPUAdapter *adapter,
@@ -3445,12 +3583,13 @@ shaderTargetSupportsFeature(const GPUAdapter *adapter,
 }
 
 static GPUResult
-createShaderLibraryFromUSLImpl(GPUDevice         *device,
-                               const void        *bytecodeData,
-                               uint64_t           bytecodeSize,
-                               bool               disableDiskCache,
-                               bool               texelReads,
-                               GPUShaderLibrary **outLibrary) {
+createShaderLibraryFromUSLImpl(GPUDevice               *device,
+                               const void              *bytecodeData,
+                               uint64_t                 bytecodeSize,
+                               bool                     disableDiskCache,
+                               bool                     texelReads,
+                               const ShaderTileCompile *tile,
+                               GPUShaderLibrary       **outLibrary) {
   USReflection                bootstrapReflection = {0};
   USCompileOutput             compileOutput       = {0};
   USLCompileOptions           compileOptions;
@@ -3470,6 +3609,9 @@ createShaderLibraryFromUSLImpl(GPUDevice         *device,
   uint32_t                    artifactFloatMode;
   uint32_t                    encoding;
   uint32_t                    bootstrapIndex;
+  uint32_t                    moduleGroups;
+  uint32_t                    tileGroup;
+  char                        tileAtom[USL_CAPABILITY_ATOM_TEXT_MAX];
   bool                        targetSupported;
 
   if (!device || !bytecodeData || bytecodeSize == 0u
@@ -3483,8 +3625,39 @@ createShaderLibraryFromUSLImpl(GPUDevice         *device,
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
+  moduleGroups = 0u;
+  tileGroup    = UINT32_MAX;
+
+  if (tile) {
+    /* a tile variant: the library's target and options, another tile */
+    target         = tile->source->target;
+    compileOptions = tile->source->options;
+
+    if ((rc = uslTileTarget(&target, targetAtoms, tile->atom)) != GPU_OK)
+      return rc;
+
+    goto compile;
+  }
+
   if ((rc = deviceUSLTarget(device, texelReads, &target, targetAtoms)) != GPU_OK) {
     return rc;
+  }
+
+  /* emulated tile shading: tile kernels compile with an imageblock atom, 16x16
+   * tiles of one sample in the lowest group the module leaves; other tiles
+   * compile from the kept artifact (api/tile.c). a module without tile kernels
+   * compiles as it would without the feature */
+
+  if (api->tile.emulated && GPUIsFeatureEnabled(device, GPU_FEATURE_TILE_SHADERS)) {
+    if ((rc = uslTileGroups(device, api, bytecodeData, (size_t)bytecodeSize, &moduleGroups, &tileGroup)) != GPU_OK)
+      return rc;
+
+    if (tileGroup != UINT32_MAX) {
+      snprintf(tileAtom, sizeof(tileAtom), USL_IMAGEBLOCK_ATOM_PREFIX "16x16s1g%u", (unsigned)tileGroup);
+
+      if ((rc = uslTileTarget(&target, targetAtoms, tileAtom)) != GPU_OK)
+        return rc;
+    }
   }
 
   /* dxil bootstraps one entry but still requires module-wide support. */
@@ -3516,6 +3689,7 @@ createShaderLibraryFromUSLImpl(GPUDevice         *device,
     }
   }
 
+compile:
   /* unrelaxed USL must not inherit a native compiler's implicit fast math. */
 
   sourceCompileFlags = GPU_SHADER_SOURCE_COMPILE_STRICT_IEEE;
@@ -3538,7 +3712,10 @@ createShaderLibraryFromUSLImpl(GPUDevice         *device,
   compileInput.target        = &target;
   compileInput.options       = &compileOptions;
 
-  if (target.backend == USL_BACKEND_DXIL) {
+  if (tile) {
+    compileInput.entry_point_names = &tile->entry;
+    compileInput.entry_point_count = 1u;
+  } else if (target.backend == USL_BACKEND_DXIL) {
     if (us_reflect(bytecodeData,
                    (size_t)bytecodeSize,
                    &bootstrapReflection) != USLOk) {
@@ -3658,7 +3835,8 @@ createShaderLibraryFromUSLImpl(GPUDevice         *device,
             (unsigned long long)compileOutput.backend_hash);
   }
 
-  if ((target.backend == USL_BACKEND_DXIL
+  /* one entry's compile (dxil's bootstrap, a tile variant): that entry's target */
+  if ((target.backend == USL_BACKEND_DXIL || tile
          ? compileOutput.reflection.entry_target_count != 1u
          : !compileOutput.reflection.target_info_valid)) {
     rc = GPU_ERROR_BACKEND_FAILURE;
@@ -3711,12 +3889,16 @@ createShaderLibraryFromUSLImpl(GPUDevice         *device,
     } else if ((target.backend == USL_BACKEND_HLSL
                 || target.backend == USL_BACKEND_DXIL
                 /* texel reads: kept for the plain variant a layout without views asks for */
-                || (texelReads && shaderLibraryTexelReads(*outLibrary)))
+                || (texelReads && shaderLibraryTexelReads(*outLibrary))
+                /* tile kernels: for their other tiles */
+                || tileGroup != UINT32_MAX)
                && !setShaderUSLSource(*outLibrary,
                                       bytecodeData,
                                       bytecodeSize,
                                       &target,
                                       &compileOptions,
+                                      moduleGroups,
+                                      tileGroup,
                                       disableDiskCache)) {
       GPUDestroyShaderLibrary(*outLibrary);
       *outLibrary = NULL;
@@ -4185,6 +4367,80 @@ shaderReflectionView(const GPUShaderLibrary *library) {
 }
 
 GPU_HIDE
+bool
+shaderEntryImageblock(const GPUShaderLibrary *library,
+                      const char             *entryPoint,
+                      uint32_t               *outStride,
+                      uint32_t               *outGroup,
+                      uint32_t               *outBinding) {
+  const ShaderEntryInfo *entry;
+
+  if (!(entry = findShaderEntry(library, entryPoint)) || !entry->imageblockStride)
+    return false;
+
+  *outStride  = entry->imageblockStride;
+  *outGroup   = entry->imageblockGroup;
+  *outBinding = entry->imageblockBinding;
+  return true;
+}
+
+GPU_HIDE
+bool
+shaderLibraryTileGroups(const GPUShaderLibrary *library, uint32_t *outModuleGroups, uint32_t *outTileGroup) {
+  const ShaderUSLSource *source;
+
+  if (!library || !(source = library->_uslSource) || source->tileGroup == UINT32_MAX)
+    return false;
+
+  *outModuleGroups = source->moduleGroups;
+  *outTileGroup    = source->tileGroup;
+  return true;
+}
+
+GPU_HIDE
+ShaderUSLSource*
+shaderLibraryTileSource(const GPUShaderLibrary *library) {
+  const ShaderUSLSource *source;
+  ShaderUSLSource       *copy;
+  size_t                 atomBytes;
+
+  if (!library || !(source = library->_uslSource))
+    return NULL;
+
+  atomBytes = (size_t)source->target.extra_atom_count * sizeof(source->atoms[0]);
+
+  if (!(copy = malloc(sizeof(*copy) + atomBytes + source->artifactSize)))
+    return NULL;
+
+  memcpy(copy, source, sizeof(*copy) + atomBytes + source->artifactSize);
+  copy->artifact = (uint8_t *)copy->atoms + atomBytes;
+
+  if (atomBytes)
+    copy->target.extra_atoms = copy->atoms;
+
+  return copy;
+}
+
+GPU_HIDE
+GPUResult
+shaderTileCompile(GPUDevice              *device,
+                  const ShaderUSLSource  *source,
+                  const char             *entryPoint,
+                  const char             *atom,
+                  GPUShaderLibrary      **outLibrary) {
+  ShaderTileCompile tile;
+
+  if (!device || !source || !entryPoint || !atom || !outLibrary)
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  tile.source = source;
+  tile.entry  = entryPoint;
+  tile.atom   = atom;
+  return createShaderLibraryFromUSLImpl(device, source->artifact, source->artifactSize,
+                                        source->disableDiskCache, false, &tile, outLibrary);
+}
+
+GPU_HIDE
 int
 shaderEntryView(const GPUShaderLibrary *library,
                 const char             *entryPoint,
@@ -4470,7 +4726,7 @@ shaderLibraryCreatePlain(GPUDevice        *device,
                          uint64_t          bytecodeSize,
                          bool              disableDiskCache,
                          GPUShaderLibrary **outLibrary) {
-  return createShaderLibraryFromUSLImpl(device, bytecode, bytecodeSize, disableDiskCache, false, outLibrary);
+  return createShaderLibraryFromUSLImpl(device, bytecode, bytecodeSize, disableDiskCache, false, NULL, outLibrary);
 }
 
 GPU_HIDE
@@ -4522,7 +4778,7 @@ shaderLibraryForLayout(GPUShaderLibrary *library, GPUPipelineLayout *layout) {
 
   if (!(source = library->_uslSource)
       || createShaderLibraryFromUSLImpl(library->_device, source->artifact, source->artifactSize,
-                                        source->disableDiskCache, false, &plain) != GPU_OK
+                                        source->disableDiskCache, false, NULL, &plain) != GPU_OK
       || !plain)
     return library;
 

@@ -24,6 +24,7 @@
 #include "pipeline_cache_internal.h"
 #include "ray_internal.h"
 #include "render/pipeline_internal.h"
+#include "tile_internal.h"
 
 enum {
   GPU_ACCELERATION_STRUCTURE_BUILD_FLAGS_EXT =
@@ -1114,6 +1115,9 @@ GPUBindRenderIntersectionFunctionTableEXT(GPURenderPassEncoder            *pass,
       || !table->_api->rayQuery.bindRenderIntersectionFunctionTable) {
     return;
   }
+
+  if (!tilePassRender(pass))
+    return;
 
   table->_api->rayQuery.bindRenderIntersectionFunctionTable(pass,
                                                             index,

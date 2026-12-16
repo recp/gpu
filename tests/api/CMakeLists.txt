@@ -673,6 +673,59 @@ else()
     SKIP_RETURN_CODE 77 LABELS "barrier;ordering" TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 
+# tile kernels on every backend: Metal's tile memory, compute dispatches between
+# render segments where tile shading is emulated (src/api/tile.c)
+
+set(GPU_USL_FIXTURE_TARGET_CAPS imageblock,tile_shader)
+gpu_add_usl_fixtures(GPU_TILE_KERNELS_FIXTURE metal api-tile-kernels
+  "${CMAKE_CURRENT_SOURCE_DIR}/tile_kernels.usl")
+unset(GPU_USL_FIXTURE_TARGET_CAPS)
+
+add_executable(gpu-tile-kernels-test tile_kernels.c runner.c ${GPU_TILE_KERNELS_FIXTURE})
+
+set_target_properties(gpu-tile-kernels-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-tile-kernels-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-tile-kernels-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-tile-kernels-test PRIVATE gpu)
+
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  # metal4 loses render writes around tile dispatches: it joins with that fix
+  foreach(mode classic)
+    add_test(NAME tile-kernels-metal-${mode} COMMAND gpu-tile-kernels-test metal ${GPU_TILE_KERNELS_FIXTURE})
+    set_tests_properties(tile-kernels-metal-${mode} PROPERTIES
+      ENVIRONMENT "GPU_METAL_MODE=${mode};MTL_DEBUG_LAYER=1"
+      SKIP_RETURN_CODE 77 LABELS "tile;imageblock;kernel" TIMEOUT 60 RUN_SERIAL TRUE)
+  endforeach()
+endif()
+
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  add_test(NAME tile-kernels-vulkan COMMAND gpu-tile-kernels-test vulkan ${GPU_TILE_KERNELS_FIXTURE})
+  set(gpu_tile_kernels_env "")
+  if(DEFINED GPU_VULKAN_ICD AND EXISTS "${GPU_VULKAN_ICD}")
+    set(gpu_tile_kernels_env "VK_ICD_FILENAMES=${GPU_VULKAN_ICD}")
+  endif()
+  set_tests_properties(tile-kernels-vulkan PROPERTIES
+    ENVIRONMENT "${gpu_tile_kernels_env}"
+    SKIP_RETURN_CODE 77 LABELS "tile;imageblock;kernel;vulkan" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  add_test(NAME tile-kernels-webgpu COMMAND gpu-tile-kernels-test webgpu ${GPU_TILE_KERNELS_FIXTURE})
+  set_tests_properties(tile-kernels-webgpu PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "tile;imageblock;kernel;webgpu" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+
+if(GPU_BUILD_DX12 AND WIN32)
+  add_test(NAME tile-kernels-dx12 COMMAND gpu-tile-kernels-test dx12 ${GPU_TILE_KERNELS_FIXTURE})
+  set_tests_properties(tile-kernels-dx12 PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "tile;imageblock;kernel;dx12" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+
 # a kernel that never ends doesn't take its queue's waits with it, once the
 # system gives up on the work stalled behind it. Metal does in seconds; on
 # MoltenVK nothing ever gives up, and real drivers reset the GPU for it, which

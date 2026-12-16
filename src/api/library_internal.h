@@ -233,6 +233,41 @@ GPU_HIDE
 bool
 shaderUsesImageblock(const GPUShaderLibrary *library, const char *entryPoint);
 
+/* emulated tile shading (api/tile.c): an entry's imageblock buffer, which the
+ * library's reflection leaves out: a record's bytes, its group and backend
+ * binding. false: the entry has none */
+GPU_HIDE
+bool
+shaderEntryImageblock(const GPUShaderLibrary *library,
+                      const char             *entryPoint,
+                      uint32_t               *outStride,
+                      uint32_t               *outGroup,
+                      uint32_t               *outBinding);
+
+/* the groups the module's resources take, and the imageblocks' group of the
+ * library's own compile (16x16 tiles, one sample). false: no tile kernels */
+GPU_HIDE
+bool
+shaderLibraryTileGroups(const GPUShaderLibrary *library, uint32_t *outModuleGroups, uint32_t *outTileGroup);
+
+struct ShaderUSLSource;
+
+/* the artifact, target and options a library compiled from, a copy of its
+ * own (free()) for tile kernels' other tiles; NULL: none kept */
+GPU_HIDE
+struct ShaderUSLSource*
+shaderLibraryTileSource(const GPUShaderLibrary *library);
+
+/* a tile kernel's library for another tile: the entry alone, compiled from
+ * the source with that tile's imageblock atom */
+GPU_HIDE
+GPUResult
+shaderTileCompile(GPUDevice                     *device,
+                  const struct ShaderUSLSource  *source,
+                  const char                    *entryPoint,
+                  const char                    *atom,
+                  GPUShaderLibrary             **outLibrary);
+
 GPU_HIDE
 uint32_t
 shaderFramebufferFetchMask(const GPUShaderLibrary *library,

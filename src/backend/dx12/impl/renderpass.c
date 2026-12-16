@@ -90,7 +90,7 @@ dx12__bufferBarrierState(const GPUBuffer     *buffer,
     }
 
     if (!inputState) {
-      if ((stages & (GPU_STAGE_VERTEX | GPU_STAGE_COMPUTE)) != 0u) {
+      if ((stages & (GPU_STAGE_VERTEX | GPU_STAGE_COMPUTE | GPU_STAGE_TILE)) != 0u) {
         state |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
       }
 
@@ -131,7 +131,7 @@ dx12__textureBarrierState(GPUAccessMask        access,
   state = D3D12_RESOURCE_STATE_COMMON;
 
   if ((access & GPU_ACCESS_SHADER_READ) != 0u) {
-    if ((stages & (GPU_STAGE_VERTEX | GPU_STAGE_COMPUTE)) != 0u) {
+    if ((stages & (GPU_STAGE_VERTEX | GPU_STAGE_COMPUTE | GPU_STAGE_TILE)) != 0u) {
       state |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     }
 
@@ -139,7 +139,7 @@ dx12__textureBarrierState(GPUAccessMask        access,
       state |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     }
 
-    if ((stages & (GPU_STAGE_VERTEX | GPU_STAGE_FRAGMENT | GPU_STAGE_COMPUTE)) == 0u) {
+    if ((stages & (GPU_STAGE_VERTEX | GPU_STAGE_FRAGMENT | GPU_STAGE_COMPUTE | GPU_STAGE_TILE)) == 0u) {
       state |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     }

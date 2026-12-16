@@ -573,6 +573,7 @@ GPUBeginRenderPass(GPUCommandBuffer *cmdb, const GPURenderPassCreateInfo *info) 
   const GPUTileRenderPassEXT *tile;
   GPURenderPassDesc    *desc;
   GPURenderPassEncoder *encoder;
+  GPUTilePass          *tilePass;
   GPUDevice            *device;
   GPUApi               *api;
   bool                  wroteBeginTimestamp;
@@ -590,6 +591,13 @@ GPUBeginRenderPass(GPUCommandBuffer *cmdb, const GPURenderPassCreateInfo *info) 
   if (!api->renderPass.beginRenderPass || !api->rce.renderCommandEncoder)
     return NULL;
 
+  /* emulated tile shading: the pass may end and resume around tile work,
+   * every attachment stored (tile.c) */
+  tilePass = NULL;
+
+  if (tile && api->tile.emulated && !(tilePass = tilePassBegin(device, info, tile)))
+    return NULL;
+
   if (device->_imageBuffers)
     renderPassImageBuffers(cmdb, info);
 
@@ -603,13 +611,14 @@ GPUBeginRenderPass(GPUCommandBuffer *cmdb, const GPURenderPassCreateInfo *info) 
     wroteBeginTimestamp = true;
   }
 
-  if (!(desc = api->renderPass.beginRenderPass(cmdb, info))) {
+  if (!(desc = api->renderPass.beginRenderPass(cmdb, tilePass ? &tilePass->info : info))) {
     if (wroteBeginTimestamp) {
       api->cmdbuf.writeTimestamp(cmdb,
                                  info->timestampWrites->querySet,
                                  info->timestampWrites->endIndex,
                                  false);
     }
+    tilePassRelease(device, tilePass);
     return NULL;
   }
 
@@ -635,13 +644,22 @@ GPUBeginRenderPass(GPUCommandBuffer *cmdb, const GPURenderPassCreateInfo *info) 
     encoder->_tileConfigured   = tile != NULL;
     encoder->_tileExplicitSize = tile && tile->tileWidth != 0u;
     encoder->_tileImageblockSampleLength = tile ? tile->imageblockSampleLength : 0u;
+    encoder->_tilePass         = tilePass;
+    encoder->_tilePipeline     = NULL;
+    encoder->_tileSuspended    = false;
     setRenderPassEncoderInfo(encoder, info);
     cmdb->_activeEncoder = true;
-  } else if (wroteBeginTimestamp) {
-    api->cmdbuf.writeTimestamp(cmdb,
-                               info->timestampWrites->querySet,
-                               info->timestampWrites->endIndex,
-                               false);
+
+    if (tilePass)
+      tilePassBegun(tilePass);
+  } else {
+    if (wroteBeginTimestamp) {
+      api->cmdbuf.writeTimestamp(cmdb,
+                                 info->timestampWrites->querySet,
+                                 info->timestampWrites->endIndex,
+                                 false);
+    }
+    tilePassRelease(device, tilePass);
   }
 
   return encoder;
@@ -678,7 +696,10 @@ GPUEndRenderPass(GPURenderPassEncoder *pass) {
   if (!(api = commandBufferApi(pass->_cmdb)) || !api->rce.endEncoding)
     return;
 
-  api->rce.endEncoding(pass);
+  if (pass->_tilePass)
+    tilePassEnd(pass);
+  else
+    api->rce.endEncoding(pass);
 
   if (pass->_timestampQuerySet && api->cmdbuf.writeTimestamp) {
     api->cmdbuf.writeTimestamp(pass->_cmdb,

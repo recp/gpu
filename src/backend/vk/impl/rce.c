@@ -124,10 +124,30 @@ vk__bindIndexBuffer(GPURenderPassEncoder *encoder,
   return true;
 }
 
+static void
+vk__beginRendering(GPURenderEncoderVk *native, GPURenderPassVk *renderPass) {
+  VkRenderPassBeginInfo beginInfo = {0};
+
+  if (renderPass->dynamic) {
+    native->device->beginRendering(native->command,
+                                   &renderPass->renderingInfo);
+    return;
+  }
+
+  beginInfo.sType             = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+  beginInfo.renderPass        = renderPass->renderPass;
+  beginInfo.framebuffer       = renderPass->framebuffer;
+  beginInfo.renderArea.extent = renderPass->extent;
+  beginInfo.clearValueCount   = renderPass->clearValueCount;
+  beginInfo.pClearValues      = renderPass->clearValues;
+  vkCmdBeginRenderPass(native->command,
+                       &beginInfo,
+                       VK_SUBPASS_CONTENTS_INLINE);
+}
+
 GPU_HIDE
 GPURenderPassEncoder*
 vk_renderCommandEncoder(GPUCommandBuffer *cmdb, GPURenderPassDesc *pass) {
-  VkRenderPassBeginInfo beginInfo = {0};
   VkViewport            viewport  = {0};
   VkRect2D              scissor   = {0};
   GPUCommandBufferVk   *command;
@@ -164,20 +184,7 @@ vk_renderCommandEncoder(GPUCommandBuffer *cmdb, GPURenderPassDesc *pass) {
                                                 native->command,
                                                 pass->label);
 
-  if (renderPass->dynamic) {
-    native->device->beginRendering(native->command,
-                                   &renderPass->renderingInfo);
-  } else {
-    beginInfo.sType             = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    beginInfo.renderPass        = renderPass->renderPass;
-    beginInfo.framebuffer       = renderPass->framebuffer;
-    beginInfo.renderArea.extent = renderPass->extent;
-    beginInfo.clearValueCount   = renderPass->clearValueCount;
-    beginInfo.pClearValues      = renderPass->clearValues;
-    vkCmdBeginRenderPass(native->command,
-                         &beginInfo,
-                         VK_SUBPASS_CONTENTS_INLINE);
-  }
+  vk__beginRendering(native, renderPass);
 #ifdef VK_KHR_fragment_shading_rate
   if (native->device && native->device->vrsDrawRate
       && native->device->setFragmentShadingRate) {
@@ -244,6 +251,7 @@ vk_setRenderPipelineState(GPURenderPassEncoder   *encoder,
                         VK_PIPELINE_BIND_POINT_GRAPHICS,
                         &pipeline->shaderLayout);
   native->pipelineLayout             = pipeline->shaderLayout.layout;
+  native->pushStages                 = pipeline->shaderLayout.pushStages;
   native->descriptors.pipelineLayout = pipeline->shaderLayout.baseLayout;
 }
 
@@ -385,10 +393,11 @@ vk_renderPushConstants(GPURenderPassEncoder *encoder,
     stageFlags |= VK_SHADER_STAGE_MESH_BIT_EXT;
   }
 #endif
+  /* the layout's range: a layout shared with compute names its stage too */
   if (stageFlags != 0u) {
     vkCmdPushConstants(native->command,
                        native->pipelineLayout,
-                       stageFlags,
+                       native->pushStages ? native->pushStages : stageFlags,
                        0u,
                        sizeBytes,
                        data);
@@ -614,44 +623,171 @@ vk_drawMesh(GPURenderPassEncoder *encoder,
 #endif
 }
 
+/* the pass's end after its rendering ended: swapchain images to present */
+static void
+vk__finishRendering(GPURenderPassEncoder *encoder, GPURenderEncoderVk *native) {
+  GPUTextureViewVk *view;
+  uint32_t          i;
+
+  if (native->renderPass && native->renderPass->dynamic) {
+    for (i = 0u; i < native->renderPass->colorCount; i++) {
+      view = native->renderPass->colorViews[i];
+
+      if (view && view->swapchain) {
+        vk_transitionView(native->command,
+                          view,
+                          VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+      }
+
+      view = native->renderPass->resolveViews[i];
+
+      if (view && view->swapchain) {
+        vk_transitionView(native->command,
+                          view,
+                          VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+      }
+    }
+  }
+
+  if (native->debugLabelActive) {
+    vk_endDebugLabel(commandBufferDevice(encoder->_cmdb), native->command);
+    native->debugLabelActive = false;
+  }
+}
+
+/* emulated tile shading (api/tile.c): rendering ends for tile work, the
+ * encoder's state kept for the next segment; dynamic state, pipelines and
+ * descriptor sets are the command buffer's and outlive the render pass */
+static void
+vk_tileSuspendRender(GPURenderPassEncoder *encoder) {
+  GPURenderEncoderVk *native;
+
+  if (!(native = vk__renderEncoder(encoder)) || !native->renderPass)
+    return;
+
+  if (native->renderPass->dynamic)
+    native->device->endRendering(native->command);
+  else
+    vkCmdEndRenderPass(native->command);
+}
+
+static GPUResult
+vk_tileResumeRender(GPURenderPassEncoder *encoder, const GPURenderPassCreateInfo *info) {
+  GPURenderPassCreateInfo resume;
+  GPURenderEncoderVk     *native;
+  GPURenderPassDesc      *desc;
+
+  if (!(native = vk__renderEncoder(encoder)))
+    return GPU_ERROR_BACKEND_FAILURE;
+
+  /* queries reset at the pass's begin; timestamps are the command buffer's */
+  resume                   = *info;
+  resume.occlusionQuerySet = NULL;
+  resume.timestampWrites   = NULL;
+
+  if (!(desc = encoder->_api->renderPass.beginRenderPass(encoder->_cmdb, &resume)) || !desc->_priv)
+    return GPU_ERROR_BACKEND_FAILURE;
+
+  native->renderPass = desc->_priv;
+  native->extent     = native->renderPass->extent;
+  vk__beginRendering(native, native->renderPass);
+  encoder->_api->renderPass.destroyRenderPass(desc);
+  return GPU_OK;
+}
+
+static void
+vk_tileEndSuspended(GPURenderPassEncoder *encoder) {
+  GPURenderEncoderVk *native;
+
+  if ((native = vk__renderEncoder(encoder)))
+    vk__finishRendering(encoder, native);
+}
+
+/* storage written before, read and written after; the attachments a
+ * segment stored, loaded by the next */
+static void
+vk_tileBarrier(GPUCommandBuffer *cmdb, GPUTileBarrier kind) {
+  GPUCommandBufferVk  *command;
+  GPUDeviceVk         *device;
+  VkPipelineStageFlags graphics, attachments;
+  VkAccessFlags        attachmentWrites;
+
+  command = cmdb ? cmdb->_priv : NULL;
+  device  = cmdb && cmdb->_queue && cmdb->_queue->_device ? cmdb->_queue->_device->_priv : NULL;
+
+  if (!command || !command->command || !device)
+    return;
+
+  graphics         = vk_barrierStages(device, GPU_STAGE_VERTEX | GPU_STAGE_FRAGMENT);
+  attachments      = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                     | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+                     | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+  attachmentWrites = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+  switch (kind) {
+    case GPU_TILE_BARRIER_RENDER_TO_COMPUTE:
+      vk_memoryBarrier(device, command->command,
+                       graphics | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | attachmentWrites,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+      break;
+    case GPU_TILE_BARRIER_COMPUTE_TO_COMPUTE:
+      vk_memoryBarrier(device, command->command,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+      break;
+    case GPU_TILE_BARRIER_COMPUTE_TO_RENDER:
+      vk_memoryBarrier(device, command->command,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | attachments,
+                       VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | graphics,
+                       VK_ACCESS_SHADER_WRITE_BIT | attachmentWrites,
+                       VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT
+                       | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT
+                       | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+                       | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                       | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | attachmentWrites);
+      break;
+  }
+}
+
+static uint32_t
+vk_tileMaxThreads(GPUDevice *device) {
+  const GPUAdapterVk *adapter;
+
+  adapter = device && device->adapter ? device->adapter->_priv : NULL;
+  return adapter ? adapter->props.limits.maxComputeWorkGroupInvocations : 128u;
+}
+
+GPU_HIDE
+void
+vk_initTile(GPUTileApi *api) {
+  api->emulated          = true;
+  api->pushConstantGroup = UINT32_MAX;
+  api->maxThreads        = vk_tileMaxThreads;
+  api->suspendRender     = vk_tileSuspendRender;
+  api->resumeRender      = vk_tileResumeRender;
+  api->endSuspended      = vk_tileEndSuspended;
+  api->barrier           = vk_tileBarrier;
+}
+
 GPU_HIDE
 void
 vk_endRenderEncoding(GPURenderPassEncoder *encoder) {
   GPURenderEncoderVk *native;
-  GPUTextureViewVk   *view;
-  uint32_t            i;
 
   native = vk__renderEncoder(encoder);
 
   if (native) {
     if (native->renderPass && native->renderPass->dynamic) {
       native->device->endRendering(native->command);
-
-      for (i = 0u; i < native->renderPass->colorCount; i++) {
-        view = native->renderPass->colorViews[i];
-
-        if (view && view->swapchain) {
-          vk_transitionView(native->command,
-                            view,
-                            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-        }
-
-        view = native->renderPass->resolveViews[i];
-
-        if (view && view->swapchain) {
-          vk_transitionView(native->command,
-                            view,
-                            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-        }
-      }
     } else {
       vkCmdEndRenderPass(native->command);
     }
 
-    if (native->debugLabelActive) {
-      vk_endDebugLabel(commandBufferDevice(encoder->_cmdb), native->command);
-      native->debugLabelActive = false;
-    }
+    vk__finishRendering(encoder, native);
   }
 }
 

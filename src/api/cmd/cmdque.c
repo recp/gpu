@@ -17,6 +17,7 @@
 #include "../../common.h"
 #include "../cmdqueue_internal.h"
 #include "../frame_feedback_internal.h"
+#include "../tile_internal.h"
 
 #if !defined(_WIN32) && !defined(WIN32)
 #  include <pthread.h>
@@ -354,6 +355,10 @@ finishCommandBuffer(GPUCommandBuffer         *cmdb,
 
   gpu_signalFence(transientFence, result);
 
+  if (cmdb->_tileBlocks) {
+    tileReleaseBlocks(cmdb);
+  }
+
   if (feedback) {
     /* native completion publishes its result first; this covers submit failure. */
     frameFeedbackComplete(feedback, result != GPU_OK ? result : GPU_ERROR_BACKEND_FAILURE, 0.0, 0.0);
@@ -385,6 +390,10 @@ discardCommandBufferState(GPUCommandBuffer         *cmdb,
   cmdb->_transientFence   = NULL;
   cmdb->_onCompleteSender = NULL;
   cmdb->_onComplete       = NULL;
+
+  if (cmdb->_tileBlocks) {
+    tileReleaseBlocks(cmdb);
+  }
 
   feedback            = cmdb->_frameFeedback;
   cmdb->_frameFeedback = NULL;
