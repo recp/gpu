@@ -17,6 +17,8 @@
 #include <gpu/gpu.h>
 #include <gpu/tile.h>
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -871,6 +873,65 @@ cleanup:
 #undef REQUIRE
 }
 
+/* an imageblock length under the attachments' own storage, handed to Metal as asked,
+ * once made the driver build a program that aborted Metal's compiler service: the
+ * compile in flight failed. Each round opens such a pass and compiles a source no
+ * run has compiled before, so a cache filled by an earlier run can't hide it. */
+static bool
+check_cold_compile(GPUDevice *device, GPUAdapter *adapter) {
+  const GPUFormat            formats[] = {GPU_FORMAT_RGBA16_FLOAT, GPU_FORMAT_RGBA8_UNORM};
+  const AttachmentBudgetCase pass[]    = {{2u, 2u, 32u, 32u, 8u, 0u, true}};
+  id<MTLDevice>              native;
+  id<MTLLibrary>             library;
+  MTLCompileOptions         *options;
+  NSMutableString           *source;
+  NSError                   *error;
+  uint64_t                   nonce;
+  uint32_t                   round, i;
+  bool                       ok = true;
+
+  if (!(native = MTLCreateSystemDefaultDevice()))
+    return false;
+
+  options = [MTLCompileOptions new];
+  nonce   = mach_absolute_time();
+  for (round = 0u; round < 4u && ok; round++) {
+    ok = check_attachment_cases(device, adapter, formats, pass, " cold", 2u,
+                                GPU_ARRAY_LEN(formats), GPU_ARRAY_LEN(pass));
+    if (!ok)
+      break;
+
+    source = [[NSMutableString alloc] initWithFormat:
+      @"#include <metal_stdlib>\nusing namespace metal;\nconstant ulong nonce = %lluul;\n",
+      (unsigned long long)(nonce + round)];
+    for (i = 0u; i < 16u; i++)
+      [source appendFormat:
+        @"kernel void cold_%u(device float4 *data [[buffer(0)]],\n"
+         "                    uint id [[thread_position_in_grid]]) {\n"
+         "  float4 value = data[id];\n"
+         "  for (uint k = 0u; k < 64u; k++)\n"
+         "    value = fma(value, float4(sin(float(k + %uu)), cos(float(k)), 0.5, 0.25),\n"
+         "                float4(float(nonce & 255ul)));\n"
+         "  data[id] = value;\n"
+         "}\n", i, i];
+
+    error   = nil;
+    library = [native newLibraryWithSource:source options:options error:&error];
+    if (!library) {
+      fprintf(stderr, "tile cold compile round=%u: %s\n", round,
+              error ? error.localizedDescription.UTF8String : "no error given");
+      ok = false;
+    }
+    [library release];
+    [source release];
+  }
+
+  [options release];
+  [native release];
+  printf("tile cold compile after short imageblock=%s\n", ok ? "pass" : "fail");
+  return ok;
+}
+
 static bool
 check_entry_contract(GPUDevice *device, GPUShaderLibrary *library) {
   GPUComputePipelineCreateInfo computeInfo = {0};
@@ -966,6 +1027,7 @@ main(int argc, const char *argv[]) {
       ok = check_attachment_budget(device, adapter, i) && ok;
       ok = check_packed_attachment_budget(device, adapter, i) && ok;
     }
+    ok = check_cold_compile(device, adapter) && ok;
     ok = check_storage_budget(device, 1u, false) && ok;
     ok = check_storage_budget(device, 1u, true) && ok;
     ok = check_kernel(device, library, 1u, 16u, KERNEL_NEIGHBOR) && ok;

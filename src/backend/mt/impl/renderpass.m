@@ -123,15 +123,20 @@ mt_clearColor(const GPUClearColorValue *color, GPUFormat format) {
 }
 
 /* Apple4..Apple11 limit threadgroup and explicit imageblock storage to 32KiB.
-   explicit layouts share that pool. Metal Feature Set Tables, limits/note 6. */
+   explicit layouts share that pool. Metal Feature Set Tables, limits/note 6.
+   outSampleLength: the per-sample reservation the pass is checked with, for Metal's
+   imageblockSampleLength; 0 when none is asked for */
 static bool
 mt_tileMemoryValid(const GPURenderPassCreateInfo *info,
-                   const GPUTileRenderPassEXT   *tile) {
+                   const GPUTileRenderPassEXT   *tile,
+                   uint32_t                     *outSampleLength) {
   const MTTileColorLayout *layout;
   const GPUTextureView    *view;
   const GPUTexture        *texture;
   uint64_t                 bytes;
   uint32_t                 samples, width, height, sampleLength, colorLength, i;
+
+  *outSampleLength = 0u;
 
   if (!tile)
     return true;
@@ -184,6 +189,12 @@ mt_tileMemoryValid(const GPURenderPassCreateInfo *info,
   /* render pass reservations round each sample to an eight-byte slot. */
   sampleLength = (sampleLength + TILE_SAMPLE_ALIGNMENT - 1u) & ~(TILE_SAMPLE_ALIGNMENT - 1u);
   bytes = (uint64_t)width * height * samples * sampleLength;
+
+  /* Metal gets the reservation checked here, never a length under the attachments'
+     own storage: a shorter one, with stores dropped, made the driver build a program
+     that aborted Metal's compiler service, failing whatever compile was in flight. */
+  if (tile->imageblockSampleLength)
+    *outSampleLength = sampleLength;
 
   return bytes <= TILE_MEMORY_LIMIT - tile->threadgroupMemoryLength;
 }
@@ -565,7 +576,7 @@ mt_beginRenderPass(GPUCommandBuffer              *cmdb,
   id<MTLTexture>                              depthTexture;
   MTLLoadAction                               loadAction;
   MTLStoreAction                              storeAction;
-  uint32_t                                    i;
+  uint32_t                                    i, sampleReserve;
   GPUFormat                                   format;
   bool                                        depthAttachmentActive;
   bool                                        rasterizationRateMapChanged;
@@ -586,7 +597,7 @@ mt_beginRenderPass(GPUCommandBuffer              *cmdb,
 
   if (!renderPassVRSExtensions(info, &shadingRate, &rateMap)
       || !tileRenderPassExtension(info, device, &tile)
-      || shadingRate || !mt_tileMemoryValid(info, tile)) {
+      || shadingRate || !mt_tileMemoryValid(info, tile, &sampleReserve)) {
     return NULL;
   }
 
@@ -637,7 +648,7 @@ mt_beginRenderPass(GPUCommandBuffer              *cmdb,
     if (@available(macOS 11.0, iOS 11.0, *)) {
       nativePass->tileWidth               = tile ? tile->tileWidth : 0u;
       nativePass->tileHeight              = tile ? tile->tileHeight : 0u;
-      nativePass->imageblockSampleLength  = tile ? tile->imageblockSampleLength : 0u;
+      nativePass->imageblockSampleLength  = sampleReserve;
       nativePass->threadgroupMemoryLength = tile ? tile->threadgroupMemoryLength : 0u;
       rpd.tileWidth               = nativePass->tileWidth;
       rpd.tileHeight              = nativePass->tileHeight;
