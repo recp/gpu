@@ -378,6 +378,12 @@ GPUResult
 GPUGetDeviceCapabilities(const GPUDevice       *device,
                          GPUDeviceCapabilities *outCaps);
 
+/* the backend the device runs on, its adapter's (GPUAdapterProperties.backend), for a caller holding only the
+ * device; GPU_BACKEND_DEFAULT for NULL */
+GPU_EXPORT
+GPUBackend
+GPUGetDeviceBackend(const GPUDevice *device);
+
 GPU_EXPORT
 GPUResult
 GPUGetFormatCapabilities(const GPUAdapter      *adapter,

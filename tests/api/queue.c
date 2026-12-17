@@ -2388,6 +2388,24 @@ check_queue_submit_ex_semaphore(GPUDevice *device) {
   return 1;
 }
 
+/* a device's backend is its adapter's */
+static int
+check_device_backend(GPUAdapter *adapter, GPUDevice *device) {
+  GPUAdapterProperties props;
+
+  memset(&props, 0, sizeof(props));
+
+  if (GPUGetDeviceBackend(NULL) != GPU_BACKEND_DEFAULT
+      || GPUGetAdapterProperties(adapter, &props) != GPU_OK
+      || props.backend == GPU_BACKEND_DEFAULT
+      || GPUGetDeviceBackend(device) != props.backend) {
+    fprintf(stderr, "device backend query failed\n");
+    return 0;
+  }
+
+  return 1;
+}
+
 int
 gpu_test_queue(GPUInstance *instance,
                GPUAdapter  *adapter,
@@ -2400,6 +2418,7 @@ gpu_test_queue(GPUInstance *instance,
          && check_device_queue_create_validation(adapter)
          && check_device_destroy_waits_for_submission(adapter)
          && check_queue_selection(device)
+         && check_device_backend(adapter, device)
          && check_swapchain_create_validation(device)
          && check_queue_discard(device)
          && check_queue_submit_fence(device)

@@ -1832,6 +1832,12 @@ GPUGetDeviceCapabilities(const GPUDevice       *device,
 }
 
 GPU_EXPORT
+GPUBackend
+GPUGetDeviceBackend(const GPUDevice *device) {
+  return device && device->_api ? device->_api->backend : GPU_BACKEND_DEFAULT;
+}
+
+GPU_EXPORT
 GPUResult
 GPUGetFormatCapabilities(const GPUAdapter      *adapter,
                          GPUFormat              format,
