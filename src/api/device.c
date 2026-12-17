@@ -289,11 +289,38 @@ adapterSupportsFeature(const GPUAdapter *adapter, GPUFeature feature) {
     return shaderTargetSupportsFeature(adapter, NULL, feature);
   }
 
+  /* 8x8 subgroup matrices wherever kernels run: the device's own, or USL's
+   * held in the subgroup's registers (gpuSubgroupMatrixOwnForms) */
+  if (feature == GPU_FEATURE_SUBGROUP_MATRIX && adapterSupportsFeature(adapter, GPU_FEATURE_COMPUTE)) {
+    return true;
+  }
+
   if ((api = adapterApi(adapter)) && api->device.supportsFeature) {
     return api->device.supportsFeature(adapter, feature);
   }
 
   return builtinSupportedFeature(api, feature);
+}
+
+/* whether the backend has a feature of its own, not through USL */
+static bool
+backendSupportsFeature(const GPUAdapter *adapter, GPUFeature feature) {
+  GPUApi *api;
+
+  return (api = adapterApi(adapter)) && api->device.supportsFeature
+         && api->device.supportsFeature((GPUAdapter *)adapter, feature);
+}
+
+/* the features a backend creates its device with: subgroup matrices only
+ * where it has its own */
+static uint64_t
+backendFeatureMask(const GPUAdapter *adapter, uint64_t mask) {
+  if ((mask & featureBit(GPU_FEATURE_SUBGROUP_MATRIX)) != 0u
+      && !backendSupportsFeature(adapter, GPU_FEATURE_SUBGROUP_MATRIX)) {
+    mask &= ~featureBit(GPU_FEATURE_SUBGROUP_MATRIX);
+  }
+
+  return mask;
 }
 
 static bool
@@ -375,7 +402,10 @@ enabledFeatureMaskForCreateInfo(const GPUAdapter          *adapter,
     mask |= featureBit(GPU_FEATURE_DESCRIPTOR_INDEXING);
   }
 
-  if ((mask & featureBit(GPU_FEATURE_SUBGROUP_MATRIX)) != 0u) {
+  /* matrices spread over the subgroup's lanes where there are subgroups,
+   * one lane holds them all where there are none */
+  if ((mask & featureBit(GPU_FEATURE_SUBGROUP_MATRIX)) != 0u
+      && adapterSupportsFeature(adapter, GPU_FEATURE_SUBGROUPS)) {
     mask |= featureBit(GPU_FEATURE_SUBGROUPS);
   }
 
@@ -1229,6 +1259,59 @@ completeAdapterRequest(GPUResult   result,
   free(request);
 }
 
+/* subgroup matrices for USL (uslMatrix): the device's own where its backend
+ * has them, held in registers otherwise or for the 8x8x8 forms it lacks; the
+ * lanes they spread over from its subgroup sizes */
+static void
+initSubgroupMatrixDevice(GPUDevice *device) {
+  GPULimits limits;
+  GPUApi   *api;
+  uint32_t  wanted;
+  uint32_t  lanes;
+
+  device->uslMatrix      = 0u;
+  device->uslMatrixLanes = 0u;
+
+  if (!GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUP_MATRIX) || !(api = deviceApi(device))) {
+    return;
+  }
+
+  if (backendSupportsFeature(device->adapter, GPU_FEATURE_SUBGROUP_MATRIX)) {
+    device->uslMatrix = GPU_USL_MATRIX_OWN;
+
+    /* the forms USL takes as the target's own: Metal's are its halves and
+     * floats; SPIR-V's and HLSL's all, as the device names them. PTX holds
+     * 8x8 in its own path */
+    wanted = api->backend == GPU_BACKEND_METAL ? 0x7u
+             : api->backend == GPU_BACKEND_VULKAN || api->backend == GPU_BACKEND_DX12 ? 0xffu
+             : 0u;
+
+    if ((gpuSubgroupMatrixOwnForms(device->adapter) & wanted) != wanted) {
+      device->uslMatrix |= GPU_USL_MATRIX_IN_REGISTERS;
+    }
+  }
+
+  if (!GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUPS)) {
+    return;
+  }
+
+  memset(&limits, 0, sizeof(limits));
+
+  if (api->device.getLimits) {
+    api->device.getLimits(device->adapter, &limits);
+  }
+
+  /* the least width every subgroup has: a power of two up to 64 */
+  for (lanes = 64u; lanes > 1u && lanes > limits.minSubgroupSize; lanes >>= 1) {
+  }
+
+  device->uslMatrixLanes = (uint8_t)lanes;
+
+  if (lanes > 1u && limits.minSubgroupSize == lanes && limits.maxSubgroupSize == lanes) {
+    device->uslMatrix |= GPU_USL_MATRIX_EXACT_LANES;
+  }
+}
+
 static GPUResult
 finalizeDevice(GPUAdapter *adapter,
                GPUDevice  *device,
@@ -1293,6 +1376,7 @@ finalizeDevice(GPUAdapter *adapter,
                  device->enabledFeatureStorage,
                  (uint32_t)GPU_ARRAY_LEN(device->enabledFeatureStorage),
                  &device->enabledFeatures);
+  initSubgroupMatrixDevice(device);
   initImageBufferDevice(device);
   initTileDevice(device);
 
@@ -2592,7 +2676,7 @@ GPUCreateDevice(GPUAdapter                *adapter,
   *outDevice = api->device.createDevice(adapter,
                                         queueInfos,
                                         queueInfoCount,
-                                        enabledFeatureMask);
+                                        backendFeatureMask(adapter, enabledFeatureMask));
 
   if (queueInfos != stackQueueInfos) {
     free(queueInfos);
@@ -2697,7 +2781,7 @@ GPURequestDevice(GPUAdapter                *adapter,
   result = api->device.requestDevice(adapter,
                                      queueInfos,
                                      queueInfoCount,
-                                     enabledFeatureMask,
+                                     backendFeatureMask(adapter, enabledFeatureMask),
                                      completeDeviceRequest,
                                      request);
 

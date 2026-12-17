@@ -833,6 +833,55 @@ if(GPU_BUILD_DX12 AND WIN32)
     SKIP_RETURN_CODE 77 LABELS "library;dx12" TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 
+# 8x8 subgroup matrices on any device that runs kernels: its own, or held in
+# the subgroup's registers by USL (src/api/subgroup.c, device.c's
+# initSubgroupMatrixDevice)
+
+set(GPU_USL_FIXTURE_TARGET_CAPS subgroup,subgroup_matrix,shader_f16)
+gpu_add_usl_fixtures(GPU_MATRIX8_FIXTURE metal api-matrix8
+  "${CMAKE_CURRENT_SOURCE_DIR}/matrix8.usl")
+unset(GPU_USL_FIXTURE_TARGET_CAPS)
+
+add_executable(gpu-matrix8-test matrix8.c runner.c ${GPU_MATRIX8_FIXTURE})
+
+set_target_properties(gpu-matrix8-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-matrix8-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-matrix8-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-matrix8-test PRIVATE gpu)
+
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  foreach(mode classic metal4)
+    add_test(NAME matrix8-metal-${mode} COMMAND gpu-matrix8-test metal ${GPU_MATRIX8_FIXTURE})
+    set_tests_properties(matrix8-metal-${mode} PROPERTIES
+      ENVIRONMENT "GPU_METAL_MODE=${mode};MTL_DEBUG_LAYER=1"
+      SKIP_RETURN_CODE 77 LABELS "library;subgroup;metal" TIMEOUT 60 RUN_SERIAL TRUE)
+  endforeach()
+endif()
+
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  add_test(NAME matrix8-vulkan COMMAND gpu-matrix8-test vulkan ${GPU_MATRIX8_FIXTURE})
+  set_tests_properties(matrix8-vulkan PROPERTIES
+    ENVIRONMENT "${gpu_tile_kernels_env}"
+    SKIP_RETURN_CODE 77 LABELS "library;subgroup;vulkan" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  add_test(NAME matrix8-webgpu COMMAND gpu-matrix8-test webgpu ${GPU_MATRIX8_FIXTURE})
+  set_tests_properties(matrix8-webgpu PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "library;subgroup;webgpu" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+
+if(GPU_BUILD_DX12 AND WIN32)
+  add_test(NAME matrix8-dx12 COMMAND gpu-matrix8-test dx12 ${GPU_MATRIX8_FIXTURE})
+  set_tests_properties(matrix8-dx12 PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "library;subgroup;dx12" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+
 # a kernel that never ends doesn't take its queue's waits with it, once the
 # system gives up on the work stalled behind it. Metal does in seconds; on
 # MoltenVK nothing ever gives up, and real drivers reset the GPU for it, which

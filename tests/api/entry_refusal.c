@@ -60,8 +60,9 @@ er_expect(ERTest *t, const char *what, GPUResult got, bool ok) {
   }
 }
 
-/* whether the adapter has refusal_matrix's 8x8 float accumulator, filled and stored in a kernel; devices whose
- * matrices are other shapes refuse it (library.c, subgroupMatrixPropertyMatches) */
+/* whether the adapter lists refusal_matrix's 8x8 float accumulator, filled and stored in a kernel: any that runs
+ * kernels does (subgroup.c), its own or held in registers; a shape it lists none of is refused (library.c,
+ * subgroupMatrixPropertyMatches) */
 static bool
 er_matrix_8x8(const GPUAdapter *adapter) {
   GPUSubgroupMatrixPropertiesEXT properties[64];
@@ -149,7 +150,7 @@ er_run_plain(ERTest *t, GPUComputePipeline *pipeline) {
   GPUCommandBuffer       *command    = NULL;
   GPUComputePassEncoder  *pass;
   GPUFence               *fence      = NULL;
-  uint32_t                words[ER_COUNT];
+  float                   words[ER_COUNT];
   uint32_t                i;
   bool                    ok         = false;
 
@@ -203,8 +204,8 @@ er_run_plain(ERTest *t, GPUComputePipeline *pipeline) {
   }
 
   for (i = 0u; i < ER_COUNT; i++) {
-    if (words[i] != i * 3u + 1u) {
-      fprintf(stderr, "entry refusal on %s: plain kernel word %u = %u\n", t->backend, i, words[i]);
+    if (words[i] != (float)(i * 3u + 1u)) {
+      fprintf(stderr, "entry refusal on %s: plain kernel word %u = %g\n", t->backend, i, (double)words[i]);
       goto cleanup;
     }
   }
@@ -290,7 +291,7 @@ er_device(ERTest *t, GPUAdapter *adapter, const void *bytecode, uint64_t size, c
   GPUDestroyRenderPipeline(render);
   render = NULL;
 
-  /* an 8x8 float accumulator: made where the device has that shape */
+  /* an 8x8 float accumulator: made wherever matrices are enabled (the device's own, or held in registers) */
   result = er_compute(t, "refusal_matrix", &compute);
   er_expect(t, "refusal_matrix", result,
             result == (matrices && er_matrix_8x8(adapter) ? GPU_OK : GPU_ERROR_UNSUPPORTED));

@@ -1,0 +1,60 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* 8x8 subgroup matrices on any device: its own where it has them, held in
+ * the subgroup's registers where not. each workgroup multiplies its own
+ * blocks; layouts row- and column-major. one binding per buffer type, as a
+ * library's entries share their bindings; all read-write, so one bind group
+ * serves every kernel */
+
+kern(32, 1, 1) m8_float(inout a: [float] #buffer(0) #group(0),
+                        inout b: [float] #buffer(1) #group(0),
+                        inout out: [float] #buffer(2) #group(0),
+                        group: uint3 #workgroup_id) {
+  let at = group.x * 64u
+  let x = subgroup_matrix_load<float, 8, 8, a, row_major>(a, at, 8)
+  let y = subgroup_matrix_load<float, 8, 8, b, column_major>(b, at, 8)
+  var acc = subgroup_matrix_load<float, 8, 8, accumulator, row_major>(out, at, 8)
+  acc = subgroup_matrix_mad(x, y, acc)
+  acc = subgroup_matrix_mad(x, y, acc)
+  subgroup_matrix_store<row_major>(acc, out, at, 8)
+}
+
+kern(32, 1, 1) m8_half_float(inout a: [half] #buffer(3) #group(0),
+                             inout b: [half] #buffer(4) #group(0),
+                             inout out: [float] #buffer(2) #group(0),
+                             group: uint3 #workgroup_id) {
+  let at = group.x * 64u
+  let x = subgroup_matrix_load<half, 8, 8, a, column_major>(a, at, 8)
+  let y = subgroup_matrix_load<half, 8, 8, b, row_major>(b, at, 8)
+  let c = subgroup_matrix_fill<float, 8, 8, accumulator>(float(group.x) * 0.25)
+  subgroup_matrix_store<column_major>(subgroup_matrix_mad(x, y, c), out, at, 8)
+}
+
+kern(32, 1, 1) m8_char(inout a: [char] #buffer(5) #group(0),
+                       inout b: [uchar] #buffer(6) #group(0),
+                       inout out: [int] #buffer(7) #group(0),
+                       group: uint3 #workgroup_id) {
+  let at = group.x * 64u
+  let x = subgroup_matrix_load<char, 8, 8, a, row_major>(a, at, 8)
+  let y = subgroup_matrix_load<char, 8, 8, b, column_major>(a, at + 256u, 8)
+  let u = subgroup_matrix_load<uchar, 8, 8, a, row_major>(b, at, 8)
+  let v = subgroup_matrix_load<uchar, 8, 8, b, row_major>(b, at + 256u, 8)
+  let c = subgroup_matrix_fill<int, 8, 8, accumulator>(int(group.x) - 3)
+  let d = subgroup_matrix_fill<int, 8, 8, accumulator>(7)
+  subgroup_matrix_store<row_major>(subgroup_matrix_mad(x, y, c), out, group.x * 128u, 8)
+  subgroup_matrix_store<column_major>(subgroup_matrix_mad(u, v, d), out, group.x * 128u + 64u, 8)
+}

@@ -3439,12 +3439,34 @@ deviceUSLTarget(const GPUDevice       *device,
     }
   }
 
-  if (GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUP_MATRIX)) {
+  /* subgroup matrices: the device's own, 8x8 held in registers where it
+   * has none or lacks their forms, over the lanes its subgroups surely have */
+  if (device->uslMatrix & GPU_USL_MATRIX_OWN) {
     if (us_cap_atom_init(&targetAtoms[targetAtomCount++],
                          USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE,
                          USL_SEMANTIC_FEATURE_ID_SUBGROUP_MATRIX,
                          0u,
                          0u) != USLOk) {
+      return GPU_ERROR_BACKEND_FAILURE;
+    }
+  }
+
+  if ((device->uslMatrix & GPU_USL_MATRIX_IN_REGISTERS)
+      && us_cap_atom_text(&targetAtoms[targetAtomCount++], USL_SUBGROUP_MATRIX_EMULATED_ATOM) != USLOk) {
+    return GPU_ERROR_BACKEND_FAILURE;
+  }
+
+  if (device->uslMatrixLanes) {
+    char lanes[USL_CAPABILITY_ATOM_TEXT_MAX];
+
+    snprintf(lanes,
+             sizeof(lanes),
+             "%s%u",
+             (device->uslMatrix & GPU_USL_MATRIX_EXACT_LANES) ? USL_SUBGROUP_SIZE_ATOM_PREFIX
+                                                              : USL_MIN_SUBGROUP_SIZE_ATOM_PREFIX,
+             (unsigned)device->uslMatrixLanes);
+
+    if (us_cap_atom_text(&targetAtoms[targetAtomCount++], lanes) != USLOk) {
       return GPU_ERROR_BACKEND_FAILURE;
     }
   }

@@ -17,14 +17,15 @@
 /* one library: ordinary entries beside ones that need a device feature
  * (halves, subgroups, subgroups in a vertex, subgroup matrices, a tile
  * kernel). a device without one loads the library, runs the ordinary
- * entries and refuses only the others' pipelines */
+ * entries and refuses only the others' pipelines. the kernels' buffers are
+ * all floats: WGSL holds one type at a binding */
 
 struct RefusalBlock {
   value: float4 #raster_order(0)
 }
 
-kern(64, 1, 1) refusal_plain(out: &mut [uint] #buffer(0) #group(0), gid: uint #global_id) {
-  out[gid as usize] = gid * 3u + 1u
+kern(64, 1, 1) refusal_plain(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 1u)
 }
 
 vert refusal_vs(id: uint #vertex_id) -> float4 {
@@ -36,13 +37,13 @@ frag refusal_fs() -> float4 {
 }
 
 @require(shader_f16)
-kern(64, 1, 1) refusal_f16(out: &mut [uint] #buffer(0) #group(0), gid: uint #global_id) {
+kern(64, 1, 1) refusal_f16(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
   let value: half = half(gid & 15u) * half(0.5)
-  out[gid as usize] = uint(value)
+  out[gid as usize] = float(value)
 }
 
-kern(64, 1, 1) refusal_subgroup(out: &mut [uint] #buffer(0) #group(0), gid: uint #global_id) {
-  out[gid as usize] = simd_shuffle_xor(gid, 1u)
+kern(64, 1, 1) refusal_subgroup(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(simd_shuffle_xor(gid, 1u))
 }
 
 /* subgroups in a vertex: some devices have them in fragments and kernels only */

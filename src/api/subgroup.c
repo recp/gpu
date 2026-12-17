@@ -17,23 +17,164 @@
 #include "../common.h"
 #include "adapter_internal.h"
 
+#include <stdlib.h>
+#include <string.h>
+
+/* the 8x8x8 forms USL keeps in registers where a device has none of its own
+ * (us/compiler.h): a and b of one type, c and the result of another, compute
+ * kernels. bit i of a form mask is gpu_emulatedMatrixForms[i] */
+static const GPUSubgroupMatrixComponentTypeEXT gpu_emulatedMatrixForms[][2] = {
+  {GPU_SUBGROUP_MATRIX_COMPONENT_F16_EXT, GPU_SUBGROUP_MATRIX_COMPONENT_F16_EXT},
+  {GPU_SUBGROUP_MATRIX_COMPONENT_F16_EXT, GPU_SUBGROUP_MATRIX_COMPONENT_F32_EXT},
+  {GPU_SUBGROUP_MATRIX_COMPONENT_F32_EXT, GPU_SUBGROUP_MATRIX_COMPONENT_F32_EXT},
+  {GPU_SUBGROUP_MATRIX_COMPONENT_I8_EXT,  GPU_SUBGROUP_MATRIX_COMPONENT_I32_EXT},
+  {GPU_SUBGROUP_MATRIX_COMPONENT_U8_EXT,  GPU_SUBGROUP_MATRIX_COMPONENT_I32_EXT},
+  {GPU_SUBGROUP_MATRIX_COMPONENT_I32_EXT, GPU_SUBGROUP_MATRIX_COMPONENT_I32_EXT},
+  {GPU_SUBGROUP_MATRIX_COMPONENT_I8_EXT,  GPU_SUBGROUP_MATRIX_COMPONENT_I8_EXT},
+  {GPU_SUBGROUP_MATRIX_COMPONENT_U8_EXT,  GPU_SUBGROUP_MATRIX_COMPONENT_U8_EXT}
+};
+
+/* the emulated form a property is, as its bit; 0 for any other */
+static uint32_t
+emulatedMatrixForm(const GPUSubgroupMatrixPropertiesEXT *property) {
+  uint32_t i;
+
+  if (property->m != 8u || property->n != 8u || property->k != 8u
+      || property->aType != property->bType || property->cType != property->resultType
+      || !(property->stages & GPU_SHADER_STAGE_COMPUTE_BIT)
+      || property->scope != GPU_SUBGROUP_MATRIX_SCOPE_SUBGROUP_EXT
+      || property->saturatingAccumulation)
+    return 0u;
+
+  for (i = 0u; i < GPU_ARRAY_LEN(gpu_emulatedMatrixForms); i++) {
+    if (property->aType == gpu_emulatedMatrixForms[i][0]
+        && property->cType == gpu_emulatedMatrixForms[i][1])
+      return 1u << i;
+  }
+
+  return 0u;
+}
+
+/* the backend's own properties: into `into` (capacity entries) or, past it,
+ * into memory of their own (*outOwned, freed by the caller) */
+static uint32_t
+ownMatrixProperties(const GPUAdapter               *adapter,
+                    GPUSubgroupMatrixPropertiesEXT *into,
+                    uint32_t                        capacity,
+                    GPUSubgroupMatrixPropertiesEXT **outList,
+                    GPUSubgroupMatrixPropertiesEXT **outOwned) {
+  GPUApi  *api;
+  uint32_t count;
+
+  *outList  = NULL;
+  *outOwned = NULL;
+  count     = 0u;
+
+  if (!(api = adapterApi(adapter)) || !api->device.getSubgroupMatrixProperties
+      || !api->device.supportsFeature
+      || !api->device.supportsFeature((GPUAdapter *)adapter, GPU_FEATURE_SUBGROUP_MATRIX)
+      || api->device.getSubgroupMatrixProperties(adapter, &count, NULL) != GPU_OK
+      || count == 0u)
+    return 0u;
+
+  if (!into || capacity < count) {
+    if (SIZE_MAX / count < sizeof(**outOwned) || !(*outOwned = malloc((size_t)count * sizeof(**outOwned))))
+      return 0u;
+
+    into = *outOwned;
+  }
+
+  if (api->device.getSubgroupMatrixProperties(adapter, &count, into) != GPU_OK) {
+    free(*outOwned);
+    *outOwned = NULL;
+    return 0u;
+  }
+
+  *outList = into;
+  return count;
+}
+
+uint32_t
+gpuSubgroupMatrixOwnForms(const GPUAdapter *adapter) {
+  GPUSubgroupMatrixPropertiesEXT *list;
+  GPUSubgroupMatrixPropertiesEXT *owned;
+  uint32_t                        count;
+  uint32_t                        forms;
+  uint32_t                        i;
+
+  count = ownMatrixProperties(adapter, NULL, 0u, &list, &owned);
+
+  for (forms = 0u, i = 0u; i < count; i++)
+    forms |= emulatedMatrixForm(&list[i]);
+
+  free(owned);
+  return forms;
+}
+
 GPU_EXPORT
 GPUResult
 GPUGetSubgroupMatrixPropertiesEXT(const GPUAdapter               *adapter,
                                   uint32_t                       *inoutPropertyCount,
                                   GPUSubgroupMatrixPropertiesEXT *outProperties) {
-  GPUApi *api;
+  GPUSubgroupMatrixPropertiesEXT *list;
+  GPUSubgroupMatrixPropertiesEXT *owned;
+  GPUSubgroupMatrixPropertiesEXT  property;
+  GPUApi                         *api;
+  uint32_t                        capacity;
+  uint32_t                        count;
+  uint32_t                        total;
+  uint32_t                        forms;
+  uint32_t                        i;
 
   if (!adapter || !inoutPropertyCount) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
-  if (!(api = adapterApi(adapter)) || !api->device.getSubgroupMatrixProperties) {
-    *inoutPropertyCount = 0u;
+  capacity = outProperties ? *inoutPropertyCount : 0u;
+  count    = ownMatrixProperties(adapter, outProperties, capacity, &list, &owned);
+
+  /* the device's own first, then the 8x8x8 forms USL holds in registers
+   * wherever kernels run */
+  for (forms = 0u, i = 0u; i < count; i++)
+    forms |= emulatedMatrixForm(&list[i]);
+
+  if (owned && outProperties)
+    memcpy(outProperties, owned, (size_t)capacity * sizeof(*outProperties));
+
+  free(owned);
+
+  if (!(api = adapterApi(adapter)) || !GPUIsFeatureSupported((GPUAdapter *)adapter, GPU_FEATURE_COMPUTE))
+    forms = (1u << GPU_ARRAY_LEN(gpu_emulatedMatrixForms)) - 1u;
+
+  total = count;
+
+  for (i = 0u; i < GPU_ARRAY_LEN(gpu_emulatedMatrixForms); i++) {
+    if (forms & (1u << i))
+      continue;
+
+    if (total < capacity) {
+      memset(&property, 0, sizeof(property));
+      property.m          = 8u;
+      property.n          = 8u;
+      property.k          = 8u;
+      property.aType      = gpu_emulatedMatrixForms[i][0];
+      property.bType      = gpu_emulatedMatrixForms[i][0];
+      property.cType      = gpu_emulatedMatrixForms[i][1];
+      property.resultType = gpu_emulatedMatrixForms[i][1];
+      property.stages     = GPU_SHADER_STAGE_COMPUTE_BIT;
+      property.scope      = GPU_SUBGROUP_MATRIX_SCOPE_SUBGROUP_EXT;
+
+      outProperties[total] = property;
+    }
+
+    total++;
+  }
+
+  *inoutPropertyCount = total;
+
+  if (total == 0u) {
     return GPU_ERROR_UNSUPPORTED;
   }
 
-  return api->device.getSubgroupMatrixProperties(adapter,
-                                                 inoutPropertyCount,
-                                                 outProperties);
+  return outProperties && capacity < total ? GPU_ERROR_INSUFFICIENT_CAPACITY : GPU_OK;
 }
