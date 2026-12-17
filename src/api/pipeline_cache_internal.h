@@ -62,6 +62,19 @@ struct GPUPipelineCache {
   bool                    stopWorker;
 };
 
+/* the backend cache's path and first bytes for its create: the path NULL
+ * without a disk cache, the bytes NULL without a GPUPipelineCacheDataInfo
+ * (GPUCreatePipelineCache checked the chain) */
+static inline const char*
+pipelineCachePath(const GPUPipelineCacheCreateInfo *info) {
+  return info->enableDiskCache ? info->cachePath : NULL;
+}
+
+static inline const GPUPipelineCacheDataInfo*
+pipelineCacheDataInfo(const GPUPipelineCacheCreateInfo *info) {
+  return info->chain.pNext;
+}
+
 GPU_HIDE
 GPUResult
 initPipelineCacheDevice(GPUDevice *device);

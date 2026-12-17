@@ -88,6 +88,9 @@ static const WCHAR dx12_hex[] = L"0123456789abcdef";
 static void
 dx12__mergeStoredCache(DX12PipelineCache *native);
 
+static void
+dx12__mergeBytes(DX12PipelineCache *native, const void *data, size_t dataSize);
+
 static DX12PipelineCache*
 dx12__nativeCache(GPUPipelineCache *cache) {
   return cache ? cache->_priv : NULL;
@@ -506,12 +509,18 @@ dx12__copyPath(const char *path) {
   return copy;
 }
 
+/* with a disk cache, the file's bytes first and the chain's entries joined;
+ * without, the cache made from the chain's (GPUPipelineCacheDataInfo) */
+
 static GPUResult
 dx12_createCache(GPUDevice                        *device,
                  const GPUPipelineCacheCreateInfo *info,
                  GPUPipelineCache                 *cache) {
+  const GPUPipelineCacheDataInfo *seed;
   DX12PipelineCache *native;
   GPUDeviceDX12     *deviceDX12;
+  const char        *path;
+  const void        *bytes;
   const void        *libraryData;
 #if DX12_HAS_PIPELINE_LIBRARY
   void              *libraryBacking;
@@ -519,14 +528,18 @@ dx12_createCache(GPUDevice                        *device,
   void              *initialData;
   size_t             librarySize;
   size_t             initialSize;
-
-#if DX12_HAS_PIPELINE_LIBRARY
-#endif
+  size_t             bytesSize;
 
   deviceDX12 = device ? device->_priv : NULL;
 
-  if (!deviceDX12 || !deviceDX12->d3dDevice || !info
-      || !info->cachePath || !cache) {
+  if (!deviceDX12 || !deviceDX12->d3dDevice || !info || !cache) {
+    return GPU_ERROR_INVALID_ARGUMENT;
+  }
+
+  path = pipelineCachePath(info);
+  seed = pipelineCacheDataInfo(info);
+
+  if (!path && !seed) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
@@ -534,21 +547,28 @@ dx12_createCache(GPUDevice                        *device,
     return GPU_ERROR_OUT_OF_MEMORY;
   }
 
-  if (!(native->path = dx12__copyPath(info->cachePath))) {
+  if (path && !(native->path = dx12__copyPath(path))) {
     free(native);
     return GPU_ERROR_OUT_OF_MEMORY;
   }
 
   InitializeSRWLock(&native->lock);
 
-  initialData = dx12__readCache(native->path, &initialSize);
+  initialSize = 0u;
+  initialData = native->path ? dx12__readCache(native->path, &initialSize) : NULL;
+  bytes       = initialData ? initialData : seed ? seed->initialData : NULL;
+  bytesSize   = initialData ? initialSize : seed ? seed->initialDataSize : 0u;
   libraryData = NULL;
   librarySize = 0u;
   (void)dx12__loadCache(native,
-                        initialData,
-                        initialSize,
+                        bytes,
+                        bytesSize,
                         &libraryData,
                         &librarySize);
+
+  if (initialData && seed && seed->initialDataSize) {
+    dx12__mergeBytes(native, seed->initialData, seed->initialDataSize);
+  }
 #if DX12_HAS_PIPELINE_LIBRARY
   libraryBacking = NULL;
 
@@ -577,27 +597,126 @@ dx12_createCache(GPUDevice                        *device,
   return GPU_OK;
 }
 
-static void
-dx12__storeCache(DX12PipelineCache *native) {
-  GPUCacheFileGuard       guard;
+/* the cache's bytes as its file holds them (its library serialized, then its
+ * entries), its lock held: *size is how many, and they are written to dst
+ * only when capacity holds them all (GPU_ERROR_INSUFFICIENT_CAPACITY when
+ * not), so a caller's buffer takes them with no copy between */
+
+static GPUResult
+dx12__writeLocked(DX12PipelineCache *native,
+                  uint8_t           *dst,
+                  size_t             capacity,
+                  size_t            *size) {
   DX12PipelineCacheHeader header;
   DX12PipelineCacheRecord record;
   DX12PipelineCacheEntry *entry;
-  uint8_t                *data;
-  uint8_t                *libraryData;
-  char                   *temporaryPath;
-  FILE                   *file;
-  size_t                  dataSize;
   size_t                  librarySize;
+  size_t                  dataSize;
   size_t                  cursor;
   uint64_t                entryCount;
-#if DX12_HAS_PIPELINE_LIBRARY
-  SIZE_T                  serializedSize;
-#endif
-  bool                    valid;
-  bool                    written;
 
-  if (!native || !native->dirty) {
+  librarySize = 0u;
+#if DX12_HAS_PIPELINE_LIBRARY
+  if (native->library) {
+    librarySize = (size_t)native->library->lpVtbl->GetSerializedSize(native->library);
+  }
+#endif
+
+  if (librarySize > SIZE_MAX - sizeof(header)) {
+    return GPU_ERROR_OUT_OF_MEMORY;
+  }
+
+  dataSize   = sizeof(header) + librarySize;
+  entryCount = 0u;
+
+  for (entry = native->entries; entry; entry = entry->next) {
+    if (entry->dataSize > SIZE_MAX - sizeof(record)
+        || sizeof(record) + entry->dataSize > SIZE_MAX - dataSize) {
+      return GPU_ERROR_OUT_OF_MEMORY;
+    }
+
+    dataSize += sizeof(record) + entry->dataSize;
+    entryCount++;
+  }
+
+  *size = dataSize;
+
+  if (!dst) {
+    return GPU_OK;
+  }
+
+  if (capacity < dataSize) {
+    return GPU_ERROR_INSUFFICIENT_CAPACITY;
+  }
+
+  cursor = sizeof(header);
+#if DX12_HAS_PIPELINE_LIBRARY
+  /* a library that won't serialize is left out, as the file leaves it */
+  if (librarySize > 0u
+      && FAILED(native->library->lpVtbl->Serialize(native->library,
+                                                   dst + cursor,
+                                                   (SIZE_T)librarySize))) {
+    dataSize   -= librarySize;
+    librarySize = 0u;
+    *size       = dataSize;
+  }
+#endif
+  cursor += librarySize;
+
+  header.entryCount  = entryCount;
+  header.librarySize = librarySize;
+  header.magic       = DX12_PIPELINE_CACHE_MAGIC;
+  header.version     = DX12_PIPELINE_CACHE_VERSION;
+  memcpy(dst, &header, sizeof(header));
+
+  for (entry = native->entries; entry; entry = entry->next) {
+    record.key[0]   = entry->key.value[0];
+    record.key[1]   = entry->key.value[1];
+    record.dataSize = entry->dataSize;
+    memcpy(dst + cursor, &record, sizeof(record));
+    cursor += sizeof(record);
+    memcpy(dst + cursor, entry->data, entry->dataSize);
+    cursor += entry->dataSize;
+  }
+
+  return GPU_OK;
+}
+
+/* the cache's bytes in a block of their size, for its file; NULL where they
+ * can't be */
+
+static uint8_t*
+dx12__serialize(DX12PipelineCache *native, size_t *outSize) {
+  uint8_t *data;
+  size_t   size;
+
+  data = NULL;
+  size = 0u;
+
+  AcquireSRWLockExclusive(&native->lock);
+  if (dx12__writeLocked(native, NULL, 0u, &size) == GPU_OK
+      && (data = malloc(size))
+      && dx12__writeLocked(native, data, size, &size) != GPU_OK) {
+    free(data);
+    data = NULL;
+  }
+  ReleaseSRWLockExclusive(&native->lock);
+
+  *outSize = size;
+
+  return data;
+}
+
+static void
+dx12__storeCache(DX12PipelineCache *native) {
+  GPUCacheFileGuard guard;
+  uint8_t          *data;
+  char             *temporaryPath;
+  FILE             *file;
+  size_t            dataSize;
+  bool              written;
+
+  if (!native || !native->path || !native->dirty) {
     return;
   }
 
@@ -607,81 +726,7 @@ dx12__storeCache(DX12PipelineCache *native) {
 
   dx12__mergeStoredCache(native);
 
-  AcquireSRWLockExclusive(&native->lock);
-  libraryData = NULL;
-  librarySize = 0u;
-#if DX12_HAS_PIPELINE_LIBRARY
-  if (native->library) {
-    serializedSize = native->library->lpVtbl->GetSerializedSize(native->library);
-
-    if (serializedSize > 0u) {
-      libraryData = malloc((size_t)serializedSize);
-
-      if (libraryData
-          && SUCCEEDED(native->library->lpVtbl->Serialize(native->library,
-                                                          libraryData,
-                                                          serializedSize))) {
-        librarySize = (size_t)serializedSize;
-      } else {
-        free(libraryData);
-        libraryData = NULL;
-      }
-    }
-  }
-#endif
-  valid      = librarySize <= SIZE_MAX - sizeof(DX12PipelineCacheHeader);
-  dataSize   = valid ? sizeof(DX12PipelineCacheHeader) + librarySize : 0u;
-  entryCount = 0u;
-
-  for (entry = native->entries; valid && entry; entry = entry->next) {
-    if (entry->dataSize > SIZE_MAX - sizeof(DX12PipelineCacheRecord)
-        || sizeof(DX12PipelineCacheRecord) + entry->dataSize >
-          SIZE_MAX - dataSize) {
-      valid = false;
-      break;
-    }
-
-    dataSize += sizeof(DX12PipelineCacheRecord) + entry->dataSize;
-    entryCount++;
-  }
-
-  data = valid ? malloc(dataSize) : NULL;
-
-  if (!data) {
-    valid = false;
-  }
-
-  if (valid) {
-    header.entryCount  = entryCount;
-    header.librarySize = librarySize;
-    header.magic       = DX12_PIPELINE_CACHE_MAGIC;
-    header.version     = DX12_PIPELINE_CACHE_VERSION;
-    memcpy(data, &header, sizeof(header));
-    cursor = sizeof(header);
-
-    if (librarySize > 0u) {
-      memcpy(data + cursor, libraryData, librarySize);
-      cursor += librarySize;
-    }
-
-    for (entry = native->entries; entry; entry = entry->next) {
-      record.key[0]   = entry->key.value[0];
-      record.key[1]   = entry->key.value[1];
-      record.dataSize = entry->dataSize;
-      memcpy(data + cursor, &record, sizeof(record));
-      cursor += sizeof(record);
-      memcpy(data + cursor, entry->data, entry->dataSize);
-      cursor += entry->dataSize;
-    }
-
-    valid = cursor == dataSize;
-  }
-
-  ReleaseSRWLockExclusive(&native->lock);
-  free(libraryData);
-
-  if (!valid) {
-    free(data);
+  if (!(data = dx12__serialize(native, &dataSize))) {
     cacheFileEnd(&guard);
     return;
   }
@@ -711,6 +756,32 @@ dx12__storeCache(DX12PipelineCache *native) {
   free(temporaryPath);
   free(data);
   cacheFileEnd(&guard);
+}
+
+/* the cache's bytes (GPUGetPipelineCacheData): its file's form, so a cache
+ * made from them reads them as it reads its file; nothing written when they
+ * don't fit */
+
+static GPUResult
+dx12_cacheData(GPUPipelineCache *cache, void *data, size_t *size) {
+  DX12PipelineCache *native;
+  GPUResult          result;
+  size_t             count;
+
+  if (!(native = dx12__nativeCache(cache))) {
+    *size = 0u;
+    return GPU_OK;
+  }
+
+  count = 0u;
+
+  AcquireSRWLockExclusive(&native->lock);
+  result = dx12__writeLocked(native, data, data ? *size : 0u, &count);
+  ReleaseSRWLockExclusive(&native->lock);
+
+  *size = result == GPU_OK ? count : 0u;
+
+  return result;
 }
 
 static GPUResult
@@ -862,23 +933,19 @@ dx12__findEntry(DX12PipelineCache     *native,
   return link;
 }
 
+/* another cache's entries (its file's form) joined to these, those it has
+ * too dropped; its library is left: a cache has one */
+
 static void
-dx12__mergeStoredCache(DX12PipelineCache *native) {
+dx12__mergeBytes(DX12PipelineCache *native, const void *data, size_t dataSize) {
   DX12PipelineCache        stored = {0};
   DX12PipelineCacheEntry  *entry;
-  void                    *data;
   DX12PipelineCacheEntry **link;
   DX12PipelineCacheEntry  *next;
-  size_t                   dataSize;
-
-  data = dx12__readCache(native->path, &dataSize);
 
   if (!dx12__loadCache(&stored, data, dataSize, NULL, NULL)) {
-    free(data);
     return;
   }
-
-  free(data);
 
   AcquireSRWLockExclusive(&native->lock);
   entry          = stored.entries;
@@ -900,6 +967,17 @@ dx12__mergeStoredCache(DX12PipelineCache *native) {
   }
 
   ReleaseSRWLockExclusive(&native->lock);
+}
+
+static void
+dx12__mergeStoredCache(DX12PipelineCache *native) {
+  void  *data;
+  size_t dataSize;
+
+  if ((data = dx12__readCache(native->path, &dataSize))) {
+    dx12__mergeBytes(native, data, dataSize);
+    free(data);
+  }
 }
 
 static void
@@ -1331,4 +1409,5 @@ dx12_initPipelineCache(GPUPipelineCacheApi *api) {
   api->create  = dx12_createCache;
   api->destroy = dx12_destroyCache;
   api->flush   = dx12_flushCache;
+  api->data    = dx12_cacheData;
 }

@@ -139,6 +139,18 @@ typedef struct GPUPipelineCacheCreateInfo {
   bool             enableDiskCache;
 } GPUPipelineCacheCreateInfo;
 
+/* chained to GPUPipelineCacheCreateInfo: the backend's own cache kept in
+ * memory, with or without a disk cache, for GPUGetPipelineCacheData, started
+ * from initialData: bytes GPUGetPipelineCacheData gave on a device of the
+ * same adapter and driver, such as one lost and made again (bytes the driver
+ * can't use are dropped). with a disk cache the file's come first and these
+ * join them. */
+typedef struct GPUPipelineCacheDataInfo {
+  GPUChainedStruct chain;
+  const void      *initialData;
+  size_t           initialDataSize;
+} GPUPipelineCacheDataInfo;
+
 typedef struct GPUPipelineCompileHandle {
   uint64_t id;
 } GPUPipelineCompileHandle;
@@ -216,6 +228,21 @@ GPUGetDefaultPipelineCache(GPUDevice *__restrict device);
 GPU_EXPORT
 GPUResult
 GPUFlushPipelineCache(GPUPipelineCache *cache);
+
+/* the backend cache's bytes, to start a cache on another device of the same
+ * adapter and driver from (GPUPipelineCacheDataInfo): with data NULL, *size
+ * is how many there are now; else at most *size are written and *size set to
+ * how many, GPU_ERROR_INSUFFICIENT_CAPACITY when they don't all fit (what was
+ * written is not to be used: ask the size again, compiles may have added
+ * some). pipelines still compiling may be left out; a lost device's cache
+ * can be asked. *size 0 where there is no backend cache to give: on Metal,
+ * whose own shader cache serves a device made again, on WebGPU, and for a
+ * cache made with neither a disk cache nor GPUPipelineCacheDataInfo. */
+GPU_EXPORT
+GPUResult
+GPUGetPipelineCacheData(GPUPipelineCache *__restrict cache,
+                        void             *__restrict data,
+                        size_t           *__restrict size);
 
 GPU_EXPORT
 GPUResult

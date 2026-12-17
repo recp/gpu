@@ -246,28 +246,81 @@ vk__appendPath(const char *path, const char *suffix) {
 
 #endif
 
+static void
+vk__mergeData(VKPipelineCache *native, const void *data, size_t dataSize);
+
+/* bytes this device's cache can start from: their header (version one:
+ * its size, version, vendor, device and cache UUID, 32 bytes) names this
+ * driver. others are dropped here, as the driver would drop them, rather
+ * than handed to it against Vulkan's valid usage */
+
+static bool
+vk__bytesFit(const GPUDevice *device, const void *data, size_t size) {
+  const GPUAdapterVk *adapter;
+  const uint8_t      *bytes;
+  uint32_t            word[4];
+
+  adapter = device && device->adapter ? device->adapter->_priv : NULL;
+  bytes   = data;
+
+  if (!adapter || !bytes || size < 16u + VK_UUID_SIZE) {
+    return false;
+  }
+
+  memcpy(word, bytes, sizeof(word));
+
+  return word[0] >= 16u + VK_UUID_SIZE && word[0] <= size
+         && word[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE
+         && word[2] == adapter->props.vendorID
+         && word[3] == adapter->props.deviceID
+         && memcmp(bytes + 16u, adapter->props.pipelineCacheUUID, VK_UUID_SIZE) == 0;
+}
+
+/* with a disk cache, the file's bytes first and the chain's merged in;
+ * without, the cache made from the chain's (GPUPipelineCacheDataInfo) */
+
 static GPUResult
 vk_createCache(GPUDevice                        *device,
                const GPUPipelineCacheCreateInfo *info,
                GPUPipelineCache                 *cache) {
-  VkPipelineCacheCreateInfo createInfo = {0};
-  VKPipelineCache          *native;
-  GPUDeviceVk              *deviceVk;
-  void                     *initialData;
-  size_t                    initialSize;
-  VkResult                  result;
+  VkPipelineCacheCreateInfo       createInfo = {0};
+  const GPUPipelineCacheDataInfo *seed;
+  VKPipelineCache                *native;
+  GPUDeviceVk                    *deviceVk;
+  const char                     *path;
+  const void                     *seedData;
+  void                           *initialData;
+  size_t                          initialSize;
+  size_t                          seedSize;
+  VkResult                        result;
+  bool                            fromFile;
 
   deviceVk = device ? device->_priv : NULL;
 
-  if (!deviceVk || !deviceVk->device || !info || !info->cachePath || !cache) {
+  if (!deviceVk || !deviceVk->device || !info || !cache) {
     return GPU_ERROR_INVALID_ARGUMENT;
+  }
+
+  path = pipelineCachePath(info);
+  seed = pipelineCacheDataInfo(info);
+
+  if (!path && !seed) {
+    return GPU_ERROR_INVALID_ARGUMENT;
+  }
+
+  seedData = NULL;
+  seedSize = 0u;
+
+  if (seed && vk__bytesFit(device, seed->initialData, seed->initialDataSize)) {
+    seedData = seed->initialData;
+    seedSize = seed->initialDataSize;
   }
 
   if (!(native = calloc(1, sizeof(*native)))) {
     return GPU_ERROR_OUT_OF_MEMORY;
   }
 
-  if (!(native->path = vk__copyPath(info->cachePath))) {
+  if (path && !(native->path = vk__copyPath(path))) {
     free(native);
     return GPU_ERROR_OUT_OF_MEMORY;
   }
@@ -289,10 +342,17 @@ vk_createCache(GPUDevice                        *device,
   }
 #endif
 
-  initialData                = vk__readCache(native->path, &initialSize, &native->stored);
+  initialData = native->path ? vk__readCache(native->path, &initialSize, &native->stored) : NULL;
+
+  if (!initialData) {
+    initialSize = 0u;
+  }
+
+  fromFile = initialData != NULL;
+
   createInfo.sType           = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-  createInfo.initialDataSize = initialSize;
-  createInfo.pInitialData    = initialData;
+  createInfo.initialDataSize = initialData ? initialSize : seedSize;
+  createInfo.pInitialData    = initialData ? initialData : seedData;
   native->device             = deviceVk->device;
 #ifdef VK_KHR_pipeline_binary
   native->deviceVk = deviceVk;
@@ -303,7 +363,8 @@ vk_createCache(GPUDevice                        *device,
                            && deviceVk->pipelineBinaryInternalCache
                            && deviceVk->pipelineBinaryPrefersInternalCache;
   native->diskBinary     = deviceVk->pipelineBinary
-                           && !deviceVk->pipelineBinaryPrefersInternalCache;
+                           && !deviceVk->pipelineBinaryPrefersInternalCache
+                           && native->path != NULL;
 
   if (native->diskBinary) {
     native->globalKey.sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR;
@@ -326,7 +387,7 @@ vk_createCache(GPUDevice                        *device,
                                  NULL,
                                  &native->cache);
 
-  if (result != VK_SUCCESS && initialData) {
+  if (result != VK_SUCCESS && createInfo.pInitialData) {
     createInfo.initialDataSize = 0u;
     createInfo.pInitialData    = NULL;
     result                     = vkCreatePipelineCache(native->device,
@@ -353,6 +414,11 @@ vk_createCache(GPUDevice                        *device,
   }
 
   cache->_priv = native;
+
+  /* the file made it: the chain's bytes join them */
+  if (fromFile && seedData) {
+    vk__mergeData(native, seedData, seedSize);
+  }
 
   return GPU_OK;
 }
@@ -404,6 +470,27 @@ vk__markUsed(VKPipelineCache *native, bool used) {
   return was;
 }
 
+/* bytes of another cache merged in, exclusive of compiles (the merge's
+ * dstCache is externally synchronized); bytes the driver can't use dropped */
+
+static void
+vk__mergeData(VKPipelineCache *native, const void *data, size_t dataSize) {
+  VkPipelineCacheCreateInfo createInfo = {0};
+  VkPipelineCache           other;
+
+  createInfo.sType           = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+  createInfo.initialDataSize = dataSize;
+  createInfo.pInitialData    = data;
+  other                      = VK_NULL_HANDLE;
+
+  if (vkCreatePipelineCache(native->device, &createInfo, NULL, &other) == VK_SUCCESS && other) {
+    vk__excludeCompiles(native, true);
+    (void)vkMergePipelineCaches(native->device, native->cache, 1u, &other);
+    vk__excludeCompiles(native, false);
+    vkDestroyPipelineCache(native->device, other, NULL);
+  }
+}
+
 /* under the file's lock: what another writer put there merged in, read and
  * parsed outside the cache's locks, only the merge inside. the file this
  * cache read or wrote last holds nothing it lacks, so it isn't merged again,
@@ -411,11 +498,9 @@ vk__markUsed(VKPipelineCache *native, bool used) {
 
 static void
 vk__mergeStoredCache(VKPipelineCache *native) {
-  VkPipelineCacheCreateInfo createInfo = {0};
-  VkPipelineCache           storedCache;
-  GPUCacheFileStamp         now;
-  void                     *data;
-  size_t                    dataSize;
+  GPUCacheFileStamp now;
+  void             *data;
+  size_t            dataSize;
 
   if (cacheFileStampAt(native->path, &now) && cacheFileSame(&now, &native->stored)) {
     return;
@@ -425,25 +510,7 @@ vk__mergeStoredCache(VKPipelineCache *native) {
     return;
   }
 
-  createInfo.sType           = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-  createInfo.initialDataSize = dataSize;
-  createInfo.pInitialData    = data;
-  storedCache                = VK_NULL_HANDLE;
-
-  if (vkCreatePipelineCache(native->device,
-                            &createInfo,
-                            NULL,
-                            &storedCache) == VK_SUCCESS
-      && storedCache) {
-    vk__excludeCompiles(native, true);
-    (void)vkMergePipelineCaches(native->device,
-                                native->cache,
-                                1u,
-                                &storedCache);
-    vk__excludeCompiles(native, false);
-    vkDestroyPipelineCache(native->device, storedCache, NULL);
-  }
-
+  vk__mergeData(native, data, dataSize);
   free(data);
 }
 
@@ -460,7 +527,7 @@ vk__storeCache(VKPipelineCache *native) {
   VkResult          result;
   bool              written;
 
-  if (!native || !vk__markUsed(native, false)) {
+  if (!native || !native->path || !vk__markUsed(native, false)) {
     return false;
   }
 
@@ -533,6 +600,31 @@ vk__storeCache(VKPipelineCache *native) {
     (void)vk__markUsed(native, true);
 
   return written;
+}
+
+/* the cache's bytes (GPUGetPipelineCacheData): Vulkan's, read beside
+ * compiles (the cache is synchronized inside) */
+
+static GPUResult
+vk_cacheData(GPUPipelineCache *cache, void *data, size_t *size) {
+  VKPipelineCache *native;
+  VkResult         result;
+
+  if (!(native = vk__nativeCache(cache))) {
+    *size = 0u;
+    return GPU_OK;
+  }
+
+  result = vkGetPipelineCacheData(native->device, native->cache, size, data);
+
+  switch (result) {
+    case VK_SUCCESS:                    return GPU_OK;
+    case VK_INCOMPLETE:                 return GPU_ERROR_INSUFFICIENT_CAPACITY;
+    case VK_ERROR_OUT_OF_HOST_MEMORY:
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY: return GPU_ERROR_OUT_OF_MEMORY;
+    case VK_ERROR_DEVICE_LOST:          return GPU_ERROR_DEVICE_LOST;
+    default:                            return GPU_ERROR_BACKEND_FAILURE;
+  }
 }
 
 /* the merged cache written, and nothing more until a pipeline uses it */
@@ -1506,4 +1598,5 @@ vk_initPipelineCache(GPUPipelineCacheApi *api) {
   api->create  = vk_createCache;
   api->destroy = vk_destroyCache;
   api->flush   = vk_flushCache;
+  api->data    = vk_cacheData;
 }

@@ -29,6 +29,11 @@ typedef struct GPUPipelineCacheApi {
 
   /* the disk cache written now (optional) */
   GPUResult (*flush)(GPUPipelineCache *cache);
+
+  /* the backend cache's bytes (optional: none to give, GPUGetPipelineCacheData
+   * gives 0); with it, create is called for a GPUPipelineCacheDataInfo chain
+   * without a disk cache too: cachePath then NULL */
+  GPUResult (*data)(GPUPipelineCache *cache, void *data, size_t *size);
 } GPUPipelineCacheApi;
 
 #ifdef __cplusplus

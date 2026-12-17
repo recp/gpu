@@ -451,6 +451,193 @@ cleanup:
   return ok;
 }
 
+/* a cache's bytes (GPUGetPipelineCacheData) and caches started from them
+ * (GPUPipelineCacheDataInfo), as a device made again in a lost one's place
+ * keeps its pipelines: Vulkan and D3D12 give bytes, other backends none.
+ * bytes no driver can use are dropped; with a disk cache the file's come
+ * first and the chain's join them */
+static int
+check_compute_cache_data(GPUDevice *device, GPUComputePipelineCreateInfo *info) {
+  GPUPipelineCacheCreateInfo cacheInfo = {0};
+  GPUPipelineCacheDataInfo   dataInfo  = {0};
+  GPUComputePipeline        *pipeline  = NULL;
+  GPUPipelineCache          *cache     = NULL;
+  GPUPipelineCache          *seeded    = NULL;
+  GPUApi                    *api;
+  uint8_t                    junk[64];
+  uint8_t                   *bytes     = NULL;
+  char                       path[160];
+  char                       temporaryPath[168];
+  char                       lockPath[168];
+  char                       metadataPath[168];
+  char                       metadataTemporaryPath[176];
+  const char                *validation;
+  size_t                     size, again;
+  uint32_t                   round, rounds;
+  bool                       gives;
+  int                        ok = 0;
+
+  if (!(api = deviceApi(device))) {
+    return 0;
+  }
+
+  gives  = api->backend == GPU_BACKEND_VULKAN || api->backend == GPU_BACKEND_DX12;
+  /* the disk rounds where there is a disk cache, Metal's archives not under
+   * shader validation (check_compute_disk_cache) */
+  rounds = gives || api->backend == GPU_BACKEND_METAL ? 3u : 1u;
+
+  if (api->backend == GPU_BACKEND_METAL && (validation = getenv("MTL_SHADER_VALIDATION"))
+      && strtol(validation, NULL, 10) != 0) {
+    rounds = 1u;
+  }
+  snprintf(path, sizeof(path), ".gpu-api-compute-cache-data-%u-%p.bin", (uint32_t)api->backend, (void *)device);
+  snprintf(temporaryPath, sizeof(temporaryPath), "%s.tmp", path);
+  snprintf(lockPath, sizeof(lockPath), "%s.lock", path);
+  snprintf(metadataPath, sizeof(metadataPath), "%s.meta", path);
+  snprintf(metadataTemporaryPath, sizeof(metadataTemporaryPath), "%s.meta.tmp", path);
+  remove(path);
+  remove(temporaryPath);
+  remove(lockPath);
+  remove(metadataPath);
+  remove(metadataTemporaryPath);
+
+  dataInfo.chain.sType       = GPU_STRUCTURE_TYPE_PIPELINE_CACHE_DATA_INFO;
+  dataInfo.chain.structSize  = sizeof(dataInfo);
+  cacheInfo.chain.sType      = GPU_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+  cacheInfo.chain.structSize = sizeof(cacheInfo);
+  cacheInfo.chain.pNext      = &dataInfo;
+  cacheInfo.label            = "api-compute-cache-data";
+
+  /* a size with no bytes */
+  dataInfo.initialDataSize = 4u;
+
+  if (GPUCreatePipelineCache(device, &cacheInfo, &cache) != GPU_ERROR_INVALID_ARGUMENT || cache) {
+    fprintf(stderr, "compute cache data: initial size without bytes accepted\n");
+    goto cleanup;
+  }
+
+  dataInfo.initialDataSize = 0u;
+
+  if (GPUCreatePipelineCache(device, &cacheInfo, &cache) != GPU_OK || !cache) {
+    fprintf(stderr, "compute cache data: in-memory cache not made\n");
+    goto cleanup;
+  }
+
+  info->cache = cache;
+
+  if (GPUCreateComputePipeline(device, info, &pipeline) != GPU_OK || !pipeline
+      || GPUWaitComputePipeline(pipeline) != GPU_OK) {
+    fprintf(stderr, "compute cache data: pipeline through the in-memory cache failed\n");
+    goto cleanup;
+  }
+
+  GPUDestroyComputePipeline(pipeline);
+  pipeline    = NULL;
+  info->cache = NULL;
+  size        = 1u;
+
+  if (GPUGetPipelineCacheData(cache, NULL, &size) != GPU_OK || (gives ? size == 0u : size != 0u)) {
+    fprintf(stderr, "compute cache data: %zu bytes on backend %u\n", size, (uint32_t)api->backend);
+    goto cleanup;
+  }
+
+  if (gives) {
+    if (!(bytes = malloc(size))) {
+      goto cleanup;
+    }
+
+    again = size - 1u;
+
+    if (GPUGetPipelineCacheData(cache, bytes, &again) != GPU_ERROR_INSUFFICIENT_CAPACITY) {
+      fprintf(stderr, "compute cache data: %zu bytes fit in %zu\n", size, size - 1u);
+      goto cleanup;
+    }
+
+    again = size;
+
+    if (GPUGetPipelineCacheData(cache, bytes, &again) != GPU_OK || again != size) {
+      fprintf(stderr, "compute cache data: %zu of %zu bytes given\n", again, size);
+      goto cleanup;
+    }
+  }
+
+  /* started from them, in memory, then on disk: made with no file, its file
+   * written, made again from the file with the bytes joined */
+  dataInfo.initialData     = bytes;
+  dataInfo.initialDataSize = gives ? size : 0u;
+
+  for (round = 0u; round < rounds; round++) {
+    cacheInfo.enableDiskCache = round > 0u;
+    cacheInfo.cachePath       = round > 0u ? path : NULL;
+
+    if (GPUCreatePipelineCache(device, &cacheInfo, &seeded) != GPU_OK || !seeded) {
+      fprintf(stderr, "compute cache data: cache from its bytes not made (round %u)\n", round);
+      goto cleanup;
+    }
+
+    again = 0u;
+
+    if (GPUGetPipelineCacheData(seeded, NULL, &again) != GPU_OK || (gives ? again < size : again != 0u)) {
+      fprintf(stderr, "compute cache data: started from %zu bytes, gives %zu (round %u)\n", size, again, round);
+      goto cleanup;
+    }
+
+    info->cache = seeded;
+
+    if (GPUCreateComputePipeline(device, info, &pipeline) != GPU_OK || !pipeline
+        || GPUWaitComputePipeline(pipeline) != GPU_OK) {
+      fprintf(stderr, "compute cache data: pipeline through a started cache failed (round %u)\n", round);
+      goto cleanup;
+    }
+
+    GPUDestroyComputePipeline(pipeline);
+    pipeline    = NULL;
+    info->cache = NULL;
+
+    if (GPUFlushPipelineCache(seeded) != GPU_OK) {
+      goto cleanup;
+    }
+
+    GPUDestroyPipelineCache(seeded);
+    seeded = NULL;
+  }
+
+  /* bytes no driver can use: dropped, the cache made empty */
+  memset(junk, 0xa5, sizeof(junk));
+  dataInfo.initialData       = junk;
+  dataInfo.initialDataSize   = sizeof(junk);
+  cacheInfo.enableDiskCache  = false;
+  cacheInfo.cachePath        = NULL;
+
+  if (GPUCreatePipelineCache(device, &cacheInfo, &seeded) != GPU_OK || !seeded) {
+    fprintf(stderr, "compute cache data: unusable bytes refused the cache\n");
+    goto cleanup;
+  }
+
+  info->cache = seeded;
+
+  if (GPUCreateComputePipeline(device, info, &pipeline) != GPU_OK || !pipeline
+      || GPUWaitComputePipeline(pipeline) != GPU_OK) {
+    fprintf(stderr, "compute cache data: pipeline through a cache from unusable bytes failed\n");
+    goto cleanup;
+  }
+
+  ok = 1;
+
+cleanup:
+  GPUDestroyComputePipeline(pipeline);
+  info->cache = NULL;
+  GPUDestroyPipelineCache(seeded);
+  GPUDestroyPipelineCache(cache);
+  free(bytes);
+  remove(path);
+  remove(temporaryPath);
+  remove(lockPath);
+  remove(metadataPath);
+  remove(metadataTemporaryPath);
+  return ok;
+}
+
 static void
 count_dispatch(GPUComputePassEncoder *enc,
                uint32_t               x,
@@ -736,6 +923,12 @@ check_compute_pipeline_validation(GPUDevice  *device,
   pipeline = NULL;
 
   if (!check_compute_disk_cache(device, &info)) {
+    GPUDestroyPipelineLayout(pipelineLayout);
+    GPUDestroyShaderLibrary(library);
+    return 0;
+  }
+
+  if (!check_compute_cache_data(device, &info)) {
     GPUDestroyPipelineLayout(pipelineLayout);
     GPUDestroyShaderLibrary(library);
     return 0;

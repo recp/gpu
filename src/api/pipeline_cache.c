@@ -1548,12 +1548,14 @@ GPUResult
 GPUCreatePipelineCache(GPUDevice                        *__restrict device,
                        const GPUPipelineCacheCreateInfo *__restrict info,
                        GPUPipelineCache                **__restrict outCache) {
+  const GPUPipelineCacheDataInfo *data;
   GPUPipelineCache     *cache;
   PipelineCacheSync    *sync;
   GPUApi               *api;
   uint64_t              maxEntries;
   size_t                bucketCount;
   GPUResult             result;
+  bool                  native;
 
   if (!outCache) {
     return GPU_ERROR_INVALID_ARGUMENT;
@@ -1578,8 +1580,16 @@ GPUCreatePipelineCache(GPUDevice                        *__restrict device,
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
-  if (info->chain.pNext) {
-    return GPU_ERROR_UNSUPPORTED;
+  /* the one chain known: the backend cache kept in memory, its first bytes */
+  if ((data = info->chain.pNext)) {
+    if (data->chain.sType != GPU_STRUCTURE_TYPE_PIPELINE_CACHE_DATA_INFO || data->chain.pNext) {
+      return GPU_ERROR_UNSUPPORTED;
+    }
+
+    if ((data->chain.structSize != 0u && data->chain.structSize < sizeof(*data))
+        || (data->initialDataSize != 0u && !data->initialData)) {
+      return GPU_ERROR_INVALID_ARGUMENT;
+    }
   }
 
   api = deviceApi(device);
@@ -1588,6 +1598,11 @@ GPUCreatePipelineCache(GPUDevice                        *__restrict device,
       && (!api || !api->pipelineCache.create || !api->pipelineCache.destroy)) {
     return GPU_ERROR_UNSUPPORTED;
   }
+
+  /* a backend with no bytes to give keeps none in memory: its pipelines as
+   * without the chain */
+  native = info->enableDiskCache
+           || (data && api && api->pipelineCache.create && api->pipelineCache.destroy && api->pipelineCache.data);
 
   maxEntries  = info->maxEntries > 0u ? info->maxEntries : GPU_PIPELINE_CACHE_DEFAULT_ENTRIES;
   bucketCount = pipelineCacheBucketCount(maxEntries);
@@ -1626,7 +1641,7 @@ GPUCreatePipelineCache(GPUDevice                        *__restrict device,
   }
 #endif
 
-  if (info->enableDiskCache) {
+  if (native) {
     result = api->pipelineCache.create(device, info, cache);
 
     if (result != GPU_OK) {
@@ -1813,6 +1828,27 @@ GPUFlushPipelineCache(GPUPipelineCache *cache) {
   api = deviceApi(cache->device);
 
   return api && api->pipelineCache.flush ? api->pipelineCache.flush(cache) : GPU_OK;
+}
+
+GPU_EXPORT
+GPUResult
+GPUGetPipelineCacheData(GPUPipelineCache *__restrict cache,
+                        void             *__restrict data,
+                        size_t           *__restrict size) {
+  GPUApi *api;
+
+  if (!cache || !cache->device || !size) {
+    return GPU_ERROR_INVALID_ARGUMENT;
+  }
+
+  api = cache->_priv ? deviceApi(cache->device) : NULL;
+
+  if (!api || !api->pipelineCache.data) {
+    *size = 0u;
+    return GPU_OK;
+  }
+
+  return api->pipelineCache.data(cache, data, size);
 }
 
 GPU_EXPORT
