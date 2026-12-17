@@ -334,6 +334,7 @@ typedef struct GPUDeviceVk {
   bool                                           vrsAttachment;
   bool                                           presentWait;
   bool                                           timelineSemaphore;
+  bool                                           endMarks; /* command buffers' end markers (impl/cmdque.c) */
   bool                                           synchronization2;
   bool                                           externalInterop;
   bool                                           bufferDeviceAddress;
@@ -687,6 +688,7 @@ struct GPUCommandBufferVk {
   uint32_t                               presentImageIndex;
   uint32_t                               presentFrameIndex;
   bool                                   frameTimeActive;
+  bool                                   endMarked; /* frameTimeQueries' 1 written at its end (vk__beginQueries) */
   bool                                   copyDebugLabelActive;
   bool                                   hostReads; /* wrote a HOST_READ buffer */
 };

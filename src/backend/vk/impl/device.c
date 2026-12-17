@@ -3763,6 +3763,9 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
   deviceVk->multiDrawIndirect    = coreFeatures.multiDrawIndirect;
   deviceVk->independentBlend     = coreFeatures.independentBlend;
   deviceVk->timelineSemaphore    = adapterVk->timelineSemaphore;
+  /* not on a portability subset, layered on another API: there a timestamp
+   * is a counter sample of its own, several microseconds a command */
+  deviceVk->endMarks             = !adapterVk->portabilitySubset;
 #if defined(_WIN32) || defined(WIN32)
   if (adapterVk->externalInterop) {
     deviceVk->getMemoryHandle       = (PFN_vkGetMemoryWin32HandleKHR)vkGetDeviceProcAddr(deviceVk->device,

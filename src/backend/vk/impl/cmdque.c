@@ -325,8 +325,15 @@ vk__reportQueueError(GPUCommandBuffer *cmdb,
                     message);
 }
 
+/* a command buffer's timestamps: 1, its end marker, on every queue that has
+ * timestamps (GPUDeviceVk.endMarks), written once all its work is done; 0,
+ * its start, only for frame times (enableStats on a graphics queue). Both
+ * reset as it begins, so the marker is unwritten until its end is reached: a
+ * driver may signal the fence of work it dropped (its watchdog, a fault) as
+ * if the work finished, and only the marker tells (vk__endReached). Returns
+ * whether frame times are recorded */
 static bool
-vk__beginFrameTime(GPUCommandBufferVk *native) {
+vk__beginQueries(GPUCommandBufferVk *native) {
   VkQueryPoolCreateInfo queryInfo = {0};
   GPUQueueVk           *queue;
   GPUDevice            *device;
@@ -336,11 +343,19 @@ vk__beginFrameTime(GPUCommandBufferVk *native) {
   device   = queue && queue->queue ? queue->queue->_device : NULL;
   deviceVk = device ? device->_priv : NULL;
 
-  if (!native || !queue || !device || !deviceVk
-      || !device->runtimeConfig.enableStats
-      || !(queue->queue->bits & GPU_QUEUE_GRAPHICS_BIT)
-      || queue->timestampValidBits == 0u
-      || !(queue->timestampPeriodNs > 0.0)) {
+  if (native)
+    native->endMarked = false;
+
+  /* a query pool reset is recorded on graphics and compute queues only */
+  if (!native || !queue || !device || !deviceVk || queue->timestampValidBits == 0u
+      || !(queue->queue->bits & (GPU_QUEUE_GRAPHICS_BIT | GPU_QUEUE_COMPUTE_BIT))) {
+    return false;
+  }
+
+  /* no marker: the pool only for frame times, as before */
+  if (!deviceVk->endMarks
+      && (!device->runtimeConfig.enableStats || !(queue->queue->bits & GPU_QUEUE_GRAPHICS_BIT)
+          || !(queue->timestampPeriodNs > 0.0))) {
     return false;
   }
 
@@ -353,11 +368,20 @@ vk__beginFrameTime(GPUCommandBufferVk *native) {
                           &queryInfo,
                           NULL,
                           &native->frameTimeQueries) != VK_SUCCESS) {
+      native->frameTimeQueries = VK_NULL_HANDLE;
       return false;
     }
   }
 
   vkCmdResetQueryPool(native->command, native->frameTimeQueries, 0u, 2u);
+  native->endMarked = deviceVk->endMarks;
+
+  if (!device->runtimeConfig.enableStats
+      || !(queue->queue->bits & GPU_QUEUE_GRAPHICS_BIT)
+      || !(queue->timestampPeriodNs > 0.0)) {
+    return false;
+  }
+
   vkCmdWriteTimestamp(native->command,
                       VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                       native->frameTimeQueries,
@@ -367,9 +391,9 @@ vk__beginFrameTime(GPUCommandBufferVk *native) {
 }
 
 static void
-vk__endFrameTime(GPUCommandBufferVk *native) {
-  if (!native || !native->frameTimeActive
-      || !native->commandBuffer._recordsGPUFrameTime) {
+vk__endQueries(GPUCommandBufferVk *native) {
+  if (!native || (!native->endMarked
+                  && (!native->frameTimeActive || !native->commandBuffer._recordsGPUFrameTime))) {
     return;
   }
 
@@ -377,6 +401,29 @@ vk__endFrameTime(GPUCommandBufferVk *native) {
                       VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                       native->frameTimeQueries,
                       1u);
+}
+
+/* after its fence signaled: false when its end marker is still unwritten,
+ * the work dropped (vk__beginQueries) */
+static bool
+vk__endReached(GPUDeviceVk *device, GPUCommandBufferVk *native) {
+  uint64_t stamp;
+  VkResult result;
+
+  if (!native->endMarked) {
+    return true;
+  }
+
+  result = vkGetQueryPoolResults(device->device,
+                                 native->frameTimeQueries,
+                                 1u,
+                                 1u,
+                                 sizeof(stamp),
+                                 &stamp,
+                                 sizeof(stamp),
+                                 VK_QUERY_RESULT_64_BIT);
+
+  return result != VK_NOT_READY && result != VK_ERROR_DEVICE_LOST;
 }
 
 /* copies and resolves into HOST_READ buffers made visible to the host once
@@ -400,7 +447,7 @@ vk__endRecording(GPUCommandBufferVk *native) {
     native->hostReads = false;
   }
 
-  vk__endFrameTime(native);
+  vk__endQueries(native);
 }
 
 static void
@@ -517,7 +564,7 @@ vk__completionLoop(GPUQueueVk *queue) {
   VkFence             waitFence;
   VkResult            result;
   uint64_t            limit;
-  bool                abandoned;
+  bool                abandoned, dropped;
 
   deviceVk = queue->queue->_device->_priv;
 
@@ -539,12 +586,17 @@ vk__completionLoop(GPUQueueVk *queue) {
         vk__hangQueue(queue, limit);
     }
 
+    /* signaled for work the driver dropped: lost, as a wait that says so */
+    dropped = result == VK_SUCCESS && !vk__endReached(deviceVk, native);
+    if (dropped)
+      result = VK_ERROR_DEVICE_LOST;
+
     abandoned = result != VK_SUCCESS && vk__queueLost(queue);
 
     if (abandoned) {
       result = VK_ERROR_DEVICE_LOST;
     } else if (result != VK_SUCCESS) {
-      vk__reportQueueError(cmdb, "fence wait", result);
+      vk__reportQueueError(cmdb, dropped ? "command (signaled, its end not reached)" : "fence wait", result);
     } else {
       vk__recordFrameTime(native);
       /* before its completion is reported: what was destroyed while it ran
@@ -2324,6 +2376,7 @@ vk_newCommandBuffer(GPUQueue         *__restrict queue,
   native->presentImageIndex    = 0u;
   native->presentFrameIndex    = 0u;
   native->frameTimeActive      = false;
+  native->endMarked            = false;
   native->copyDebugLabelActive = false;
   native->hostReads            = false;
   cmdb->_priv                  = native;
@@ -2342,7 +2395,7 @@ vk_newCommandBuffer(GPUQueue         *__restrict queue,
     return NULL;
   }
 
-  native->frameTimeActive = vk__beginFrameTime(native);
+  native->frameTimeActive = vk__beginQueries(native);
 
   vk_setDebugName(queue->_device,
                   VK_OBJECT_TYPE_COMMAND_BUFFER,
@@ -2392,6 +2445,7 @@ vk_discardCommandBuffer(GPUCommandBuffer *__restrict cmdb) {
   native->presentImageIndex = 0u;
   native->presentFrameIndex = 0u;
   native->frameTimeActive   = false;
+  native->endMarked         = false;
   native->hostReads         = false;
   vk_resetGraphInitializations(native);
 
