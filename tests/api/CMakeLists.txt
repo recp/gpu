@@ -958,7 +958,8 @@ endif()
 
 target_link_libraries(gpu-bounded-descriptors-test PRIVATE gpu)
 
-# WebGPU refuses fragments sampling by a computed index (WGSL's own rule)
+# WebGPU's one way: WGSL picks the elements itself, or by the same branches
+# with a sample's level from derivatives before them (its own rule)
 set(gpu_bounded_descriptor_runs)
 if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
   list(APPEND gpu_bounded_descriptor_runs metal:native metal:bounded)
@@ -968,6 +969,9 @@ if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
 endif()
 if(GPU_BUILD_DX12 AND WIN32)
   list(APPEND gpu_bounded_descriptor_runs dx12:native dx12:bounded)
+endif()
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  list(APPEND gpu_bounded_descriptor_runs webgpu:wgsl)
 endif()
 
 foreach(run IN LISTS gpu_bounded_descriptor_runs)

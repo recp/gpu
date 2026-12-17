@@ -17,8 +17,8 @@
 /* descriptor arrays indexed per invocation, by the device or, where it
  * can't (GPU_DESCRIPTOR_INDEXING=bounded runs it so), by branches over the
  * elements: every element's texture, sampler and buffer read back, and the
- * mip a fragment's derivatives pick with its texture or cube changing inside
- * a quad */
+ * mip a fragment's derivatives pick with its texture, cube or array of
+ * layers changing inside a quad */
 
 #include "test.h"
 
@@ -30,11 +30,13 @@ enum {
   BD_SIZE       = 8,
   BD_CUBE_MIPS  = 6,
   BD_CUBE_SIZE  = 32,
+  BD_ARRAYS     = 2, /* of BD_LAYERS layers, BD_SIZE a side */
+  BD_LAYERS     = 2,
   BD_THREADS    = 64,
   BD_SLOTS      = 32,
   BD_ROW_BYTES  = 256,
   BD_TARGET     = 8,
-  BD_ENTRIES    = BD_TEXTURES + BD_SAMPLERS + BD_TEXTURES + 1 + BD_CUBES
+  BD_ENTRIES    = BD_TEXTURES + BD_SAMPLERS + BD_TEXTURES + 1 + BD_CUBES + BD_ARRAYS
 };
 
 typedef struct BDTest {
@@ -47,6 +49,8 @@ typedef struct BDTest {
   GPUTextureView   *views[BD_TEXTURES];
   GPUTexture       *cubes[BD_CUBES];
   GPUTextureView   *cubeViews[BD_CUBES];
+  GPUTexture       *arrays[BD_ARRAYS];
+  GPUTextureView   *arrayViews[BD_ARRAYS];
   GPUSampler       *samplers[BD_SAMPLERS];
   GPUBuffer        *counters[BD_TEXTURES];
   GPUBuffer        *out;
@@ -182,6 +186,40 @@ bd_resources(BDTest *t) {
       return result;
   }
 
+  /* array i's layer l at level m: bd_color(i + BD_ARRAYS * l, m) */
+  textureInfo.width         = BD_SIZE;
+  textureInfo.height        = BD_SIZE;
+  textureInfo.depthOrLayers = BD_LAYERS;
+  textureInfo.mipLevelCount = BD_MIPS;
+  viewInfo.viewType         = GPU_TEXTURE_VIEW_2D_ARRAY;
+  viewInfo.mipLevelCount    = BD_MIPS;
+  viewInfo.arrayLayerCount  = BD_LAYERS;
+  region.layerCount         = BD_LAYERS;
+
+  for (i = 0u; i < BD_ARRAYS; i++) {
+    if ((result = GPUCreateTexture(t->device, &textureInfo, &t->arrays[i])) != GPU_OK)
+      return result;
+
+    for (m = 0u; m < BD_MIPS; m++) {
+      n = BD_SIZE >> m;
+
+      for (k = 0u; k < BD_LAYERS * n * n; k++)
+        texels[k] = bd_color(i + BD_ARRAYS * (k / (n * n)), m);
+
+      region.width        = n;
+      region.height       = n;
+      region.mipLevel     = m;
+      region.bytesPerRow  = n * 4u;
+      region.rowsPerImage = n;
+
+      if ((result = GPUQueueWriteTexture(t->queue, t->arrays[i], &region, texels, BD_LAYERS * n * n * 4u)) != GPU_OK)
+        return result;
+    }
+
+    if ((result = GPUCreateTextureView(t->arrays[i], &viewInfo, &t->arrayViews[i])) != GPU_OK)
+      return result;
+  }
+
   samplerInfo.chain.sType      = GPU_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
   samplerInfo.chain.structSize = sizeof(samplerInfo);
   samplerInfo.desc.minFilter   = GPU_FILTER_NEAREST;
@@ -241,6 +279,13 @@ bd_resources(BDTest *t) {
     entries[n].arrayIndex  = i;
     entries[n].bindingType = GPU_BINDING_SAMPLED_TEXTURE;
     entries[n].textureView = t->cubeViews[i];
+  }
+
+  for (i = 0u; i < BD_ARRAYS; i++, n++) {
+    entries[n].binding     = 11u;
+    entries[n].arrayIndex  = i;
+    entries[n].bindingType = GPU_BINDING_SAMPLED_TEXTURE;
+    entries[n].textureView = t->arrayViews[i];
   }
 
   groupInfo.chain.sType      = GPU_STRUCTURE_TYPE_BIND_GROUP_CREATE_INFO;
@@ -561,6 +606,7 @@ main(int argc, char **argv) {
   bd_compute(&t);
   bd_render(&t, "bounded_fs", BD_TEXTURES);
   bd_render(&t, "bounded_cube_fs", BD_CUBES);
+  bd_render(&t, "bounded_layers_fs", BD_ARRAYS * BD_LAYERS);
 
 cleanup:
   printf("bounded descriptors on %s (%s): %s\n", t.backend, mode ? mode : "the device's", t.failures ? "fail" : "pass");
@@ -570,6 +616,10 @@ cleanup:
     GPUDestroyBuffer(t.counters[i]);
     GPUDestroyTextureView(t.views[i]);
     GPUDestroyTexture(t.textures[i]);
+  }
+  for (i = 0u; i < BD_ARRAYS; i++) {
+    GPUDestroyTextureView(t.arrayViews[i]);
+    GPUDestroyTexture(t.arrays[i]);
   }
   for (i = 0u; i < BD_CUBES; i++) {
     GPUDestroyTextureView(t.cubeViews[i]);

@@ -60,3 +60,13 @@ frag bounded_cube_fs(p: float4 #position,
   let dir = p.y < 4.0 ? float3(1.0, (p.y - 2.0) * 0.25, a) : float3(a, (p.y - 6.0) * 0.25, -1.0)
   return cubes[index].sample(samplers[0], dir)
 }
+
+/* layers of arrays: column x reads array x & 1 at layer x >> 1 & 1, the
+ * array changing inside a quad; the coordinate's first lanes give each pixel
+ * mip 2, the layer apart */
+frag bounded_layers_fs(p: float4 #position,
+                       samplers: [sampler; 2] #sampler(3) #group(0),
+                       layers: [texture2d_array<float>; 2] #texture(11) #group(0)) -> float4 {
+  let column = uint(p.x)
+  return layers[nonuniform(column & 1u)].sample(samplers[0], float3(p.xy * 0.5, float(column >> 1u & 1u)))
+}
