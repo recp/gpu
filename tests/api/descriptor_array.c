@@ -899,13 +899,77 @@ gpu_test_bindless_descriptor_array(GPUDevice  *device,
   return gpu_testDescriptorArray(device, bytecodePath, true);
 }
 
+/* without descriptor indexing the library loads: its entries indexing an
+ * array by a varying index are refused at their pipelines, the others run */
+static bool
+gpu_descriptorIndexingRefused(GPUDevice *device, const void *bytecode, uint64_t bytecodeSize) {
+  GPUComputePipelineCreateInfo computeInfo = {0};
+  GPURenderPipelineCreateInfo  renderInfo  = {0};
+  GPUColorTargetState          colorTarget = {0};
+  GPUShaderLibrary            *library     = NULL;
+  GPUShaderLayout             *layout      = NULL;
+  GPUComputePipeline          *compute     = NULL;
+  GPURenderPipeline           *bindless    = NULL;
+  GPURenderPipeline           *plain       = NULL;
+  GPUResult                    computeResult, bindlessResult, plainResult;
+  bool                         ok;
+
+  if (GPUCreateShaderLibraryFromUSL(device, bytecode, bytecodeSize, &library) != GPU_OK || !library
+      || GPUCreateShaderLayout(device, library, &layout) != GPU_OK || !layout) {
+    fprintf(stderr, "descriptor indexing: library without the feature didn't load\n");
+    GPUDestroyShaderLibrary(library);
+    return false;
+  }
+
+  computeInfo.chain.sType      = GPU_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+  computeInfo.chain.structSize = sizeof(computeInfo);
+  computeInfo.layout           = layout->pipelineLayout;
+  computeInfo.library          = library;
+  computeInfo.entryPoint       = "descriptor_array_cs";
+  computeResult                = GPUCreateComputePipeline(device, &computeInfo, &compute);
+
+  colorTarget.format                 = GPU_FORMAT_RGBA8_UNORM;
+  colorTarget.blend.writeMask        = GPU_COLOR_WRITE_ALL;
+  renderInfo.chain.sType             = GPU_STRUCTURE_TYPE_RENDER_PIPELINE_CREATE_INFO;
+  renderInfo.chain.structSize        = sizeof(renderInfo);
+  renderInfo.layout                  = layout->pipelineLayout;
+  renderInfo.library                 = library;
+  renderInfo.vertexEntry             = "descriptor_array_vs";
+  renderInfo.fragmentEntry           = "descriptor_array_bindless_fs";
+  renderInfo.colorTargetCount        = 1u;
+  renderInfo.pColorTargets           = &colorTarget;
+  renderInfo.primitiveTopology       = GPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  renderInfo.cullMode                = GPU_CULL_MODE_NONE;
+  renderInfo.frontFace               = GPU_FRONT_FACE_CCW;
+  renderInfo.multisample.sampleCount = 1u;
+  renderInfo.multisample.sampleMask  = 0xffffffffu;
+  bindlessResult                     = GPUCreateRenderPipeline(device, &renderInfo, &bindless);
+  renderInfo.fragmentEntry           = "descriptor_array_plain_fs";
+  plainResult                        = GPUCreateRenderPipeline(device, &renderInfo, &plain);
+
+  ok = computeResult == GPU_ERROR_UNSUPPORTED && !compute
+       && bindlessResult == GPU_ERROR_UNSUPPORTED && !bindless
+       && plainResult == GPU_OK && plain;
+
+  if (!ok) {
+    fprintf(stderr, "descriptor indexing without the feature: compute %d, bindless %d, plain %d\n",
+            (int)computeResult, (int)bindlessResult, (int)plainResult);
+  }
+
+  GPUDestroyRenderPipeline(plain);
+  GPUDestroyRenderPipeline(bindless);
+  GPUDestroyComputePipeline(compute);
+  GPUDestroyShaderLayout(layout);
+  GPUDestroyShaderLibrary(library);
+  return ok;
+}
+
 int
 gpu_test_descriptor_indexing(GPUAdapter *adapter, const char *bytecodePath) {
   GPUFeature          feature = GPU_FEATURE_DESCRIPTOR_INDEXING;
 
   GPUDeviceCreateInfo deviceInfo      = {0};
   GPUDevice          *disabledDevice  = NULL;
-  GPUShaderLibrary   *disabledLibrary = NULL;
   GPUDevice          *device          = NULL;
   void               *bytecode        = NULL;
   uint64_t            bytecodeSize    = 0u;
@@ -927,11 +991,7 @@ gpu_test_descriptor_indexing(GPUAdapter *adapter, const char *bytecodePath) {
 
   if (gpu_test_create_device(adapter, &deviceInfo, &disabledDevice) != GPU_OK
       || !disabledDevice || GPUIsFeatureEnabled(disabledDevice, feature)
-      || GPUCreateShaderLibraryFromUSL(disabledDevice,
-                                       bytecode,
-                                       bytecodeSize,
-                                       &disabledLibrary) != GPU_ERROR_UNSUPPORTED
-      || disabledLibrary) {
+      || !gpu_descriptorIndexingRefused(disabledDevice, bytecode, bytecodeSize)) {
     fprintf(stderr,
             "descriptor indexing was accepted without feature enablement\n");
     goto cleanup;
@@ -952,7 +1012,6 @@ gpu_test_descriptor_indexing(GPUAdapter *adapter, const char *bytecodePath) {
   ok = gpu_testDescriptorArray(device, bytecodePath, false);
 
 cleanup:
-  GPUDestroyShaderLibrary(disabledLibrary);
   GPUDestroyDevice(disabledDevice);
   GPUDestroyDevice(device);
   free(bytecode);

@@ -26,6 +26,11 @@ frag descriptor_array_fs(input: DescriptorArrayInput #stage_in,
        + extra.sample(samplers[1], input.uv)
 }
 
+/* no array: runs where descriptor indexing is off, beside the entries refused */
+frag descriptor_array_plain_fs() -> float4 {
+  return float4(0.0, 1.0, 0.0, 1.0)
+}
+
 kern(1, 1, 1) descriptor_array_cs(
   textures: [texture2d<float>; 2] #texture(0) #group(1),
   samplers: [sampler; 2] #sampler(3) #group(1),

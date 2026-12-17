@@ -137,7 +137,7 @@ struct GPUShaderLibrary {
   uint64_t                        _payloadHash; /* USL's, as GPU_USL_LOG printed it; 0 unknown */
   uint64_t                        _payloadSize; /* the backend code it was made from */
   uint64_t                        _uid;         /* the pipeline cache's key (api/uid_internal.h) */
-  uint64_t                        _refused;     /* entries the target can't run, as shaderEntryBit's bits */
+  uint64_t                        _refused;     /* entries the target or device can't run, as shaderEntryBit's bits */
   void                           *_shaderLayout; /* GPUCreateShaderLayout's, shared (descr/descriptor.c) */
   struct GPUShaderLibrary        *_plain;        /* texel reads: the module with buffer reads, for a layout without views */
   uint32_t                        _constantCount;

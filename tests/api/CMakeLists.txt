@@ -784,6 +784,55 @@ if(GPU_BUILD_DX12 AND WIN32)
     SKIP_RETURN_CODE 77 LABELS "tile;imageblock;fragment;dx12" TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 
+# a library whose entries need device features loads where the device lacks
+# them: its ordinary entries run, and only the pipelines of the others are
+# refused (src/api/library.c, shaderEntriesUnsupported)
+
+set(GPU_USL_FIXTURE_TARGET_CAPS imageblock,tile_shader,subgroup,subgroup_matrix,shader_f16)
+gpu_add_usl_fixtures(GPU_ENTRY_REFUSAL_FIXTURE metal api-entry-refusal
+  "${CMAKE_CURRENT_SOURCE_DIR}/entry_refusal.usl")
+unset(GPU_USL_FIXTURE_TARGET_CAPS)
+
+add_executable(gpu-entry-refusal-test entry_refusal.c runner.c ${GPU_ENTRY_REFUSAL_FIXTURE})
+
+set_target_properties(gpu-entry-refusal-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-entry-refusal-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-entry-refusal-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-entry-refusal-test PRIVATE gpu)
+
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  foreach(mode classic metal4)
+    add_test(NAME entry-refusal-metal-${mode} COMMAND gpu-entry-refusal-test metal ${GPU_ENTRY_REFUSAL_FIXTURE})
+    set_tests_properties(entry-refusal-metal-${mode} PROPERTIES
+      ENVIRONMENT "GPU_METAL_MODE=${mode};MTL_DEBUG_LAYER=1"
+      SKIP_RETURN_CODE 77 LABELS "library;metal" TIMEOUT 60 RUN_SERIAL TRUE)
+  endforeach()
+endif()
+
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  add_test(NAME entry-refusal-vulkan COMMAND gpu-entry-refusal-test vulkan ${GPU_ENTRY_REFUSAL_FIXTURE})
+  set_tests_properties(entry-refusal-vulkan PROPERTIES
+    ENVIRONMENT "${gpu_tile_kernels_env}"
+    SKIP_RETURN_CODE 77 LABELS "library;vulkan" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  add_test(NAME entry-refusal-webgpu COMMAND gpu-entry-refusal-test webgpu ${GPU_ENTRY_REFUSAL_FIXTURE})
+  set_tests_properties(entry-refusal-webgpu PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "library;webgpu" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+
+if(GPU_BUILD_DX12 AND WIN32)
+  add_test(NAME entry-refusal-dx12 COMMAND gpu-entry-refusal-test dx12 ${GPU_ENTRY_REFUSAL_FIXTURE})
+  set_tests_properties(entry-refusal-dx12 PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "library;dx12" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+
 # a kernel that never ends doesn't take its queue's waits with it, once the
 # system gives up on the work stalled behind it. Metal does in seconds; on
 # MoltenVK nothing ever gives up, and real drivers reset the GPU for it, which

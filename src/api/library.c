@@ -637,140 +637,121 @@ subgroupMatrixPropertyMatches(const GPUSubgroupMatrixPropertiesEXT      *propert
   }
 }
 
+/* subgroup matrices: the entries whose shapes and types the device has no
+ * property for, or all that use them where the feature isn't enabled */
 static int
-subgroupMatrixRequirementsEnabled(const GPUDevice     *device,
-                                  const USRuntimeInfo *runtimeInfo) {
-  GPUSubgroupMatrixPropertiesEXT *properties;
-  size_t                          propertyBytes;
-  GPUResult                       result;
-  uint32_t                        propertyCount;
-  int                             enabled;
-  uint32_t                        i;
-  int                             matched;
-  uint32_t                        j;
+subgroupMatrixEntriesUnsupported(const GPUDevice     *device,
+                                 const USRuntimeInfo *runtimeInfo,
+                                 uint64_t             refused,
+                                 uint64_t            *outUnsupported) {
+  const USLRuntimeSubgroupMatrixRequirement *requirement;
+  GPUSubgroupMatrixPropertiesEXT            *properties;
+  size_t                                     propertyBytes;
+  uint64_t                                   used;
+  uint32_t                                   propertyCount;
+  uint32_t                                   i;
+  uint32_t                                   j;
 
-  if (!runtimeInfo || runtimeInfo->subgroup_matrix_requirement_count == 0u) {
+  properties = NULL;
+  used       = 0u;
+
+  if (runtimeInfo->subgroup_matrix_requirement_count == 0u)
     return 1;
+
+  if (runtimeInfo->subgroup_matrix_requirement_count > USL_RUNTIME_MAX_SUBGROUP_MATRIX_REQUIREMENTS
+      || !runtimeInfo->subgroup_matrix_requirements)
+    return 0;
+
+  for (i = 0u; i < runtimeInfo->subgroup_matrix_requirement_count; i++) {
+    requirement = &runtimeInfo->subgroup_matrix_requirements[i];
+
+    if (requirement->entry_index >= runtimeInfo->entry_point_count)
+      return 0;
+
+    used |= UINT64_C(1) << requirement->entry_index;
   }
 
-  if (!device || !device->adapter
-      || !GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUP_MATRIX)
-      || runtimeInfo->subgroup_matrix_requirement_count >
-        USL_RUNTIME_MAX_SUBGROUP_MATRIX_REQUIREMENTS
-      || !runtimeInfo->subgroup_matrix_requirements) {
-    return 0;
-  }
+  if (!(used &= ~refused))
+    return 1;
 
   propertyCount = 0u;
 
-  if (GPUGetSubgroupMatrixPropertiesEXT(device->adapter,
-                                        &propertyCount,
-                                        NULL) != GPU_OK
-      || propertyCount == 0u
-      || SIZE_MAX / propertyCount < sizeof(*properties)) {
-    return 0;
+  if (device->adapter && GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUP_MATRIX)
+      && GPUGetSubgroupMatrixPropertiesEXT(device->adapter, &propertyCount, NULL) == GPU_OK
+      && propertyCount != 0u && SIZE_MAX / propertyCount >= sizeof(*properties)) {
+    propertyBytes = (size_t)propertyCount * sizeof(*properties);
+
+    if (!(properties = malloc(propertyBytes)))
+      return 0;
+
+    if (GPUGetSubgroupMatrixPropertiesEXT(device->adapter, &propertyCount, properties) != GPU_OK)
+      propertyCount = 0u;
+  } else {
+    propertyCount = 0u;
   }
 
-  propertyBytes = (size_t)propertyCount * sizeof(*properties);
+  for (i = 0u; i < runtimeInfo->subgroup_matrix_requirement_count; i++) {
+    requirement = &runtimeInfo->subgroup_matrix_requirements[i];
 
-  if (!(properties = malloc(propertyBytes))) {
-    return 0;
-  }
-
-  result = GPUGetSubgroupMatrixPropertiesEXT(device->adapter,
-                                             &propertyCount,
-                                             properties);
-
-  if (result != GPU_OK) {
-    free(properties);
-    return 0;
-  }
-
-  enabled = 1;
-
-  for (i = 0u;
-       enabled && i < runtimeInfo->subgroup_matrix_requirement_count;
-       i++) {
-    matched = 0;
+    if (!(used & (UINT64_C(1) << requirement->entry_index)))
+      continue;
 
     for (j = 0u; j < propertyCount; j++) {
-      if (subgroupMatrixPropertyMatches(&properties[j],
-                                        &runtimeInfo->subgroup_matrix_requirements[i])) {
-        matched = 1;
+      if (subgroupMatrixPropertyMatches(&properties[j], requirement))
         break;
-      }
     }
 
-    enabled = matched;
+    if (j == propertyCount)
+      *outUnsupported |= UINT64_C(1) << requirement->entry_index;
   }
 
   free(properties);
 
-  return enabled;
-}
-
-static int
-subgroupRequirementsEnabled(const GPUDevice     *device,
-                            const USRuntimeInfo *runtimeInfo) {
-  GPUApi                     *api;
-  const USLRuntimeEntryPoint *entry;
-
-  GPUBackendSubgroupOperationFlags operations;
-  GPUShaderStageFlags              stage;
-
-  if (!device || !runtimeInfo || !(api = deviceApi(device))) {
-    return 0;
-  }
-
-  for (uint32_t i = 0u; i < runtimeInfo->entry_point_count; i++) {
-    entry = &runtimeInfo->entry_points[i];
-
-    if (entry->subgroup_operation_flags ==
-        USL_RUNTIME_SUBGROUP_OPERATION_NONE) {
-      continue;
-    }
-
-    if (!api->device.supportsSubgroupOperations
-        || !shaderVisibilityFromUSLStage(entry->stage, &stage)
-        || !subgroupOperationsFromUSL(entry->subgroup_operation_flags,
-                                      &operations)
-        || !api->device.supportsSubgroupOperations(device->adapter,
-                                                   stage,
-                                                   operations)) {
-      return 0;
-    }
-  }
-
   return 1;
 }
 
+/*
+ * the entries a device can't run for a feature the USL target can't tell:
+ * descriptor indexing it hasn't enabled, subgroup operations its stage lacks,
+ * subgroup matrix shapes it has no property for, tile kernels without tile
+ * shaders. their bits (shaderEntryBit's) are refused as the target's are
+ * (uslRunnableEntries); the library's other entries run. entries already
+ * refused aren't looked at; 0 for a reflection that can't be read
+ */
 static int
-shaderRequirementsEnabled(const GPUDevice     *device,
-                          const USRuntimeInfo *runtimeInfo) {
+shaderEntriesUnsupported(const GPUDevice     *device,
+                         const USRuntimeInfo *runtimeInfo,
+                         uint64_t             refused,
+                         uint64_t            *outUnsupported) {
   const USLRuntimeCapabilityRequirement *requirement;
   const USLRuntimeCapabilityRequirement *previousRequirement;
+  const USLRuntimeEntryPoint            *entry;
+  GPUApi                                *api;
+  GPUBackendSubgroupOperationFlags       operations;
+  GPUShaderStageFlags                    stage;
+  uint64_t                               bit;
   uint32_t                               flags;
-  uint32_t                              i;
-  uint32_t                              j;
+  uint32_t                               i;
+  uint32_t                               j;
   bool                                   descriptorIndexingEnabled;
+  bool                                   tileShadersEnabled;
   bool                                   groupRequiresIndexing;
   bool                                   clauseRequiresIndexing;
+  bool                                   unsupported;
+
+  *outUnsupported = 0u;
 
   flags = USL_BYTECODE_RUNTIME_INFO_FLAG_ENTRY_OVERFLOW
           | USL_BYTECODE_RUNTIME_INFO_FLAG_CAPABILITY_REQUIREMENT_OVERFLOW
           | USL_BYTECODE_RUNTIME_INFO_FLAG_SUBGROUP_MATRIX_REQUIREMENT_OVERFLOW;
 
-  if (!device || !uslRuntimeInfoIsUsable(runtimeInfo)
+  if (!device || !(api = deviceApi(device)) || !uslRuntimeInfoIsUsable(runtimeInfo)
       || (runtimeInfo->flags & flags) != 0u
       || runtimeInfo->entry_point_count > USL_RUNTIME_MAX_ENTRY_POINTS
       || runtimeInfo->capability_requirement_count >
         USL_RUNTIME_MAX_CAPABILITY_REQUIREMENTS) {
     return 0;
   }
-
-  previousRequirement       = NULL;
-  descriptorIndexingEnabled = GPUIsFeatureEnabled(device, GPU_FEATURE_DESCRIPTOR_INDEXING);
-  groupRequiresIndexing     = false;
 
   for (i = 0u; i < runtimeInfo->capability_requirement_count; i++) {
     requirement = &runtimeInfo->capability_requirements[i];
@@ -781,44 +762,69 @@ shaderRequirementsEnabled(const GPUDevice     *device,
           USL_RUNTIME_MAX_CAPABILITY_REQUIREMENT_ATOMS) {
       return 0;
     }
+  }
 
-    if (descriptorIndexingEnabled) {
+  descriptorIndexingEnabled = GPUIsFeatureEnabled(device, GPU_FEATURE_DESCRIPTOR_INDEXING);
+  tileShadersEnabled        = GPUIsFeatureEnabled(device, GPU_FEATURE_TILE_SHADERS);
+
+  for (i = 0u; i < runtimeInfo->entry_point_count; i++) {
+    entry = &runtimeInfo->entry_points[i];
+    bit   = UINT64_C(1) << i;
+
+    if (refused & bit)
       continue;
-    }
+
+    if (entry->capability_requirement_start > runtimeInfo->capability_requirement_count
+        || entry->capability_requirement_count
+             > runtimeInfo->capability_requirement_count - entry->capability_requirement_start)
+      return 0;
+
+    unsupported = (entry->execution_flags & GPUShaderEntryExecutionTileBit) && !tileShadersEnabled;
 
     /* reflected groups are conjunctive; their consecutive clauses are alternatives. */
 
-    if (!previousRequirement
-        || requirement->function_index != previousRequirement->function_index
-        || requirement->stage != previousRequirement->stage
-        || requirement->group_index != previousRequirement->group_index) {
-      if (groupRequiresIndexing) {
-        return 0;
+    previousRequirement   = NULL;
+    groupRequiresIndexing = false;
+
+    for (j = 0u; !unsupported && !descriptorIndexingEnabled && j < entry->capability_requirement_count; j++) {
+      requirement = &runtimeInfo->capability_requirements[entry->capability_requirement_start + j];
+
+      if (!previousRequirement
+          || requirement->function_index != previousRequirement->function_index
+          || requirement->stage != previousRequirement->stage
+          || requirement->group_index != previousRequirement->group_index) {
+        unsupported           = groupRequiresIndexing;
+        groupRequiresIndexing = true;
       }
 
-      groupRequiresIndexing = true;
-    }
+      clauseRequiresIndexing = false;
 
-    clauseRequiresIndexing = false;
-
-    for (j = 0u; j < requirement->atom_count; j++) {
-      if (requirement->atoms[j].family == USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE
-          && requirement->atoms[j].id == USL_SEMANTIC_FEATURE_ID_DESCRIPTOR_INDEXING) {
-        clauseRequiresIndexing = true;
-        break;
+      for (uint32_t k = 0u; k < requirement->atom_count; k++) {
+        if (requirement->atoms[k].family == USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE
+            && requirement->atoms[k].id == USL_SEMANTIC_FEATURE_ID_DESCRIPTOR_INDEXING) {
+          clauseRequiresIndexing = true;
+          break;
+        }
       }
+
+      groupRequiresIndexing = groupRequiresIndexing && clauseRequiresIndexing;
+      previousRequirement   = requirement;
     }
 
-    groupRequiresIndexing = groupRequiresIndexing && clauseRequiresIndexing;
-    previousRequirement  = requirement;
+    unsupported = unsupported || groupRequiresIndexing;
+
+    if (!unsupported && entry->subgroup_operation_flags != USL_RUNTIME_SUBGROUP_OPERATION_NONE) {
+      unsupported = !api->device.supportsSubgroupOperations
+                    || !shaderVisibilityFromUSLStage(entry->stage, &stage)
+                    || !subgroupOperationsFromUSL(entry->subgroup_operation_flags, &operations)
+                    || !api->device.supportsSubgroupOperations(device->adapter, stage, operations);
+    }
+
+    if (unsupported)
+      *outUnsupported |= bit;
   }
 
-  if (groupRequiresIndexing) {
-    return 0;
-  }
-
-  return subgroupRequirementsEnabled(device, runtimeInfo)
-         && subgroupMatrixRequirementsEnabled(device, runtimeInfo);
+  return subgroupMatrixEntriesUnsupported(device, runtimeInfo, refused | *outUnsupported, outUnsupported);
 }
 
 static int
@@ -2015,7 +2021,9 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
                 || (backend == GPU_BACKEND_METAL
                     && (textEntry->workgroup_size[0] || textEntry->workgroup_size[1]
                         || textEntry->workgroup_size[2]))
-                || !GPUIsFeatureEnabled(library->_device, GPU_FEATURE_TILE_SHADERS)))) {
+                /* without tile shaders, refused (shaderEntriesUnsupported) */
+                || (!GPUIsFeatureEnabled(library->_device, GPU_FEATURE_TILE_SHADERS)
+                    && !(library->_refused & (UINT64_C(1) << textEntryIndex)))))) {
       return 0;
     }
 
@@ -3701,7 +3709,9 @@ createShaderLibraryFromUSLImpl(GPUDevice               *device,
   char                        tileAtom[USL_CAPABILITY_ATOM_TEXT_MAX];
   const char                 *runnable[USL_RUNTIME_MAX_ENTRY_POINTS];
   uint64_t                    refused;
+  uint64_t                    unsupported;
   uint32_t                    runnableCount;
+  uint32_t                    entryIndex;
   bool                        reflected;
   bool                        targetSupported;
 
@@ -3720,6 +3730,7 @@ createShaderLibraryFromUSLImpl(GPUDevice               *device,
   tileGroup       = UINT32_MAX;
   refused         = 0u;
   runnableCount   = 0u;
+  bootstrapIndex  = 0u;
   reflected       = false;
   targetSupported = true;
 
@@ -3817,6 +3828,7 @@ compile:
 
   /* dxil: the first entry, as its bootstrap; the others compile from the
    * source the library keeps */
+entries:
   if (tile) {
     compileInput.entry_point_names = tile->entries;
     compileInput.entry_point_count = target.backend == USL_BACKEND_DXIL ? 1u : tile->entryCount;
@@ -3829,7 +3841,8 @@ compile:
       goto cleanup;
     }
 
-    reflected = true;
+    reflected      = true;
+    bootstrapEntry = NULL;
 
     for (bootstrapIndex = 0u;
          bootstrapIndex < bootstrapReflection.runtime.entry_point_count;
@@ -3867,7 +3880,7 @@ compile:
 
   /* a module the target can't run whole: the entries it can, by name; a
    * failure after that is the backend's */
-  if (compileResult != USLOk && !tile && target.backend != USL_BACKEND_DXIL
+  if (compileResult != USLOk && !tile && target.backend != USL_BACKEND_DXIL && !compileInput.entry_point_count
       && !(targetSupported = us_supports_target(bytecodeData, (size_t)bytecodeSize, &target))
       && uslRunnableEntries(bytecodeData, (size_t)bytecodeSize, &target, &bootstrapReflection, &reflected,
                             runnable, &runnableCount, &refused) == GPU_OK
@@ -3971,10 +3984,57 @@ compile:
     goto cleanup;
   }
 
-  if (!shaderRequirementsEnabled(device,
-                                 &compileOutput.reflection.runtime)) {
-    rc = GPU_ERROR_UNSUPPORTED;
-    goto cleanup;
+  /* entries the device can't run for a feature (shaderEntriesUnsupported):
+   * refused as the target's are, and compiled again without them so none of
+   * their code reaches the driver; dxil again only when its bootstrap is one.
+   * a tile variant's entries passed at their pipeline */
+  if (!tile) {
+    if (!shaderEntriesUnsupported(device, &compileOutput.reflection.runtime, refused, &unsupported)) {
+      rc = GPU_ERROR_UNSUPPORTED;
+      goto cleanup;
+    }
+
+    if (unsupported) {
+      refused |= unsupported;
+
+      if (!reflected
+          && us_reflect(bytecodeData, (size_t)bytecodeSize, &bootstrapReflection) != USLOk) {
+        rc = GPU_ERROR_BACKEND_FAILURE;
+        goto cleanup;
+      }
+
+      reflected = true;
+
+      if (getenv("GPU_USL_LOG")) {
+        fputs("GPU: USL entries the device can't run, refused at their pipelines:", stderr);
+        for (entryIndex = 0u; entryIndex < bootstrapReflection.runtime.entry_point_count; entryIndex++) {
+          if (unsupported & (UINT64_C(1) << entryIndex))
+            fprintf(stderr, "%s %s", unsupported & ((UINT64_C(1) << entryIndex) - 1u) ? "," : "",
+                    bootstrapReflection.runtime.entry_points[entryIndex].name);
+        }
+        fputc('\n', stderr);
+      }
+
+      if (target.backend != USL_BACKEND_DXIL || (unsupported & (UINT64_C(1) << bootstrapIndex))) {
+        for (entryIndex = runnableCount = 0u; entryIndex < bootstrapReflection.runtime.entry_point_count;
+             entryIndex++) {
+          if (!(refused & (UINT64_C(1) << entryIndex)))
+            runnable[runnableCount++] = bootstrapReflection.runtime.entry_points[entryIndex].name;
+        }
+
+        if (!runnableCount) {
+          rc = GPU_ERROR_UNSUPPORTED;
+          goto cleanup;
+        }
+
+        us_free_compile_output(&compileOutput);
+        memset(&compileOutput, 0, sizeof(compileOutput));
+        compileInput.entry_point_names = runnable;
+        compileInput.entry_point_count = runnableCount;
+        targetSupported                = true;
+        goto entries;
+      }
+    }
   }
 
   if (target.backend == USL_BACKEND_SPIRV) {

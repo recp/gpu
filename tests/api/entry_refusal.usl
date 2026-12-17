@@ -1,0 +1,62 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* one library: ordinary entries beside ones that need a device feature
+ * (halves, subgroups, subgroups in a vertex, subgroup matrices, a tile
+ * kernel). a device without one loads the library, runs the ordinary
+ * entries and refuses only the others' pipelines */
+
+struct RefusalBlock {
+  value: float4 #raster_order(0)
+}
+
+kern(64, 1, 1) refusal_plain(out: &mut [uint] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = gid * 3u + 1u
+}
+
+vert refusal_vs(id: uint #vertex_id) -> float4 {
+  return float4(float(id & 1u), float(id >> 1u), 0.0, 1.0)
+}
+
+frag refusal_fs() -> float4 {
+  return float4(1.0)
+}
+
+@require(shader_f16)
+kern(64, 1, 1) refusal_f16(out: &mut [uint] #buffer(0) #group(0), gid: uint #global_id) {
+  let value: half = half(gid & 15u) * half(0.5)
+  out[gid as usize] = uint(value)
+}
+
+kern(64, 1, 1) refusal_subgroup(out: &mut [uint] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = simd_shuffle_xor(gid, 1u)
+}
+
+/* subgroups in a vertex: some devices have them in fragments and kernels only */
+vert refusal_subgroup_vs(id: uint #vertex_id) -> float4 {
+  let lane = simd_shuffle_xor(id, 1u)
+  return float4(float(lane & 1u), float(id >> 1u), 0.0, 1.0)
+}
+
+kern(32, 1, 1) refusal_matrix(inout out: [float] #buffer(0) #group(0)) {
+  let c = subgroup_matrix_fill<float, 8, 8, accumulator>(1.0)
+  subgroup_matrix_store<row_major>(c, out, 0, 8)
+}
+
+@tile
+kern refusal_tile(block: imageblock<RefusalBlock>, local: uint3 #local_id) {
+  let value = block.read(ushort2(local.x, local.y))
+}

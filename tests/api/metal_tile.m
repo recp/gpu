@@ -1117,7 +1117,9 @@ main(int argc, const char *argv[]) {
     GPUDevice         *device = NULL, *disabled = NULL;
     GPUShaderLibrary  *libraries[4] = {NULL}, *disabledLibrary = NULL;
     GPUShaderLibrary  *rejectedLibrary = NULL;
-    GPUTilePipeline   *rejected = NULL;
+    GPUShaderLayout   *rejectedLayout = NULL;
+    GPURenderPipeline *rejectedDraw = NULL;
+    GPUTilePipeline   *rejected = NULL, *rejectedBlock = NULL;
     NSData            *data[4];
     const char        *mode;
     uint32_t           i, featureCount = 3u;
@@ -1147,10 +1149,17 @@ main(int argc, const char *argv[]) {
         || rejected)
       goto cleanup;
 
-    if (GPUCreateShaderLibraryFromUSL(disabled, [data[1] bytes], [data[1] length],
-                                      &rejectedLibrary) != GPU_ERROR_UNSUPPORTED
-        || rejectedLibrary)
+    /* without imageblocks the library loads; its imageblock fragments are
+     * refused at their pipelines */
+    if (GPUCreateShaderLibraryFromUSL(disabled, [data[1] bytes], [data[1] length], &rejectedLibrary) != GPU_OK
+        || GPUCreateShaderLayout(disabled, rejectedLibrary, &rejectedLayout) != GPU_OK
+        || create_draw(disabled, rejectedLibrary, rejectedLayout, true, 1u, &rejectedDraw) != GPU_ERROR_UNSUPPORTED
+        || rejectedDraw
+        || create_tile(disabled, rejectedLibrary, "block_init_fs", true, 1u, &rejectedBlock) != GPU_ERROR_UNSUPPORTED
+        || rejectedBlock) {
+      fprintf(stderr, "imageblock entries accepted without the feature\n");
       goto cleanup;
+    }
 
     if (GPUIsFeatureSupported(adapter, GPU_FEATURE_DESCRIPTOR_INDEXING))
       featureCount = 4u;
@@ -1192,6 +1201,9 @@ main(int argc, const char *argv[]) {
 
 cleanup:
     GPUDestroyTilePipeline(rejected);
+    GPUDestroyTilePipeline(rejectedBlock);
+    GPUDestroyRenderPipeline(rejectedDraw);
+    GPUDestroyShaderLayout(rejectedLayout);
     GPUDestroyShaderLibrary(rejectedLibrary);
     GPUDestroyShaderLibrary(disabledLibrary);
     GPUDestroyDevice(disabled);

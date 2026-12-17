@@ -456,12 +456,32 @@ main(int argc, const char *argv[]) {
         || GPUIsFeatureEnabled(disabled, feature))
       goto cleanup;
 
+    /* without framebuffer fetch the library loads; its fetching fragments
+     * are refused at their pipelines, the others are made */
     result = GPUCreateShaderLibraryFromUSL(disabled, [data bytes], [data length], &rejected);
-    if (result != GPU_ERROR_UNSUPPORTED || rejected) {
+    if (result != GPU_OK || GPUCreateShaderLayout(disabled, rejected, &layout) != GPU_OK) {
+      fprintf(stderr, "library without framebuffer fetch failed: %d\n", result);
+      goto cleanup;
+    }
+    result = create_pipeline(disabled, rejected, layout, "fetch_single_fs", GPU_FORMAT_RGBA32_FLOAT, 1u, 1u,
+                             &pipeline);
+    if (result != GPU_ERROR_UNSUPPORTED || pipeline) {
       fprintf(stderr, "disabled framebuffer fetch accepted: %d\n", result);
       goto cleanup;
     }
+    result = create_pipeline(disabled, rejected, layout, "fetch_seed_fs", GPU_FORMAT_RGBA32_FLOAT, 1u, 1u,
+                             &pipeline);
+    if (result != GPU_OK || !pipeline) {
+      fprintf(stderr, "plain fragment beside framebuffer fetch refused: %d\n", result);
+      goto cleanup;
+    }
+    GPUDestroyRenderPipeline(pipeline);
+    GPUDestroyShaderLayout(layout);
+    GPUDestroyShaderLibrary(rejected);
     GPUDestroyDevice(disabled);
+    pipeline = NULL;
+    layout   = NULL;
+    rejected = NULL;
     disabled = NULL;
 
     info.required.pFeatures    = &feature;
