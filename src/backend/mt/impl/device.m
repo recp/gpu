@@ -1148,6 +1148,13 @@ mt_supportsFeature(const GPUAdapter *__restrict adapter, GPUFeature feature) {
       return false;
 #endif
     case GPU_FEATURE_DESCRIPTOR_INDEXING:
+      /* tier 2 indexes arrays by any value; below, USL indexes them by
+       * constants, a branch per element (bounded_descriptor_indexing) */
+      if (@available(macOS 13.0, iOS 16.0, *)) {
+        return true;
+      }
+
+      return false;
     case GPU_FEATURE_BINDLESS:
       device = adapterMT->device;
 
@@ -1359,6 +1366,11 @@ mt_createDevice(GPUAdapter   *__restrict adapter,
   device->_priv   = deviceMT;
   device->inst    = adapter->inst;
   device->adapter = adapter;
+
+  if (@available(macOS 13.0, iOS 16.0, *)) {
+    device->uslBoundedDescriptorIndexing = (enabledFeatureMask & (UINT64_C(1) << GPU_FEATURE_DESCRIPTOR_INDEXING)) != 0u
+                                           && adapterMT->device.argumentBuffersSupport != MTLArgumentBuffersTier2;
+  }
 
   if (@available(macOS 12.0, iOS 15.0, *)) {
     device->uslCubeGradFixup = adapterMT->appleFamily1;

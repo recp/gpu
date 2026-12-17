@@ -1405,6 +1405,14 @@ finalizeDevice(GPUAdapter *adapter,
   /* subgroups the device's own in these stages, one lane wide in the others */
   device->subgroupStages = (enabledFeatureMask & featureBit(GPU_FEATURE_SUBGROUPS)) ? adapterSubgroupStages(adapter) : 0u;
 
+  /* GPU_DESCRIPTOR_INDEXING=bounded: descriptor arrays indexed by constants
+   * alone, as where the device can't index them (tests); bindless arrays have
+   * no bound to branch over */
+  if ((enabledFeatureMask & (featureBit(GPU_FEATURE_DESCRIPTOR_INDEXING) | featureBit(GPU_FEATURE_BINDLESS)))
+        == featureBit(GPU_FEATURE_DESCRIPTOR_INDEXING)
+      && getenv("GPU_DESCRIPTOR_INDEXING") && strcmp(getenv("GPU_DESCRIPTOR_INDEXING"), "bounded") == 0)
+    device->uslBoundedDescriptorIndexing = true;
+
   if ((enabledFeatureMask & (1ull << GPU_FEATURE_VARIABLE_RATE_SHADING)) != 0u
       && GPUGetVRSCapabilitiesEXT(adapter, &device->vrsCapabilities) != GPU_OK) {
     api->device.destroyDevice(device);

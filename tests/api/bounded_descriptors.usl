@@ -1,0 +1,62 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* descriptor arrays indexed per invocation. where the device can't index
+ * them by any value (or GPU_DESCRIPTOR_INDEXING=bounded), USL branches over
+ * their elements, each indexed by a constant there, and a sample's
+ * derivatives are taken before the branches */
+
+@require(descriptor_indexing)
+
+/* each invocation's texture, sampler and counter buffer its own: a mip's
+ * colour read back, an atomic per buffer, its slot in the buffer written */
+kern(64, 1, 1) bounded_arrays_cs(
+  textures: [texture2d<float>; 3] #texture(0) #group(0),
+  samplers: [sampler; 2] #sampler(3) #group(0),
+  inout counters: [buffer_view<uint>; 3] #buffer(5) #group(0),
+  inout out: [uint] #buffer(8) #group(0),
+  gid: uint #global_id) {
+  let index = nonuniform(gid % 3u)
+  let color = textures[index].sample(samplers[nonuniform(gid & 1u)], float2(0.5), level(2.0))
+  let rgba = uint4(color * 255.0 + 0.5)
+  out[gid] = rgba.x | rgba.y << 8u | rgba.z << 16u | rgba.w << 24u
+  let ignored = counters[index].atomic_add(0, 1u)
+  counters[index][1u + gid / 3u] = gid
+}
+
+vert bounded_vs(id: uint #vertex_id) -> float4 {
+  return float4(float(id & 1u) * 4.0 - 1.0, float(id >> 1u & 1u) * 4.0 - 1.0, 0.0, 1.0)
+}
+
+/* the texture changes from pixel to pixel inside a quad: the mip the
+ * derivatives pick (2, four texels a pixel) is the same in each */
+frag bounded_fs(p: float4 #position,
+                textures: [texture2d<float>; 3] #texture(0) #group(0),
+                samplers: [sampler; 2] #sampler(3) #group(0)) -> float4 {
+  let index = nonuniform(uint(p.x) % 3u)
+  return textures[index].sample(samplers[0], p.xy * 0.5)
+}
+
+/* a cube per column, the major axis +x in the top half and -z below (no quad
+ * across them): a face's derivatives give each pixel mip 2 of a 32-texel face */
+frag bounded_cube_fs(p: float4 #position,
+                     samplers: [sampler; 2] #sampler(3) #group(0),
+                     cubes: [texturecube<float>; 2] #texture(9) #group(0)) -> float4 {
+  let index = nonuniform(uint(p.x) & 1u)
+  let a = (p.x - 4.0) * 0.25
+  let dir = p.y < 4.0 ? float3(1.0, (p.y - 2.0) * 0.25, a) : float3(a, (p.y - 6.0) * 0.25, -1.0)
+  return cubes[index].sample(samplers[0], dir)
+}

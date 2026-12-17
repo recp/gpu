@@ -936,6 +936,60 @@ foreach(backend IN LISTS gpu_subgroup_lanes_backends)
   endforeach()
 endforeach()
 
+# descriptor arrays indexed per invocation: by the device, and by branches
+# over the elements where it can't (GPU_DESCRIPTOR_INDEXING=bounded runs
+# them so); every element read back, a fragment's mip with its texture or
+# cube changing inside a quad
+
+set(GPU_USL_FIXTURE_TARGET_CAPS descriptor_indexing)
+gpu_add_usl_fixtures(GPU_BOUNDED_DESCRIPTORS_FIXTURE metal api-bounded-descriptors
+  "${CMAKE_CURRENT_SOURCE_DIR}/bounded_descriptors.usl")
+unset(GPU_USL_FIXTURE_TARGET_CAPS)
+
+add_executable(gpu-bounded-descriptors-test bounded_descriptors.c runner.c ${GPU_BOUNDED_DESCRIPTORS_FIXTURE})
+
+set_target_properties(gpu-bounded-descriptors-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-bounded-descriptors-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-bounded-descriptors-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-bounded-descriptors-test PRIVATE gpu)
+
+# WebGPU refuses fragments sampling by a computed index (WGSL's own rule)
+set(gpu_bounded_descriptor_runs)
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  list(APPEND gpu_bounded_descriptor_runs metal:native metal:bounded)
+endif()
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  list(APPEND gpu_bounded_descriptor_runs vulkan:native vulkan:bounded)
+endif()
+if(GPU_BUILD_DX12 AND WIN32)
+  list(APPEND gpu_bounded_descriptor_runs dx12:native dx12:bounded)
+endif()
+
+foreach(run IN LISTS gpu_bounded_descriptor_runs)
+  string(REPLACE ":" ";" run "${run}")
+  list(GET run 0 backend)
+  list(GET run 1 mode)
+  add_test(NAME bounded-descriptors-${backend}-${mode}
+    COMMAND gpu-bounded-descriptors-test ${backend} ${GPU_BOUNDED_DESCRIPTORS_FIXTURE})
+  set(env)
+  if(mode STREQUAL "bounded")
+    list(APPEND env GPU_DESCRIPTOR_INDEXING=bounded)
+  endif()
+  if(backend STREQUAL "metal")
+    list(APPEND env MTL_DEBUG_LAYER=1)
+  elseif(backend STREQUAL "vulkan")
+    list(APPEND env ${gpu_tile_kernels_env})
+  endif()
+  set_tests_properties(bounded-descriptors-${backend}-${mode} PROPERTIES
+    ENVIRONMENT "${env}"
+    SKIP_RETURN_CODE 77 LABELS "descriptor;${backend}" TIMEOUT 120 RUN_SERIAL TRUE)
+endforeach()
+
 # a kernel that never ends doesn't take its queue's waits with it, once the
 # system gives up on the work stalled behind it. Metal does in seconds; on
 # MoltenVK nothing ever gives up, and real drivers reset the GPU for it, which

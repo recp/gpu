@@ -126,7 +126,8 @@ typedef enum GPUFeature {
   GPU_FEATURE_SUBGROUPS           = 5,
   GPU_FEATURE_SHADER_F16          = 6,
 
-  /* non-uniform indexing of fixed-size resource arrays. */
+  /* non-uniform indexing of fixed-size resource arrays: the device's own, or
+   * branches over the elements where it can't index them. */
   GPU_FEATURE_DESCRIPTOR_INDEXING   = 7,
   GPU_FEATURE_MESH_SHADER           = 8,
   GPU_FEATURE_RAY_QUERY             = 9,

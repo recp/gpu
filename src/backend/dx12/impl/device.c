@@ -1407,7 +1407,9 @@ dx12_supportsFeature(const GPUAdapter *__restrict adapter,
     case GPU_FEATURE_COMPUTE_DERIVATIVES_QUADS:
       return adapterDX12->shaderModel >= D3D_SHADER_MODEL_6_6;
     case GPU_FEATURE_DESCRIPTOR_INDEXING:
-      return adapterDX12->descriptorIndexing;
+      /* without shader model 5.1's indexing, USL indexes arrays by constants,
+       * a branch per element (bounded_descriptor_indexing) */
+      return true;
     case GPU_FEATURE_BINDLESS:
       return adapterDX12->bindless;
     case GPU_FEATURE_MESH_SHADER:
@@ -1552,11 +1554,6 @@ dx12_createDevice(GPUAdapter   *__restrict adapter,
     goto err;
   }
 
-  if ((enabledFeatureMask & (1ull << GPU_FEATURE_DESCRIPTOR_INDEXING)) != 0u
-      && !deviceDX12->descriptorIndexing) {
-    goto err;
-  }
-
   if ((enabledFeatureMask & (1ull << GPU_FEATURE_BINDLESS)) != 0u
       && !deviceDX12->bindless) {
     goto err;
@@ -1647,6 +1644,8 @@ dx12_createDevice(GPUAdapter   *__restrict adapter,
   device->_priv            = deviceDX12;
   device->adapter          = adapter;
   device->uslTargetProfile = deviceDX12->uslTargetProfile;
+  device->uslBoundedDescriptorIndexing = (enabledFeatureMask & (1ull << GPU_FEATURE_DESCRIPTOR_INDEXING)) != 0u
+                                         && !deviceDX12->descriptorIndexing;
   device->uslWide64        = dx12_wide64(deviceDX12->d3dDevice, deviceDX12->dxcAvailable);
   /* GPU_RASTER_ORDER=0: as on a device without rasterizer-ordered views (tests) */
   device->uslRasterOrder   = deviceDX12->rovs && !(getenv("GPU_RASTER_ORDER") && getenv("GPU_RASTER_ORDER")[0] == '0')
