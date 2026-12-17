@@ -322,6 +322,11 @@ computePipelineChecks(GPUDevice                                 *device,
     return result;
   }
 
+  /* an entry the library's target can't run: the library's others still do */
+  if (shaderEntryRefused(info->library, info->entryPoint)) {
+    return GPU_ERROR_UNSUPPORTED;
+  }
+
   /* tile kernels only as emulated tile shading's own (api/tile.c) */
   if (shaderEntryView(info->library, info->entryPoint, &stage, NULL, &executionFlags)
       && (stage != GPU_SHADER_STAGE_COMPUTE_BIT

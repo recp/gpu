@@ -760,6 +760,12 @@ if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
   set_tests_properties(tile-fragments-vulkan PROPERTIES
     ENVIRONMENT "${gpu_tile_kernels_env}"
     SKIP_RETURN_CODE 77 LABELS "tile;imageblock;fragment;vulkan" TIMEOUT 120 RUN_SERIAL TRUE)
+  # without fragment shader interlock: the ordinary entries run, the ordered fragments' pipelines are refused
+  set(gpu_tile_fragments_unordered_env ${gpu_tile_kernels_env} GPU_RASTER_ORDER=0)
+  add_test(NAME tile-fragments-vulkan-unordered COMMAND gpu-tile-fragments-test vulkan ${GPU_TILE_FRAGMENTS_FIXTURE})
+  set_tests_properties(tile-fragments-vulkan-unordered PROPERTIES
+    ENVIRONMENT "${gpu_tile_fragments_unordered_env}"
+    SKIP_RETURN_CODE 77 LABELS "tile;imageblock;fragment;vulkan" TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 
 if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
@@ -771,6 +777,10 @@ endif()
 if(GPU_BUILD_DX12 AND WIN32)
   add_test(NAME tile-fragments-dx12 COMMAND gpu-tile-fragments-test dx12 ${GPU_TILE_FRAGMENTS_FIXTURE})
   set_tests_properties(tile-fragments-dx12 PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "tile;imageblock;fragment;dx12" TIMEOUT 120 RUN_SERIAL TRUE)
+  add_test(NAME tile-fragments-dx12-unordered COMMAND gpu-tile-fragments-test dx12 ${GPU_TILE_FRAGMENTS_FIXTURE})
+  set_tests_properties(tile-fragments-dx12-unordered PROPERTIES
+    ENVIRONMENT "GPU_RASTER_ORDER=0"
     SKIP_RETURN_CODE 77 LABELS "tile;imageblock;fragment;dx12" TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 

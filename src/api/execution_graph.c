@@ -299,6 +299,11 @@ GPUCreateExecutionGraphEXT(GPUDevice                            *device,
       return GPU_ERROR_INVALID_ARGUMENT;
     }
 
+    /* a node the library's target can't run */
+    if (shaderEntryRefused(info->library, entry.entryPoint)) {
+      return GPU_ERROR_UNSUPPORTED;
+    }
+
     entryPoints[i] = entry.entryPoint;
   }
 

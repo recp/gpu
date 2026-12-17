@@ -1648,7 +1648,9 @@ dx12_createDevice(GPUAdapter   *__restrict adapter,
   device->adapter          = adapter;
   device->uslTargetProfile = deviceDX12->uslTargetProfile;
   device->uslWide64        = dx12_wide64(deviceDX12->d3dDevice, deviceDX12->dxcAvailable);
-  device->uslRasterOrder   = deviceDX12->rovs ? GPU_USL_RASTER_ORDER_PIXEL : 0u;
+  /* GPU_RASTER_ORDER=0: as on a device without rasterizer-ordered views (tests) */
+  device->uslRasterOrder   = deviceDX12->rovs && !(getenv("GPU_RASTER_ORDER") && getenv("GPU_RASTER_ORDER")[0] == '0')
+                               ? GPU_USL_RASTER_ORDER_PIXEL : 0u;
 
   if (getenv("GPU_USL_LOG")) {
     shaderModel   = (uint32_t)deviceDX12->shaderModel;

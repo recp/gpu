@@ -20,7 +20,8 @@
  * updates whose result depends on their order (halving the sum, tripling the
  * count, keeping the last), frag_mark writes without reading, and dump_frag
  * (a tile kernel) writes every sample out. the triangles' corners come from
- * a buffer, placed where no sample lies on an edge */
+ * a buffer, placed where no sample lies on an edge. frag_plain is an
+ * ordinary fragment, drawn as frag_mark's colors without an imageblock */
 
 struct FragMaster {
   sum:   float2 #raster_order(0)
@@ -67,6 +68,12 @@ frag frag_accumulate(v: FragVary #stage_in, src: FragMaster #imageblock) -> Frag
 
 frag frag_mark(v: FragVary #stage_in) -> FragColorOut {
   return FragColorOut { float4(v.value * 0.0625), FragMaster { float2(v.value, 1.0), 7u, v.value } }
+}
+
+/* an ordinary fragment beside the ordered ones: a target that can't order
+ * fragments runs it, refusing only their pipelines */
+frag frag_plain(v: FragVary #stage_in) -> float4 {
+  return float4(v.value * 0.0625)
 }
 
 @tile

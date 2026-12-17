@@ -21,7 +21,12 @@
  * sample of every pixel with a tile kernel in the same pass and compares the
  * words with the order the triangles were given in. the corners sit a quarter
  * of a subpixel step past a sixteenth of a pixel, so every rasterizer snaps
- * them alike, and no sample of the standard patterns lies on an edge */
+ * them alike, and no sample of the standard patterns lies on an edge.
+ * a device that can't order fragments (WebGPU; Vulkan without fragment shader
+ * interlock and D3D12 without rasterizer-ordered views, GPU_RASTER_ORDER=0
+ * besides) loads the library and runs its ordinary entries, an ordinary
+ * fragment and the tile kernel, refusing only the ordered fragments'
+ * pipelines, GPU_ERROR_UNSUPPORTED */
 
 #include "test.h"
 #include <gpu/tile.h>
@@ -326,7 +331,7 @@ tf_render(TFTest *t, const char *vertex, const char *fragment, bool color, uint3
   info.multisample.sampleCount = samples;
   info.multisample.sampleMask  = UINT32_MAX;
 
-  if ((result = GPUCreateRenderPipeline(t->device, &info, pipeline)) != GPU_OK)
+  if ((result = GPUCreateRenderPipeline(t->device, &info, pipeline)) != GPU_OK && result != GPU_ERROR_UNSUPPORTED)
     fprintf(stderr, "tile fragments: %s samples=%u: render pipeline %d\n", fragment, samples, (int)result);
 
   return result;
@@ -432,10 +437,13 @@ tf_run(TFTest *t, const TFCase *c) {
   dumps   = c->kind == TF_SPLITS ? 2u : 1u;
   outSize = (uint64_t)TF_WIDTH * TF_HEIGHT * c->samples * TF_WORDS * sizeof(uint32_t);
 
-  /* a device whose fragments can't run in order refuses them alone */
+  /* a device whose fragments can't run in order refuses them alone, each of them */
   result = tf_render(t, "frag_tris", "frag_accumulate", false, c->samples, &accumulate);
   if (result == GPU_ERROR_UNSUPPORTED) {
-    printf("tile fragments %s samples=%u: no fragments in raster order, skipped\n", tf_labels[c->kind], c->samples);
+    REQUIRE(tf_render(t, "frag_full", "frag_init", false, c->samples, &init) == GPU_ERROR_UNSUPPORTED);
+    REQUIRE(tf_render(t, "frag_tris", "frag_mark", true, c->samples, &mark) == GPU_ERROR_UNSUPPORTED);
+    printf("tile fragments %s samples=%u: no fragments in raster order, refused, skipped\n", tf_labels[c->kind],
+           c->samples);
     return -1;
   }
   REQUIRE(result == GPU_OK);
@@ -638,6 +646,152 @@ cleanup:
 #undef REQUIRE
 }
 
+/* the library's ordinary entries on any device: frag_plain draws the marks' colors, the tile kernel's pipeline is
+ * made. 1: passed, 0: failed */
+static int
+tf_plain(TFTest *t) {
+  static const TFCase          c          = {TF_MARK, 1u, 0u, 0u};
+  GPURenderPassColorAttachment color      = {0};
+  GPURenderPassCreateInfo      passInfo   = {0};
+  GPUBindGroupCreateInfo       groupInfo  = {0};
+  GPUBindGroupEntry            entries[3];
+  GPUBufferBarrier             bufferBarrier  = {0};
+  GPUTextureBarrier            textureBarrier = {0};
+  GPUBarrierBatch              batch      = {0};
+  GPUBufferTextureCopyRegion   region     = {0};
+  GPUQueueSubmitInfo           submit     = {0};
+  GPURenderPipeline           *plain      = NULL;
+  GPUTilePipeline             *dump       = NULL;
+  GPUTexture                  *target     = NULL;
+  GPUTextureView              *targetView = NULL;
+  GPUBuffer                   *config = NULL, *corners = NULL, *out = NULL, *readback = NULL;
+  GPUBindGroup                *group  = NULL;
+  GPUCommandBuffer            *command = NULL;
+  GPURenderPassEncoder        *pass   = NULL;
+  GPUTransferPassEncoder      *transfer;
+  GPUFence                    *fence  = NULL;
+  uint8_t                     *bytes  = NULL;
+  uint32_t                     errors;
+  int                          status = 0;
+
+#define REQUIRE(expr) do { \
+  if (!(expr)) { \
+    fprintf(stderr, "tile fragments plain line=%u: %s\n", __LINE__, #expr); \
+    goto cleanup; \
+  } \
+} while (0)
+
+  errors = t->errors;
+
+  REQUIRE(tf_render(t, "frag_tris", "frag_plain", true, 1u, &plain) == GPU_OK);
+  REQUIRE((dump = tf_tile(t, 1u)));
+  REQUIRE(tf_texture(t, 1u, GPU_TEXTURE_USAGE_COLOR_TARGET | GPU_TEXTURE_USAGE_COPY_SRC, &target, &targetView));
+  REQUIRE((config = tf_buffer(t, 16u, GPU_BUFFER_USAGE_STORAGE)));
+  REQUIRE((out = tf_buffer(t, 16u, GPU_BUFFER_USAGE_STORAGE)));
+  REQUIRE((corners = tf_buffer(t, sizeof(t->corners), GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST)));
+  REQUIRE((readback = tf_buffer(t, TF_IMAGE, GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC)));
+  REQUIRE((bytes = malloc(TF_IMAGE)));
+  REQUIRE(GPUQueueWriteBuffer(t->queue, corners, 0u, t->corners, sizeof(t->corners)) == GPU_OK);
+
+  memset(entries, 0, sizeof(entries));
+  entries[0].binding       = 1u;
+  entries[0].bindingType   = GPU_BINDING_STORAGE_BUFFER;
+  entries[0].buffer.buffer = out;
+  entries[0].buffer.size   = 16u;
+  entries[1].binding       = 2u;
+  entries[1].bindingType   = GPU_BINDING_READ_ONLY_STORAGE_BUFFER;
+  entries[1].buffer.buffer = corners;
+  entries[1].buffer.size   = sizeof(t->corners);
+  entries[2].binding       = 3u;
+  entries[2].bindingType   = GPU_BINDING_READ_ONLY_STORAGE_BUFFER;
+  entries[2].buffer.buffer = config;
+  entries[2].buffer.size   = 16u;
+  groupInfo.chain.sType      = GPU_STRUCTURE_TYPE_BIND_GROUP_CREATE_INFO;
+  groupInfo.chain.structSize = sizeof(groupInfo);
+  groupInfo.layout           = t->layout->bindGroupLayouts[0];
+  groupInfo.pEntries         = entries;
+  groupInfo.entryCount       = 3u;
+  REQUIRE(GPUCreateBindGroup(t->device, &groupInfo, &group) == GPU_OK);
+
+  REQUIRE(GPUAcquireCommandBuffer(t->queue, "tile-fragments-plain", &command) == GPU_OK);
+
+  bufferBarrier.buffer    = corners;
+  bufferBarrier.sizeBytes = sizeof(t->corners);
+  bufferBarrier.srcAccess = GPU_ACCESS_TRANSFER_WRITE;
+  bufferBarrier.dstAccess = GPU_ACCESS_SHADER_READ;
+  batch.srcStages          = GPU_STAGE_TRANSFER;
+  batch.dstStages          = GPU_STAGE_VERTEX;
+  batch.pBufferBarriers    = &bufferBarrier;
+  batch.bufferBarrierCount = 1u;
+  GPUEncodeBarriers(command, &batch);
+
+  color.view        = targetView;
+  color.loadOp      = GPU_LOAD_OP_CLEAR;
+  color.storeOp     = GPU_STORE_OP_STORE;
+  passInfo.chain.sType          = GPU_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+  passInfo.chain.structSize     = sizeof(passInfo);
+  passInfo.pColorAttachments    = &color;
+  passInfo.colorAttachmentCount = 1u;
+  REQUIRE((pass = GPUBeginRenderPass(command, &passInfo)));
+  tf_draw(pass, plain, group, 0u, TF_MARKS * 3u);
+  GPUEndRenderPass(pass);
+  pass = NULL;
+
+  textureBarrier.texture    = target;
+  textureBarrier.srcAccess  = GPU_ACCESS_COLOR_WRITE;
+  textureBarrier.dstAccess  = GPU_ACCESS_TRANSFER_READ;
+  textureBarrier.mipCount   = 1u;
+  textureBarrier.layerCount = 1u;
+  memset(&batch, 0, sizeof(batch));
+  batch.srcStages           = GPU_STAGE_FRAGMENT;
+  batch.dstStages           = GPU_STAGE_TRANSFER;
+  batch.pTextureBarriers    = &textureBarrier;
+  batch.textureBarrierCount = 1u;
+  GPUEncodeBarriers(command, &batch);
+
+  REQUIRE((transfer = GPUBeginTransferPass(command, "tile-fragments-plain-readback")));
+  region.bytesPerRow        = TF_ROW;
+  region.rowsPerImage       = TF_HEIGHT;
+  region.texture.width      = TF_WIDTH;
+  region.texture.height     = TF_HEIGHT;
+  region.texture.depth      = 1u;
+  region.texture.layerCount = 1u;
+  GPUCopyTextureToBuffer(transfer, target, readback, &region);
+  GPUEndTransferPass(transfer);
+
+  REQUIRE(GPUCreateFence(t->device, NULL, &fence) == GPU_OK);
+  submit.ppCommandBuffers   = &command;
+  submit.commandBufferCount = 1u;
+  submit.fence              = fence;
+  REQUIRE(GPUQueueSubmit(t->queue, &submit) == GPU_OK);
+  command = NULL;
+  REQUIRE(GPUWaitFence(fence, UINT64_C(5000000000)) == GPU_OK);
+  REQUIRE(GPUQueueReadBuffer(t->queue, readback, 0u, bytes, TF_IMAGE) == GPU_OK);
+  REQUIRE(tf_check_pixels(t, &c, bytes));
+  REQUIRE(t->errors == errors);
+  status = 1;
+
+cleanup:
+  if (pass)
+    GPUEndRenderPass(pass);
+  if (command)
+    GPUDiscardCommandBuffer(command);
+  printf("tile fragments plain: %s\n", status ? "pass" : "fail");
+  GPUDestroyFence(fence);
+  GPUDestroyBindGroup(group);
+  GPUDestroyBuffer(readback);
+  GPUDestroyBuffer(corners);
+  GPUDestroyBuffer(out);
+  GPUDestroyBuffer(config);
+  GPUDestroyTextureView(targetView);
+  GPUDestroyTexture(target);
+  GPUDestroyRenderPipeline(plain);
+  GPUDestroyTilePipeline(dump);
+  free(bytes);
+  return status;
+#undef REQUIRE
+}
+
 int
 main(int argc, char **argv) {
   static const TFCase cases[] = {
@@ -720,24 +874,15 @@ main(int argc, char **argv) {
     goto cleanup;
   }
 
-  /* a target that can't order fragments (WGSL; Vulkan without fragment
-   * shader interlock, D3D12 without rasterizer-ordered views) refuses the
-   * library, as it does any module it can't run whole */
+  /* a target that can't order fragments loads the library all the same */
   result = GPUCreateShaderLibraryFromUSL(t.device, bytecode, size, &t.library);
   ok     = result == GPU_OK
            && GPUCreateShaderLayout(t.device, t.library, &t.layout) == GPU_OK
            && t.layout->bindGroupLayoutCount == 1u;
   free(bytecode);
 
-  if (result == GPU_ERROR_UNSUPPORTED) {
-    puts("tile fragments: no fragments in raster order, skipped");
-    GPUDestroyDevice(t.device);
-    GPUDestroyInstance(instance);
-    return 77;
-  }
-
   if (!ok) {
-    fprintf(stderr, "tile fragments: library or layout failed\n");
+    fprintf(stderr, "tile fragments: library (%d) or layout failed\n", (int)result);
     goto cleanup;
   }
 
@@ -747,6 +892,10 @@ main(int argc, char **argv) {
   }
 
   tf_place(&t);
+
+  status  = tf_plain(&t);
+  ok      = status != 0;
+  passed += status > 0;
 
   for (i = 0u; i < GPU_ARRAY_LEN(cases); i++) {
     if (cases[i].samples > 1u && !(caps.supportedSampleCounts & cases[i].samples)) {

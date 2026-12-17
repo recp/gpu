@@ -1122,7 +1122,8 @@ createTilePipelineOnce(GPUDevice                       *device,
 
   api = deviceApi(device);
   if (!GPUIsFeatureEnabled(device, GPU_FEATURE_TILE_SHADERS)
-      || !api || !(api->tile.createPipeline || api->tile.emulated))
+      || !api || !(api->tile.createPipeline || api->tile.emulated)
+      || shaderEntryRefused(info->library, info->entryPoint))
     return GPU_ERROR_UNSUPPORTED;
 
   /* emulated: tile kernels alone, no fragment tile functions */

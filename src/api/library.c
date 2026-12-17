@@ -3607,6 +3607,68 @@ shaderTargetSupportsFeature(const GPUAdapter *adapter,
   return us_target_supports_feature(&target, USL_SEMANTIC_FEATURE_ID_DEVICE_FENCE);
 }
 
+/*
+ * a module the target can't run whole: the entries it can, to compile by name,
+ * and the others' bits (shaderEntryBit's, the module's entry order), refused
+ * where a pipeline names them (shaderEntryRefused) while the rest run; a
+ * fragment in raster order where the device can't order fragments, say.
+ * UNSUPPORTED when it can run none; *outRefused 0 when it can run each one
+ * (the module refused for itself)
+ */
+static GPUResult
+uslRunnableEntries(const void          *bytecode,
+                   size_t               size,
+                   const USLTargetSpec *target,
+                   USReflection        *reflection,
+                   bool                *reflected,
+                   const char         **outNames,
+                   uint32_t            *outCount,
+                   uint64_t            *outRefused) {
+  uint64_t runnable;
+  uint64_t all;
+  uint32_t count;
+  uint32_t i;
+  int      n;
+  char     names[256];
+  size_t   used;
+
+  *outCount   = 0u;
+  *outRefused = 0u;
+
+  if (us_entries_support_target(bytecode, size, target, &runnable) != USLOk
+      || (!*reflected && us_reflect(bytecode, size, reflection) != USLOk))
+    return GPU_ERROR_BACKEND_FAILURE;
+
+  *reflected = true;
+  count      = reflection->runtime.entry_point_count;
+
+  if (count > USL_RUNTIME_MAX_ENTRY_POINTS)
+    return GPU_ERROR_BACKEND_FAILURE;
+
+  all       = count == 64u ? UINT64_MAX : (UINT64_C(1) << count) - 1u;
+  runnable &= all;
+
+  if (!runnable)
+    return GPU_ERROR_UNSUPPORTED;
+
+  for (i = 0u, used = 0u, names[0] = '\0'; i < count; i++) {
+    if (runnable & (UINT64_C(1) << i)) {
+      outNames[(*outCount)++] = reflection->runtime.entry_points[i].name;
+    } else if (used < sizeof(names)) {
+      n    = snprintf(names + used, sizeof(names) - used, "%s%s", used ? ", " : "",
+                      reflection->runtime.entry_points[i].name);
+      used = n < 0 ? sizeof(names) : used + (size_t)n;
+    }
+  }
+
+  *outRefused = all & ~runnable;
+
+  if (*outRefused && getenv("GPU_USL_LOG"))
+    fprintf(stderr, "GPU: USL entries the target can't run, refused at their pipelines: %s\n", names);
+
+  return GPU_OK;
+}
+
 static GPUResult
 createShaderLibraryFromUSLImpl(GPUDevice               *device,
                                const void              *bytecodeData,
@@ -3637,6 +3699,10 @@ createShaderLibraryFromUSLImpl(GPUDevice               *device,
   uint32_t                    moduleGroups;
   uint32_t                    tileGroup;
   char                        tileAtom[USL_CAPABILITY_ATOM_TEXT_MAX];
+  const char                 *runnable[USL_RUNTIME_MAX_ENTRY_POINTS];
+  uint64_t                    refused;
+  uint32_t                    runnableCount;
+  bool                        reflected;
   bool                        targetSupported;
 
   if (!device || !bytecodeData || bytecodeSize == 0u
@@ -3650,8 +3716,12 @@ createShaderLibraryFromUSLImpl(GPUDevice               *device,
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
-  moduleGroups = 0u;
-  tileGroup    = UINT32_MAX;
+  moduleGroups    = 0u;
+  tileGroup       = UINT32_MAX;
+  refused         = 0u;
+  runnableCount   = 0u;
+  reflected       = false;
+  targetSupported = true;
 
   if (tile) {
     /* a tile variant: the library's target and options, another tile */
@@ -3687,13 +3757,19 @@ createShaderLibraryFromUSLImpl(GPUDevice               *device,
     }
   }
 
-  /* dxil bootstraps one entry but still requires module-wide support. */
+  /* dxil bootstraps one entry, the others compile by name later: a module it
+   * can't run whole keeps the entries it can (uslRunnableEntries) */
 
   if (target.backend == USL_BACKEND_DXIL
       && !us_supports_target(bytecodeData,
                              (size_t)bytecodeSize,
                              &target)) {
-    return GPU_ERROR_UNSUPPORTED;
+    if ((rc = uslRunnableEntries(bytecodeData, (size_t)bytecodeSize, &target, &bootstrapReflection, &reflected,
+                                 runnable, &runnableCount, &refused)) == GPU_OK && !refused)
+      rc = GPU_ERROR_UNSUPPORTED;
+
+    if (rc != GPU_OK)
+      goto cleanup;
   }
 
   if (us_compile_options_from_env(&compileOptions) != USLOk) {
@@ -3745,17 +3821,23 @@ compile:
     compileInput.entry_point_names = tile->entries;
     compileInput.entry_point_count = target.backend == USL_BACKEND_DXIL ? 1u : tile->entryCount;
   } else if (target.backend == USL_BACKEND_DXIL) {
-    if (us_reflect(bytecodeData,
-                   (size_t)bytecodeSize,
-                   &bootstrapReflection) != USLOk) {
+    if (!reflected
+        && us_reflect(bytecodeData,
+                      (size_t)bytecodeSize,
+                      &bootstrapReflection) != USLOk) {
       rc = GPU_ERROR_BACKEND_FAILURE;
       goto cleanup;
     }
+
+    reflected = true;
 
     for (bootstrapIndex = 0u;
          bootstrapIndex < bootstrapReflection.runtime.entry_point_count;
          bootstrapIndex++) {
       entry = &bootstrapReflection.runtime.entry_points[bootstrapIndex];
+
+      if (bootstrapIndex < 64u && (refused & (UINT64_C(1) << bootstrapIndex)))
+        continue;
 
       if (entry->stage == USL_RUNTIME_STAGE_VERTEX
           || entry->stage == USL_RUNTIME_STAGE_FRAGMENT
@@ -3783,6 +3865,21 @@ compile:
 
   compileResult = us_compile(&compileInput, &compileOutput);
 
+  /* a module the target can't run whole: the entries it can, by name; a
+   * failure after that is the backend's */
+  if (compileResult != USLOk && !tile && target.backend != USL_BACKEND_DXIL
+      && !(targetSupported = us_supports_target(bytecodeData, (size_t)bytecodeSize, &target))
+      && uslRunnableEntries(bytecodeData, (size_t)bytecodeSize, &target, &bootstrapReflection, &reflected,
+                            runnable, &runnableCount, &refused) == GPU_OK
+      && refused) {
+    us_free_compile_output(&compileOutput);
+    memset(&compileOutput, 0, sizeof(compileOutput));
+    compileInput.entry_point_names = runnable;
+    compileInput.entry_point_count = runnableCount;
+    compileResult                  = us_compile(&compileInput, &compileOutput);
+    targetSupported                = true;
+  }
+
   /* GPU_TEXEL_READS_FAIL=1 (tests): the texel attempt finds nothing, as a runtime-only USL does with an artifact
    * packed without the atom */
   if (texelReads && compileResult == USLOk && getenv("GPU_TEXEL_READS_FAIL")
@@ -3805,12 +3902,12 @@ compile:
     }
 
     /* us_compile validates successful outputs; decode again only to classify
-     * a failure. dxil already passed its module-wide check above. */
+     * a failure (a tile variant's). dxil already passed its check above. */
 
-    targetSupported = target.backend == USL_BACKEND_DXIL
-                      || us_supports_target(bytecodeData,
-                                            (size_t)bytecodeSize,
-                                            &target);
+    if (tile)
+      targetSupported = us_supports_target(bytecodeData,
+                                           (size_t)bytecodeSize,
+                                           &target);
     rc = targetSupported
            ? GPU_ERROR_BACKEND_FAILURE
            : GPU_ERROR_UNSUPPORTED;
@@ -3864,10 +3961,12 @@ compile:
             (unsigned long long)compileOutput.backend_hash);
   }
 
-  /* named entries' compile (dxil's bootstrap, a tile variant): their targets */
-  if ((tile ? compileOutput.reflection.entry_target_count != compileInput.entry_point_count
-            : target.backend == USL_BACKEND_DXIL ? compileOutput.reflection.entry_target_count != 1u
-                                                 : !compileOutput.reflection.target_info_valid)) {
+  /* named entries' compile (dxil's bootstrap, a tile variant, the entries a
+   * target can run): their targets */
+  if ((tile || (refused && target.backend != USL_BACKEND_DXIL)
+         ? compileOutput.reflection.entry_target_count != compileInput.entry_point_count
+         : target.backend == USL_BACKEND_DXIL ? compileOutput.reflection.entry_target_count != 1u
+                                              : !compileOutput.reflection.target_info_valid)) {
     rc = GPU_ERROR_BACKEND_FAILURE;
     goto cleanup;
   }
@@ -3910,6 +4009,8 @@ compile:
   }
 
   if (rc == GPU_OK && outLibrary && *outLibrary) {
+    (*outLibrary)->_refused = refused;
+
     if (!setShaderLibraryMetadata(*outLibrary,
                                   &compileOutput.reflection)) {
       GPUDestroyShaderLibrary(*outLibrary);

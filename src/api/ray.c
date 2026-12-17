@@ -244,6 +244,19 @@ intersectionFunctionStageValid(GPUShaderStageFlags stage,
          && (stage & allowed) != 0u;
 }
 
+/* a function the library's target can't run: the library's others still do */
+static bool
+intersectionFunctionsRefused(const GPUShaderLibrary *library, const GPUIntersectionFunctionPipelineEXT *info) {
+  uint32_t i;
+
+  for (i = 0u; library && library->_refused && i < info->functionCount; i++) {
+    if (shaderEntryRefused(library, info->pFunctions[i].entryPoint))
+      return true;
+  }
+
+  return false;
+}
+
 static bool
 intersectionFunctionListValid(const GPUShaderLibrary                   *library,
                               const GPUIntersectionFunctionPipelineEXT *info,
@@ -652,7 +665,8 @@ attachComputeIntersectionFunctions(GPUDevice                                *dev
   if (!GPUIsFeatureEnabled(device,
                            GPU_FEATURE_INTERSECTION_FUNCTION_TABLE)
       || !(api = deviceApi(device))
-      || !api->compute.setIntersectionFunctions) {
+      || !api->compute.setIntersectionFunctions
+      || intersectionFunctionsRefused(library, info)) {
     return GPU_ERROR_UNSUPPORTED;
   }
 
@@ -707,7 +721,8 @@ attachRenderIntersectionFunctions(GPUDevice                                *devi
   if (!GPUIsFeatureEnabled(device,
                            GPU_FEATURE_INTERSECTION_FUNCTION_TABLE)
       || !(api = deviceApi(device))
-      || !api->render.setIntersectionFunctions) {
+      || !api->render.setIntersectionFunctions
+      || intersectionFunctionsRefused(library, info)) {
     return GPU_ERROR_UNSUPPORTED;
   }
 
@@ -1225,12 +1240,21 @@ createRayTracingPipelineOnce(GPUDevice                                *device,
   hasRayGeneration = false;
 
   for (i = 0u; i < info->groupCount; i++) {
-    uint32_t count;
+    const GPURayTracingShaderGroupEXT *group = &info->pGroups[i];
+    uint32_t                           count;
 
-    count = rayTracingGroupEntryCount(&info->pGroups[i]);
+    count = rayTracingGroupEntryCount(group);
 
     if (count == 0u || entryCount > UINT32_MAX - count) {
       return GPU_ERROR_INVALID_ARGUMENT;
+    }
+
+    /* an entry the library's target can't run: the library's others still do */
+    if (shaderEntryRefused(info->library, group->generalEntry)
+        || shaderEntryRefused(info->library, group->closestHitEntry)
+        || shaderEntryRefused(info->library, group->anyHitEntry)
+        || shaderEntryRefused(info->library, group->intersectionEntry)) {
+      return GPU_ERROR_UNSUPPORTED;
     }
 
     entryCount += count;

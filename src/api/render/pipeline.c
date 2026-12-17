@@ -895,6 +895,12 @@ createRenderPipelineOnce(GPUDevice                         *__restrict device,
   if (!pipelineInfoIsSupported(info, mesh != NULL))
     return GPU_ERROR_INVALID_ARGUMENT;
 
+  /* an entry the library's target can't run: the library's others still do */
+  if (shaderEntryRefused(info->library, info->fragmentEntry)
+      || (mesh ? shaderEntryRefused(info->library, mesh->meshEntry) || shaderEntryRefused(info->library, mesh->taskEntry)
+               : shaderEntryRefused(info->library, info->vertexEntry)))
+    return GPU_ERROR_UNSUPPORTED;
+
   result = validateFramebufferFetch(device, info);
 
   if (result != GPU_OK)

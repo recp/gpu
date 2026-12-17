@@ -137,6 +137,7 @@ struct GPUShaderLibrary {
   uint64_t                        _payloadHash; /* USL's, as GPU_USL_LOG printed it; 0 unknown */
   uint64_t                        _payloadSize; /* the backend code it was made from */
   uint64_t                        _uid;         /* the pipeline cache's key (api/uid_internal.h) */
+  uint64_t                        _refused;     /* entries the target can't run, as shaderEntryBit's bits */
   void                           *_shaderLayout; /* GPUCreateShaderLayout's, shared (descr/descriptor.c) */
   struct GPUShaderLibrary        *_plain;        /* texel reads: the module with buffer reads, for a layout without views */
   uint32_t                        _constantCount;
@@ -348,6 +349,13 @@ getShaderLibraryStaticSamplers(const GPUShaderLibrary *library,
 GPU_HIDE
 uint64_t
 shaderEntryBit(const GPUShaderLibrary *library, const char *entryPoint);
+
+/* an entry the library's target can't run (a fragment in raster order where the device can't order fragments):
+ * the library holds the others, and a pipeline naming it is refused, GPU_ERROR_UNSUPPORTED */
+static inline bool
+shaderEntryRefused(const GPUShaderLibrary *library, const char *entryPoint) {
+  return library && library->_refused && entryPoint && (library->_refused & shaderEntryBit(library, entryPoint));
+}
 
 GPU_HIDE
 uint32_t

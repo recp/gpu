@@ -1804,8 +1804,10 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
 #endif
 #ifdef VK_EXT_fragment_shader_interlock
   /* fragments ordered per pixel (per sample besides): USL's raster_order,
-   * the emulated imageblocks of fragments (api/tile.c) */
+   * the emulated imageblocks of fragments (api/tile.c). GPU_RASTER_ORDER=0
+   * leaves the extension out, as on a device without it (tests) */
   if (interlockExtension && getFeatures2 && instanceVk->apiVersion >= VK_API_VERSION_1_1
+      && !(getenv("GPU_RASTER_ORDER") && getenv("GPU_RASTER_ORDER")[0] == '0')
       && adapterVk->props.apiVersion >= VK_API_VERSION_1_1) {
     interlockFeatures.sType  = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT;
     interlockFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
