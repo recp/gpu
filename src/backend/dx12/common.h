@@ -172,6 +172,7 @@ typedef struct GPUDeviceDX12 {
   uint32_t                         nCreatedQueues;
   uint32_t                         vrsTileSize;
   bool                             enhancedBarriers;
+  bool                             rovs; /* rasterizer-ordered views: USL's raster_order */
   bool                             dxcAvailable;
   bool                             subgroups;
   bool                             shaderF16;

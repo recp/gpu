@@ -184,9 +184,10 @@ tileDeviceLayouts(GPUDevice *device, struct GPUTileDevice *tileDevice) {
     return GPU_OK;
   }
 
+  /* tile kernels' and fragments' alike: one buffer a pass */
   memset(&entry, 0, sizeof(entry));
   entry.bindingType        = GPU_BINDING_STORAGE_BUFFER;
-  entry.visibility         = GPU_SHADER_STAGE_COMPUTE_BIT;
+  entry.visibility         = GPU_SHADER_STAGE_COMPUTE_BIT | GPU_SHADER_STAGE_FRAGMENT_BIT;
   entry.binding            = 0u;
   entry.arrayCount         = 1u;
   entry.buffer.strideBytes = 4u; /* the records as uints: a structured view's elements where views have them */
@@ -483,9 +484,16 @@ tileFormatStencil(GPUFormat format) {
          || format == GPU_FORMAT_DEPTH32_FLOAT_STENCIL8;
 }
 
+static GPUTileBlock*
+tileTakeBlock(GPUCommandBuffer  *cmdb,
+              const GPUTilePass *tilePass,
+              uint32_t           sampleLength,
+              uint32_t           samples,
+              bool              *outReused);
+
 GPU_HIDE
 GPUTilePass*
-tilePassBegin(GPUDevice                     *device,
+tilePassBegin(GPUCommandBuffer              *cmdb,
               const GPURenderPassCreateInfo *info,
               const GPUTileRenderPassEXT    *tile) {
   const GPUShadingRateAttachmentEXT          *shadingRate;
@@ -495,7 +503,11 @@ tilePassBegin(GPUDevice                     *device,
   GPURenderPassDepthStencilAttachment        *depthStencil;
   GPUChainedStruct                          **chain;
   GPUTilePass                                *tilePass;
+  GPUDevice                                  *device;
   uint32_t                                    i;
+  bool                                        reused;
+
+  device = cmdb->_queue->_device;
 
   if (!(tileDevice = device->_tileDevice) || !renderPassVRSExtensions(info, &shadingRate, &rateMap))
     return NULL;
@@ -571,6 +583,21 @@ tilePassBegin(GPUDevice                     *device,
   tilePass->height     = tilePass->height ? tilePass->height : 1u;
   tilePass->tileWidth  = tile->tileWidth ? tile->tileWidth : GPU_TILE_DEFAULT_SIZE;
   tilePass->tileHeight = tile->tileHeight ? tile->tileHeight : GPU_TILE_DEFAULT_SIZE;
+
+  /* the imageblock its fragments and tile kernels share (pipelines bound with
+   * it need no more than its storage, at its samples), taken before the pass
+   * begins: one an earlier pass of the command buffer used is ordered there */
+  if (tile->imageblockSampleLength) {
+    if (!(tilePass->block = tileTakeBlock(cmdb, tilePass, tile->imageblockSampleLength,
+                                          view ? view->_texture->sampleCount : 1u, &reused))) {
+      tilePassRelease(device, tilePass);
+      return NULL;
+    }
+
+    if (reused)
+      deviceApi(device)->tile.barrier(cmdb, GPU_TILE_BARRIER_PASS_TO_PASS);
+  }
+
   return tilePass;
 }
 
@@ -618,31 +645,39 @@ tilePassRelease(GPUDevice *device, GPUTilePass *tilePass) {
 }
 
 /* a pass's imageblock buffer: one its command buffer holds already, with the
- * same header (its passes run in order), else the device's, else a new one;
- * the header written by the queue before the command buffer runs */
+ * same header (its passes run in order; *outReused), else the device's, else
+ * a new one; the header written by the queue before the command buffer runs */
 static GPUTileBlock*
-tileTakeBlock(GPURenderPassEncoder *pass, GPUTilePass *tilePass, const GPUTilePipeline *pipeline) {
+tileTakeBlock(GPUCommandBuffer  *cmdb,
+              const GPUTilePass *tilePass,
+              uint32_t           sampleLength,
+              uint32_t           samples,
+              bool              *outReused) {
   GPUBufferCreateInfo     bufferInfo;
   GPUBindGroupCreateInfo  groupInfo;
   GPUBindGroupEntry       entry;
   struct GPUTileDevice   *tileDevice;
-  GPUCommandBuffer       *cmdb;
+  GPUDevice              *device;
   GPUTileBlock           *block, **link;
   uint64_t                size;
   uint32_t                header[4], pitch, rows, record;
 
-  cmdb       = pass->_cmdb;
-  tileDevice = pass->_device->_tileDevice;
+  device     = cmdb->_queue->_device;
+  tileDevice = device->_tileDevice;
   pitch      = (tilePass->width + tilePass->tileWidth - 1u) / tilePass->tileWidth * tilePass->tileWidth;
   rows       = (tilePass->height + tilePass->tileHeight - 1u) / tilePass->tileHeight * tilePass->tileHeight;
-  record     = pass->_tileImageblockSampleLength > pipeline->emulated->stride
-                 ? pass->_tileImageblockSampleLength : pipeline->emulated->stride;
-  record     = (record + 3u) & ~3u;
-  size       = GPU_TILE_HEADER_BYTES + (uint64_t)pitch * rows * pipeline->sampleCount * record;
+  record     = (sampleLength + 3u) & ~3u;
+  size       = GPU_TILE_HEADER_BYTES + (uint64_t)pitch * rows * samples * record;
+  *outReused = false;
+
+  if (tileDeviceLayouts(device, tileDevice) != GPU_OK)
+    return NULL;
 
   for (block = cmdb->_tileBlocks; block; block = block->next) {
-    if (block->size >= size && block->pitch == pitch && block->samples == pipeline->sampleCount)
+    if (block->size >= size && block->pitch == pitch && block->samples == samples) {
+      *outReused = true;
       return block;
+    }
   }
 
   tileLock(tileDevice->lock);
@@ -675,9 +710,9 @@ tileTakeBlock(GPURenderPassEncoder *pass, GPUTilePass *tilePass, const GPUTilePi
     groupInfo.pEntries   = &entry;
     groupInfo.entryCount = 1u;
 
-    if (GPUCreateBuffer(pass->_device, &bufferInfo, &block->buffer) != GPU_OK
+    if (GPUCreateBuffer(device, &bufferInfo, &block->buffer) != GPU_OK
         || !(entry.buffer.buffer = block->buffer)
-        || GPUCreateBindGroup(pass->_device, &groupInfo, &block->group) != GPU_OK) {
+        || GPUCreateBindGroup(device, &groupInfo, &block->group) != GPU_OK) {
       GPUDestroyBuffer(block->buffer);
       free(block);
       return NULL;
@@ -686,9 +721,9 @@ tileTakeBlock(GPURenderPassEncoder *pass, GPUTilePass *tilePass, const GPUTilePi
     block->size = bufferInfo.sizeBytes;
   }
 
-  if (block->pitch != pitch || block->samples != pipeline->sampleCount) {
+  if (block->pitch != pitch || block->samples != samples) {
     header[0] = pitch;
-    header[1] = pipeline->sampleCount;
+    header[1] = samples;
     header[2] = 0u;
     header[3] = 0u;
 
@@ -701,7 +736,7 @@ tileTakeBlock(GPURenderPassEncoder *pass, GPUTilePass *tilePass, const GPUTilePi
     }
 
     block->pitch   = pitch;
-    block->samples = pipeline->sampleCount;
+    block->samples = samples;
   }
 
   block->next       = cmdb->_tileBlocks;
@@ -760,9 +795,9 @@ tileDispatchEmulated(GPURenderPassEncoder *pass, uint32_t width, uint32_t height
   if (!(kernel = tileVariant(pipeline, tilePass->tileWidth, tilePass->tileHeight, width, height, &result)))
     return result;
 
-  if (emulated->group != UINT32_MAX && !tilePass->block
-      && !(tilePass->block = tileTakeBlock(pass, tilePass, pipeline)))
-    return GPU_ERROR_OUT_OF_MEMORY;
+  /* the pass's imageblock, taken at its begin (a pipeline with one asks for storage) */
+  if (emulated->group != UINT32_MAX && !tilePass->block)
+    return GPU_ERROR_INVALID_ARGUMENT;
 
   if (!pass->_tileSuspended) {
     api->tile.suspendRender(pass);
@@ -866,6 +901,134 @@ setPartialTilePushConstants(GPURenderPassEncoder *pass,
   if (result != GPU_OK)
     memcpy(pass->_pushConstants + offset, previous, sizeBytes);
   return result;
+}
+
+GPU_HIDE
+void
+tileRenderDestroy(GPUTileRender *render) {
+  if (!render)
+    return;
+
+  GPUDestroyPipelineLayout(render->layout);
+  GPUDestroyShaderLibrary(render->library);
+  free(render);
+}
+
+/* a render pipeline whose fragment has an emulated imageblock: the buffer in
+ * the lowest group past the layout's the module leaves (empty groups between),
+ * the library compiled again for the pipeline's samples or another group than
+ * its own compile's (one sample, the lowest group it leaves) */
+GPU_HIDE
+GPUResult
+tileRenderCreate(GPUDevice           *device,
+                 GPUShaderLibrary    *library,
+                 GPUPipelineLayout   *layout,
+                 const char *const   *entries,
+                 uint32_t             entryCount,
+                 uint32_t             sampleCount,
+                 GPUTileRender      **outRender) {
+  GPUBindGroupLayout          *groups[GPU_ENCODER_MAX_BIND_GROUPS];
+  GPUBindGroupLayout *const   *userGroups;
+  GPUPipelineLayoutCreateInfo  layoutInfo;
+  GPUDeviceCapabilities        caps;
+  struct GPUTileDevice        *tileDevice;
+  GPUTileRender               *render;
+  GPUApi                      *api;
+  GPUResult                    result;
+  char                         atom[USL_CAPABILITY_ATOM_TEXT_MAX];
+  uint32_t                     stride, blockGroup, binding, moduleGroups, libraryGroup, userCount, limit, i;
+
+  *outRender = NULL;
+
+  if (!(api = deviceApi(device)) || !api->tile.emulated
+      || !shaderEntryImageblock(library, entries[entryCount - 1u], &stride, &blockGroup, &binding))
+    return GPU_OK;
+
+  if (!(tileDevice = device->_tileDevice) || binding != 0u
+      || !shaderLibraryTileGroups(library, &moduleGroups, &libraryGroup))
+    return GPU_ERROR_UNSUPPORTED;
+
+  if ((result = tileDeviceLayouts(device, tileDevice)) != GPU_OK
+      || (result = GPUGetDeviceCapabilities(device, &caps)) != GPU_OK)
+    return result;
+
+  userGroups = getPipelineLayoutGroups(layout, &userCount);
+  limit      = caps.limits.maxBindGroups < GPU_ENCODER_MAX_BIND_GROUPS
+                 ? caps.limits.maxBindGroups : GPU_ENCODER_MAX_BIND_GROUPS;
+
+  if (userCount > limit || (userCount && !userGroups))
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  for (i = 0u; i < userCount; i++)
+    groups[i] = userGroups[i];
+
+  for (; i < limit; i++) {
+    if (!(moduleGroups & (1u << i)) && i != api->tile.pushConstantGroup)
+      break;
+  }
+
+  /* no group left past the layout's */
+  if (i >= limit)
+    return GPU_ERROR_UNSUPPORTED;
+
+  if (!(render = calloc(1, sizeof(*render))))
+    return GPU_ERROR_OUT_OF_MEMORY;
+
+  render->groupCount = userCount;
+  render->group      = i;
+  render->stride     = stride;
+
+  for (i = userCount; i < render->group; i++)
+    groups[i] = tileDevice->emptyLayout;
+
+  groups[render->group] = tileDevice->blockLayout;
+
+  if (sampleCount != 1u || render->group != libraryGroup) {
+    if (snprintf(atom, sizeof(atom), USL_IMAGEBLOCK_ATOM_PREFIX "%ux%us%ug%u", (unsigned)GPU_TILE_DEFAULT_SIZE,
+                 (unsigned)GPU_TILE_DEFAULT_SIZE, (unsigned)sampleCount, (unsigned)render->group) >= (int)sizeof(atom)
+        || (result = shaderLibraryTileCompile(library, entries, entryCount, atom, &render->library)) != GPU_OK) {
+      tileRenderDestroy(render);
+      return result != GPU_OK ? result : GPU_ERROR_UNSUPPORTED;
+    }
+  }
+
+  /* the caller's push constants as they are: its groups' bindings carry over */
+  memset(&layoutInfo, 0, sizeof(layoutInfo));
+  layoutInfo.label                = "gpu imageblock fragments";
+  layoutInfo.ppBindGroupLayouts   = groups;
+  layoutInfo.bindGroupLayoutCount = render->group + 1u;
+  getPipelineLayoutPushConstants(layout, &layoutInfo.pushConstantSizeBytes, &layoutInfo.pushConstantStages);
+
+  if ((result = GPUCreatePipelineLayout(device, &layoutInfo, &render->layout)) != GPU_OK) {
+    tileRenderDestroy(render);
+    return result;
+  }
+
+  *outRender = render;
+  return GPU_OK;
+}
+
+GPU_HIDE
+bool
+tileRenderReady(const GPURenderPassEncoder *pass) {
+  return pass->_tilePass && pass->_tilePass->block && pass->_api->descriptor.bindRenderGroup;
+}
+
+/* after the pipeline: empty groups up to the imageblock's, the pass's buffer */
+GPU_HIDE
+void
+tileRenderBind(GPURenderPassEncoder *pass, const GPUTileRender *render) {
+  GPUBindRenderGroupFn bind;
+  GPUBindGroup        *empty;
+  uint32_t             i;
+
+  bind  = pass->_api->descriptor.bindRenderGroup;
+  empty = pass->_device->_tileDevice->emptyGroup;
+
+  for (i = render->groupCount; i < render->group; i++)
+    bind(pass, render->layout, i, empty, 0u, NULL);
+
+  bind(pass, render->layout, render->group, pass->_tilePass->block->group, 0u, NULL);
 }
 
 GPU_HIDE

@@ -61,6 +61,17 @@ struct GPUTilePipeline {
   bool                       nonSquareDispatch;
 };
 
+/* a render pipeline whose fragment reads or writes an emulated imageblock
+ * (USL's imageblock atom with raster_order): the buffer at a group of its own,
+ * which the pass binds with the pipeline (tileRenderBind) */
+typedef struct GPUTileRender {
+  GPUShaderLibrary  *library;    /* compiled for its samples and group; NULL: the caller's library */
+  GPUPipelineLayout *layout;     /* the caller's groups, empty ones, then the imageblock's */
+  uint32_t           groupCount; /* the caller's */
+  uint32_t           group;
+  uint32_t           stride;     /* a record's bytes */
+} GPUTileRender;
+
 /* an imageblock buffer: 16-byte header (pitch, samples), then the records */
 typedef struct GPUTileBlock {
   struct GPUTileBlock *next;
@@ -95,10 +106,11 @@ void
 destroyTileDevice(GPUDevice *device);
 
 /* a render pass's emulated tile state: made before its first segment begins
- * (info: the one to begin with), let go when it ends */
+ * (info: the one to begin with), let go when it ends. a pass with imageblock
+ * storage takes its buffer here, which its fragments and tile kernels share */
 GPU_HIDE
 GPUTilePass*
-tilePassBegin(GPUDevice                     *device,
+tilePassBegin(GPUCommandBuffer              *cmdb,
               const GPURenderPassCreateInfo *info,
               const GPUTileRenderPassEXT    *tile);
 
@@ -125,6 +137,31 @@ static GPU_INLINE bool
 tilePassRender(GPURenderPassEncoder *pass) {
   return !pass->_tileSuspended || tilePassResume(pass);
 }
+
+/* a render pipeline's emulated imageblock (*outRender NULL: its fragment has
+ * none): entries the pipeline's, the fragment last */
+GPU_HIDE
+GPUResult
+tileRenderCreate(GPUDevice           *device,
+                 GPUShaderLibrary    *library,
+                 GPUPipelineLayout   *layout,
+                 const char *const   *entries,
+                 uint32_t             entryCount,
+                 uint32_t             sampleCount,
+                 GPUTileRender      **outRender);
+
+GPU_HIDE
+void
+tileRenderDestroy(GPUTileRender *render);
+
+/* the pass's imageblock for a pipeline just bound; false: the pass has none */
+GPU_HIDE
+bool
+tileRenderReady(const GPURenderPassEncoder *pass);
+
+GPU_HIDE
+void
+tileRenderBind(GPURenderPassEncoder *pass, const GPUTileRender *render);
 
 /* a command buffer done with: its imageblock buffers back to the device */
 GPU_HIDE

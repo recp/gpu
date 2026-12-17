@@ -1061,6 +1061,11 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
   VkPhysicalDeviceFeatures2                       floatControls2Features2 = {0};
   bool floatControls2Extension = false;
 #endif
+#ifdef VK_EXT_fragment_shader_interlock
+  VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT interlockFeatures  = {0};
+  VkPhysicalDeviceFeatures2                          interlockFeatures2 = {0};
+  bool interlockExtension = false;
+#endif
 #ifdef VK_KHR_shader_untyped_pointers
   VkPhysicalDeviceShaderUntypedPointersFeaturesKHR untypedPointerFeatures     = {0};
   VkPhysicalDeviceFeatures2                        untypedPointerFeatures2    = {0};
@@ -1594,6 +1599,11 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
         floatControls2Extension = true;
       }
 #endif
+#ifdef VK_EXT_fragment_shader_interlock
+      if (!strcmp(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, extensions[i].extensionName)) {
+        interlockExtension = true;
+      }
+#endif
 #ifdef VK_KHR_shader_untyped_pointers
       if (!strcmp(VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME,
                   extensions[i].extensionName)) {
@@ -1789,6 +1799,24 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
               || (!spirv14Core && !vk_addDeviceExtension(adapterVk, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME)))) {
         goto fail;
       }
+    }
+  }
+#endif
+#ifdef VK_EXT_fragment_shader_interlock
+  /* fragments ordered per pixel (per sample besides): USL's raster_order,
+   * the emulated imageblocks of fragments (api/tile.c) */
+  if (interlockExtension && getFeatures2 && instanceVk->apiVersion >= VK_API_VERSION_1_1
+      && adapterVk->props.apiVersion >= VK_API_VERSION_1_1) {
+    interlockFeatures.sType  = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT;
+    interlockFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    interlockFeatures2.pNext = &interlockFeatures;
+    getFeatures2(raw, &interlockFeatures2);
+
+    if (interlockFeatures.fragmentShaderPixelInterlock == VK_TRUE
+        && vk_addDeviceExtension(adapterVk, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME)) {
+      adapterVk->rasterOrder = GPU_USL_RASTER_ORDER_PIXEL
+                               | (interlockFeatures.fragmentShaderSampleInterlock == VK_TRUE
+                                    ? GPU_USL_RASTER_ORDER_SAMPLE : 0u);
     }
   }
 #endif
@@ -2984,6 +3012,9 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
 #ifdef VK_KHR_shader_float_controls2
   VkPhysicalDeviceShaderFloatControls2FeaturesKHR     floatControls2Features   = {0};
 #endif
+#ifdef VK_EXT_fragment_shader_interlock
+  VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT  interlockFeatures        = {0};
+#endif
 #ifdef VK_KHR_shader_fma
   VkPhysicalDeviceShaderFmaFeaturesKHR                fmaFeatures              = {0};
 #endif
@@ -3521,6 +3552,15 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
     deviceCI.pNext                              = &floatControls2Features;
   }
 #endif
+#ifdef VK_EXT_fragment_shader_interlock
+  if (adapterVk->rasterOrder) {
+    interlockFeatures.sType                         = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT;
+    interlockFeatures.pNext                         = (void *)deviceCI.pNext;
+    interlockFeatures.fragmentShaderPixelInterlock  = VK_TRUE;
+    interlockFeatures.fragmentShaderSampleInterlock = (adapterVk->rasterOrder & GPU_USL_RASTER_ORDER_SAMPLE) != 0u;
+    deviceCI.pNext                                  = &interlockFeatures;
+  }
+#endif
 #ifdef VK_KHR_shader_untyped_pointers
   if (adapterVk->shaderUntypedPointers) {
     untypedPointerFeatures.sType                 = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_UNTYPED_POINTERS_FEATURES_KHR;
@@ -3751,6 +3791,7 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
   device->uslDenormPreserve = vk_floatModeWidths(adapterVk->denormPreserve, adapterVk->denormIndependence, floatWidths);
   device->uslRoundingRTE    = vk_floatModeWidths(adapterVk->roundingRTE, adapterVk->roundingIndependence, floatWidths);
   device->uslFloatControls2 = adapterVk->floatControls2;
+  device->uslRasterOrder    = adapterVk->rasterOrder;
   device->uslStorageF16     = storage16Features.storageBuffer16BitAccess == VK_TRUE;
   device->uslIOF16          = storage16Features.storageInputOutput16 == VK_TRUE;
   device->uslNarrowStorage  = (storage16Features.uniformAndStorageBuffer16BitAccess ? GPU_USL_NARROW_UNIFORM16 : 0u)

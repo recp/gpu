@@ -402,6 +402,7 @@ vk_createRenderPipeline(GPUDevice                         *device,
   uint32_t                                        stageCount;
   uint32_t                                        stageIndex;
   VkSampleCountFlagBits                           sampleCount;
+  uint32_t                                        blockStride, blockGroup, blockBinding;
 
   if (!device || !device->_priv || !info || !pipeline
       || !info->library || !info->library->_priv
@@ -653,6 +654,15 @@ vk_createRenderPipeline(GPUDevice                         *device,
   multisample.rasterizationSamples  = sampleCount;
   multisample.alphaToCoverageEnable = info->multisample.alphaToCoverageEnable;
   multisample.pSampleMask           = info->multisample.sampleMask ? &info->multisample.sampleMask : NULL;
+
+  /* a fragment's emulated imageblock: a record a sample, each sample shaded
+   * (its sample id asks for that too) */
+  if (sampleCount != VK_SAMPLE_COUNT_1_BIT && device->adapter
+      && ((GPUAdapterVk *)device->adapter->_priv)->features.sampleRateShading
+      && shaderEntryImageblock(info->library, info->fragmentEntry, &blockStride, &blockGroup, &blockBinding)) {
+    multisample.sampleShadingEnable = VK_TRUE;
+    multisample.minSampleShading    = 1.0f;
+  }
 
   depthStencil.sType             = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
   depthStencil.depthTestEnable   = depthState && (depthState->depthTestEnable

@@ -611,7 +611,8 @@ GPUBindRenderPipeline(GPURenderPassEncoder *pass, GPURenderPipeline *pipeline) {
     frameStatsRecordBindRequest(pass->_stats);
     return;
   }
-  if (pipeline->_imageblockSampleLength > pass->_tileImageblockSampleLength) {
+  if (pipeline->_imageblockSampleLength > pass->_tileImageblockSampleLength
+      || (pipeline->_tileRender && !tileRenderReady(pass))) {
     renderValidationError(pass, "GPUBindRenderPipeline skipped: insufficient imageblock storage");
     return;
   }
@@ -649,6 +650,11 @@ GPUBindRenderPipeline(GPURenderPassEncoder *pass, GPURenderPipeline *pipeline) {
                                   &state,
                                   pipeline->_cullMode,
                                   pipeline->_frontFace);
+
+  /* a fragment's emulated imageblock: the pass's buffer */
+  if (pipeline->_tileRender)
+    tileRenderBind(pass, pipeline->_tileRender);
+
   frameStatsRecordBindEmission(pass->_stats);
   pass->_hasTilePipeline       = false;
   pass->_hasPipeline           = true;

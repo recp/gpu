@@ -90,6 +90,15 @@ enum {
   GPU_USL_INT16 = 1u << 1
 };
 
+/* fragments ordered per pixel on a device (uslRasterOrder): USL's
+ * raster_order atom (Metal's raster order groups, Vulkan's pixel interlock,
+ * D3D12's rasterizer-ordered views); per sample besides (Vulkan's sample
+ * interlock): spv_fragment_shader_sample_interlock */
+enum {
+  GPU_USL_RASTER_ORDER_PIXEL  = 1u << 0,
+  GPU_USL_RASTER_ORDER_SAMPLE = 1u << 1
+};
+
 struct GPUDevice {
   GPUInstance                *inst;
   GPUAdapter                 *adapter;
@@ -145,6 +154,7 @@ struct GPUDevice {
   uint8_t                     uslSubgroupOps;   /* GPU_USL_SUBGROUP_* */
   uint8_t                     uslWide64;        /* GPU_USL_WIDE_* */
   uint8_t                     uslNarrowInt;     /* GPU_USL_INT8, GPU_USL_INT16 */
+  uint8_t                     uslRasterOrder;   /* GPU_USL_RASTER_ORDER_* */
   bool                        uslPortabilitySubset; /* VK_KHR_portability_subset: 64-bit division in words */
   bool                        uslIOF16;
   bool                        uslCubeGradFixup;

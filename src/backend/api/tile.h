@@ -24,7 +24,8 @@
 typedef enum GPUTileBarrier {
   GPU_TILE_BARRIER_RENDER_TO_COMPUTE  = 0, /* the pass's draws and attachments, and earlier tile work and uploads */
   GPU_TILE_BARRIER_COMPUTE_TO_COMPUTE = 1, /* in one compute pass */
-  GPU_TILE_BARRIER_COMPUTE_TO_RENDER  = 2  /* and the attachments the suspended pass stored, for its loads */
+  GPU_TILE_BARRIER_COMPUTE_TO_RENDER  = 2, /* and the attachments the suspended pass stored, for its loads */
+  GPU_TILE_BARRIER_PASS_TO_PASS       = 3  /* an imageblock an earlier pass's fragments and tile work wrote */
 } GPUTileBarrier;
 
 typedef struct GPUTileApi {

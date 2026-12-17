@@ -595,7 +595,7 @@ GPUBeginRenderPass(GPUCommandBuffer *cmdb, const GPURenderPassCreateInfo *info) 
    * every attachment stored (tile.c) */
   tilePass = NULL;
 
-  if (tile && api->tile.emulated && !(tilePass = tilePassBegin(device, info, tile)))
+  if (tile && api->tile.emulated && !(tilePass = tilePassBegin(cmdb, info, tile)))
     return NULL;
 
   if (device->_imageBuffers)

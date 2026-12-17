@@ -179,6 +179,7 @@ typedef struct GPUAdapterVk {
   uint8_t                                               denormIndependence;   /* VkShaderFloatControlsIndependence */
   uint8_t                                               roundingIndependence;
   bool                                                  floatControls2;
+  uint8_t                                               rasterOrder; /* GPU_USL_RASTER_ORDER_*: interlock, enabled */
   bool                                                  qualcommCompiler; /* Qualcomm's own shader compiler, quirks and all */
   bool                                                  portabilitySubset; /* VK_KHR_portability_subset */
   bool                                                  dynamicRendering;

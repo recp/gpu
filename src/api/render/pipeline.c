@@ -22,6 +22,7 @@
 #include "../library_internal.h"
 #include "../pipeline_cache_internal.h"
 #include "../ray_internal.h"
+#include "../tile_internal.h"
 #include "../vertex_internal.h"
 
 #include <us/compiler.h>
@@ -845,8 +846,10 @@ pipelineSetSampleCount(GPURenderPipeline *__restrict pipeline,
 
 static GPUResult
 createRenderPipelineOnce(GPUDevice                         *__restrict device,
-                         const GPURenderPipelineCreateInfo *__restrict info,
+                         const GPURenderPipelineCreateInfo *info,
                          GPURenderPipeline                **__restrict outPipeline) {
+  GPURenderPipelineCreateInfo               blockInfo;
+  GPUTileRender                            *tileRender;
   GPUPipelineCacheKey                       cacheKey;
   const GPUPipelineConstants               *constants;
   GPUApi                                   *api;
@@ -996,9 +999,44 @@ createRenderPipelineOnce(GPUDevice                         *__restrict device,
     return GPU_ERROR_UNSUPPORTED;
   }
 
+  /* a fragment's emulated imageblock (api/tile.c): the pipeline made from
+   * its own compile and layout, its buffer bound by the pass */
+  tileRender = NULL;
+
+  if (api->tile.emulated) {
+    const char *blockEntries[3];
+
+    entryCount = 0u;
+
+    if (mesh) {
+      if (mesh->taskEntry)
+        blockEntries[entryCount++] = mesh->taskEntry;
+      blockEntries[entryCount++] = mesh->meshEntry;
+    } else {
+      blockEntries[entryCount++] = info->vertexEntry;
+    }
+
+    blockEntries[entryCount++] = info->fragmentEntry;
+    result = tileRenderCreate(device, info->library, info->layout, blockEntries, entryCount,
+                              sampleCount, &tileRender);
+
+    if (result != GPU_OK) {
+      pipelineCacheReleaseKey(&cacheKey);
+      return result;
+    }
+
+    if (tileRender) {
+      blockInfo         = *info;
+      blockInfo.layout  = tileRender->layout;
+      blockInfo.library = tileRender->library ? tileRender->library : info->library;
+      info              = &blockInfo;
+    }
+  }
+
   if (api->render.createPipeline) {
     if (!(pipeline = calloc(1, sizeof(*pipeline)))) {
       pipelineCacheReleaseKey(&cacheKey);
+      tileRenderDestroy(tileRender);
       return GPU_ERROR_OUT_OF_MEMORY;
     }
 
@@ -1017,6 +1055,7 @@ createRenderPipelineOnce(GPUDevice                         *__restrict device,
     if (result != GPU_OK) {
       free(pipeline);
       pipelineCacheReleaseKey(&cacheKey);
+      tileRenderDestroy(tileRender);
       return result;
     }
 
@@ -1036,6 +1075,7 @@ createRenderPipelineOnce(GPUDevice                         *__restrict device,
     destroyShaderFunction(info->library, taskFunc);
     destroyShaderFunction(info->library, meshFunc);
     pipelineCacheReleaseKey(&cacheKey);
+    tileRenderDestroy(tileRender);
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
@@ -1047,6 +1087,7 @@ createRenderPipelineOnce(GPUDevice                         *__restrict device,
     destroyShaderFunction(info->library, taskFunc);
     destroyShaderFunction(info->library, meshFunc);
     pipelineCacheReleaseKey(&cacheKey);
+    tileRenderDestroy(tileRender);
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
@@ -1082,6 +1123,7 @@ createRenderPipelineOnce(GPUDevice                         *__restrict device,
     if (result != GPU_OK) {
       GPUDestroyRenderPipeline(pipeline);
       pipelineCacheReleaseKey(&cacheKey);
+      tileRenderDestroy(tileRender);
       return result;
     }
   }
@@ -1092,6 +1134,7 @@ createRenderPipelineOnce(GPUDevice                         *__restrict device,
     if (info->vertex.bufferLayoutCount > 0 && !vertexDesc) {
       GPUDestroyRenderPipeline(pipeline);
       pipelineCacheReleaseKey(&cacheKey);
+      tileRenderDestroy(tileRender);
       return GPU_ERROR_INVALID_ARGUMENT;
     }
 
@@ -1136,6 +1179,7 @@ createRenderPipelineOnce(GPUDevice                         *__restrict device,
   if (!state) {
     GPUDestroyRenderPipeline(pipeline);
     pipelineCacheReleaseKey(&cacheKey);
+    tileRenderDestroy(tileRender);
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
@@ -1144,6 +1188,12 @@ createRenderPipelineOnce(GPUDevice                         *__restrict device,
 ready:
   pipeline->_layout                = info->layout;
   pipeline->_requiredBindGroupMask = requiredBindGroupMask;
+
+  if (tileRender) {
+    pipeline->_tileRender             = tileRender;
+    pipeline->_imageblockSampleLength = tileRender->stride;
+  }
+
   pipeline->_colorTargetCount      = info->colorTargetCount;
 
   for (i = 0; i < info->colorTargetCount; i++) {
@@ -1181,7 +1231,8 @@ GPUGetRenderPipelineImageblockSampleLength(const GPURenderPipeline *pipeline) {
 GPU_EXPORT
 void
 GPUDestroyRenderPipeline(GPURenderPipeline *pipeline) {
-  GPUApi *api;
+  GPUTileRender *tileRender;
+  GPUApi        *api;
 
   if (!pipeline)
     return;
@@ -1190,12 +1241,16 @@ GPUDestroyRenderPipeline(GPURenderPipeline *pipeline) {
     return;
   }
 
+  /* its layout and library outlive the native pipeline */
+  tileRender = pipeline->_tileRender;
+
   if ((api = pipeline->_api) && api->render.destroyRenderPipeline) {
     api->render.destroyRenderPipeline(pipeline);
-    return;
+  } else {
+    free(pipeline);
   }
 
-  free(pipeline);
+  tileRenderDestroy(tileRender);
 }
 
 /* every render pipeline, made here or by a compile job: a failure is

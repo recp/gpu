@@ -245,7 +245,8 @@ shaderEntryImageblock(const GPUShaderLibrary *library,
                       uint32_t               *outBinding);
 
 /* the groups the module's resources take, and the imageblocks' group of the
- * library's own compile (16x16 tiles, one sample). false: no tile kernels */
+ * library's own compile (16x16 tiles, one sample). false: no tile kernels or
+ * fragments with an imageblock */
 GPU_HIDE
 bool
 shaderLibraryTileGroups(const GPUShaderLibrary *library, uint32_t *outModuleGroups, uint32_t *outTileGroup);
@@ -267,6 +268,16 @@ shaderTileCompile(GPUDevice                     *device,
                   const char                    *entryPoint,
                   const char                    *atom,
                   GPUShaderLibrary             **outLibrary);
+
+/* a render pipeline's library for its samples and imageblock group: its
+ * entries alone, compiled from the library's source with that atom */
+GPU_HIDE
+GPUResult
+shaderLibraryTileCompile(GPUShaderLibrary  *library,
+                         const char *const *entries,
+                         uint32_t           entryCount,
+                         const char        *atom,
+                         GPUShaderLibrary **outLibrary);
 
 GPU_HIDE
 uint32_t

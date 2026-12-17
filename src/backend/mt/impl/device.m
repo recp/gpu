@@ -1364,6 +1364,11 @@ mt_createDevice(GPUAdapter   *__restrict adapter,
     device->uslCubeGradFixup = adapterMT->appleFamily1;
   }
 
+  /* raster order groups: USL's raster_order (a fragment's ordered buffers) */
+  if (adapterMT->device.rasterOrderGroupsSupported) {
+    device->uslRasterOrder = GPU_USL_RASTER_ORDER_PIXEL;
+  }
+
   if (@available(macOS 13.0, iOS 16.0, *)) {
     apple7 = [adapterMT->device supportsFamily:MTLGPUFamilyApple7];
 

@@ -739,6 +739,13 @@ vk_tileBarrier(GPUCommandBuffer *cmdb, GPUTileBarrier kind) {
                        VK_ACCESS_SHADER_WRITE_BIT,
                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
       break;
+    case GPU_TILE_BARRIER_PASS_TO_PASS:
+      vk_memoryBarrier(device, command->command,
+                       graphics | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       graphics | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+      break;
     case GPU_TILE_BARRIER_COMPUTE_TO_RENDER:
       vk_memoryBarrier(device, command->command,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | attachments,
