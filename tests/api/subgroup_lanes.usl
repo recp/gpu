@@ -1,0 +1,52 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* subgroups as a kernel sees them: its size, its lane and what the shuffles
+ * read, written for each invocation. on a device without its own, or with
+ * GPU_SUBGROUPS=0, each lane is its own subgroup: size 1, lane 0, a shuffle
+ * reading its own value, a fill-down its fill */
+
+kern(64, 1, 1) lanes_cs(out: &mut [uint] #buffer(0) #group(0), gid: uint #global_id,
+                        lane: uint #subgroup_local_id, size: uint #subgroup_size) {
+  let at = (gid * 4u) as usize
+  out[at] = size
+  out[at + 1] = lane
+  out[at + 2] = simd_shuffle_xor(gid, 1u) + simd_shuffle(gid, lane ^ 1u) * 65536u
+  out[at + 3] = lane_sum(gid)
+}
+
+/* a helper a vertex calls too: one lane wide there, the device's own here */
+fn lane_sum(v: uint) -> uint {
+  return v + simd_shuffle_xor(v, 2u)
+}
+
+kern(64, 1, 1) lanes_relative_cs(out: &mut [uint] #buffer(0) #group(0), gid: uint #global_id) {
+  let at = (gid * 4u) as usize
+  out[at] = simd_shuffle_down(gid, 1u)
+  out[at + 1] = simd_shuffle_up(gid, 1u)
+  out[at + 2] = simd_shuffle_and_fill_down(gid, gid + 1000u, 1u)
+  out[at + 3] = simd_shuffle_and_fill_down(gid, gid + 1000u, 0u)
+}
+
+vert lanes_vs(id: uint #vertex_id) -> float4 {
+  let x = lane_sum(id) & 1u
+  return float4(float(x), float(simd_shuffle_down(id, 1u) >> 1u), 0.0, 1.0)
+}
+
+frag lanes_fs(p: float4 #position) -> float4 {
+  let v = uint(p.x)
+  return float4(float(simd_shuffle_xor(v, 1u) & 255u) / 255.0, float(simd_shuffle_up(v, 1u) & 1u), 0.0, 1.0)
+}

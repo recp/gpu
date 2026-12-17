@@ -164,7 +164,8 @@ shaderLibraryTexelReads(const GPUShaderLibrary *library);
 /* whether a device's shader target has a feature only USL can answer
  * (GPU_FEATURE_DEVICE_FENCE): the target its libraries compile for, made by
  * the same function. With no device, the adapter's backend's own target,
- * the one each device's starts from */
+ * the one each device's starts from. GPU_FEATURE_SUBGROUPS, with no device:
+ * whether every stage's can be one lane wide */
 GPU_HIDE
 bool
 shaderTargetSupportsFeature(const GPUAdapter *adapter,

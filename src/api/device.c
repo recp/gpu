@@ -270,12 +270,68 @@ builtinSupportedFeature(const GPUApi *api, GPUFeature feature) {
   }
 }
 
+/* the device's own subgroups. GPU_SUBGROUPS=0: as on a device without them (tests) */
+
+GPU_HIDE
+bool
+adapterOwnSubgroups(const GPUAdapter *adapter) {
+  const char *own;
+  GPUApi     *api;
+
+  if (((own = getenv("GPU_SUBGROUPS")) && own[0] == '0') || !(api = adapterApi(adapter))) {
+    return false;
+  }
+
+  return api->device.supportsFeature ? api->device.supportsFeature(adapter, GPU_FEATURE_SUBGROUPS)
+                                     : builtinSupportedFeature(api, GPU_FEATURE_SUBGROUPS);
+}
+
+/* every stage, vertex to callable */
+#define GPU_SUBGROUP_STAGE_BITS ((GPU_SHADER_STAGE_CALLABLE_BIT << 1u) - 1u)
+
+/* the stages whose subgroups are the device's own (every operation USL has but
+ * relative shuffles, which a stage may lack: those entries are refused there);
+ * the others' are one lane wide */
+
+GPU_HIDE
+GPUShaderStageFlags
+adapterSubgroupStages(const GPUAdapter *adapter) {
+  GPUShaderStageFlags stages;
+  GPUShaderStageFlags stage;
+  GPUApi             *api;
+
+  if (!adapterOwnSubgroups(adapter) || !(api = adapterApi(adapter))) {
+    return 0u;
+  }
+
+  if (!api->device.supportsSubgroupOperations) {
+    return GPU_SUBGROUP_STAGE_BITS;
+  }
+
+  for (stages = 0u, stage = 1u; stage & GPU_SUBGROUP_STAGE_BITS; stage <<= 1u) {
+    if (api->device.supportsSubgroupOperations(adapter,
+                                               stage,
+                                               GPU_BACKEND_SUBGROUP_OPERATION_BASIC_BIT
+                                                 | GPU_BACKEND_SUBGROUP_OPERATION_SHUFFLE_BIT)) {
+      stages |= stage;
+    }
+  }
+
+  return stages;
+}
+
 static bool
 adapterSupportsFeature(const GPUAdapter *adapter, GPUFeature feature) {
   GPUApi *api;
 
   if (!knownFeature(feature)) {
     return false;
+  }
+
+  /* subgroups everywhere: the device's own, or one lane wide where it has
+   * none (USL's lowering, its answer) */
+  if (feature == GPU_FEATURE_SUBGROUPS) {
+    return adapterOwnSubgroups(adapter) || shaderTargetSupportsFeature(adapter, NULL, feature);
   }
 
   /* a backend pacing on the platform's clock paces wherever there is one */
@@ -311,10 +367,14 @@ backendSupportsFeature(const GPUAdapter *adapter, GPUFeature feature) {
          && api->device.supportsFeature((GPUAdapter *)adapter, feature);
 }
 
-/* the features a backend creates its device with: subgroup matrices only
- * where it has its own */
+/* the features a backend creates its device with: subgroups and subgroup
+ * matrices only where it has its own */
 static uint64_t
 backendFeatureMask(const GPUAdapter *adapter, uint64_t mask) {
+  if ((mask & featureBit(GPU_FEATURE_SUBGROUPS)) != 0u && !adapterOwnSubgroups(adapter)) {
+    mask &= ~featureBit(GPU_FEATURE_SUBGROUPS);
+  }
+
   if ((mask & featureBit(GPU_FEATURE_SUBGROUP_MATRIX)) != 0u
       && !backendSupportsFeature(adapter, GPU_FEATURE_SUBGROUP_MATRIX)) {
     mask &= ~featureBit(GPU_FEATURE_SUBGROUP_MATRIX);
@@ -555,6 +615,14 @@ fillAdapterLimits(const GPUAdapter *adapter, GPULimits *limits) {
   fillDefaultLimits(limits);
   if ((api = adapterApi(adapter)) && api->device.getLimits) {
     api->device.getLimits(adapter, limits);
+  }
+
+  /* with none of the device's own, subgroups are one lane wide */
+  limits->subgroupStages = adapterSubgroupStages(adapter);
+
+  if (!limits->subgroupStages && adapterSupportsFeature(adapter, GPU_FEATURE_SUBGROUPS)) {
+    limits->minSubgroupSize = 1u;
+    limits->maxSubgroupSize = 1u;
   }
 }
 
@@ -1291,7 +1359,9 @@ initSubgroupMatrixDevice(GPUDevice *device) {
     }
   }
 
-  if (!GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUPS)) {
+  /* kernels one lane wide (subgroupStages without compute): one lane holds
+   * them whole, as USL's lane atom says */
+  if (!(device->subgroupStages & GPU_SHADER_STAGE_COMPUTE_BIT)) {
     return;
   }
 
@@ -1331,6 +1401,9 @@ finalizeDevice(GPUAdapter *adapter,
     device->adapter = adapter;
   if (device->_api != api)
     device->_api = api;
+
+  /* subgroups the device's own in these stages, one lane wide in the others */
+  device->subgroupStages = (enabledFeatureMask & featureBit(GPU_FEATURE_SUBGROUPS)) ? adapterSubgroupStages(adapter) : 0u;
 
   if ((enabledFeatureMask & (1ull << GPU_FEATURE_VARIABLE_RATE_SHADING)) != 0u
       && GPUGetVRSCapabilitiesEXT(adapter, &device->vrsCapabilities) != GPU_OK) {
@@ -1911,6 +1984,12 @@ GPUGetDeviceCapabilities(const GPUDevice       *device,
   memset(outCaps, 0, sizeof(*outCaps));
   outCaps->enabled = device->enabledFeatures;
   fillAdapterLimits(device->adapter, &outCaps->limits);
+
+  /* the subgroups the device was made with */
+  if (GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUPS) && !(outCaps->limits.subgroupStages = device->subgroupStages)) {
+    outCaps->limits.minSubgroupSize = 1u;
+    outCaps->limits.maxSubgroupSize = 1u;
+  }
 
   return GPU_OK;
 }

@@ -180,6 +180,8 @@ struct GPUDevice {
   bool                        uslStorageExtAccess;
   bool                        uslStorageExtFormats;
   bool                        uslBoundedDescriptorIndexing;
+  GPUShaderStageFlags         subgroupStages; /* SUBGROUPS enabled: the stages with the device's own, the
+                                                 others one lane wide (USL_SUBGROUP_LANE_ATOM_PREFIX) */
   bool                        uslUntypedPointers;
   GPUFeature                  enabledFeatureStorage[GPU_FEATURE_DEVICE_FENCE + 1u];
   uint64_t                    imageBufferFormats; /* USL texel formats whose read-write images are buffers */
@@ -463,5 +465,15 @@ deviceValidationEnabled(const GPUDevice *device) {
          && device->runtimeConfig.validationMode != GPU_VALIDATION_OFF;
 }
 #endif
+
+/* the device's own subgroups (GPU_SUBGROUPS=0: none, for tests) and the
+ * stages they are in; elsewhere GPU_FEATURE_SUBGROUPS is one lane wide */
+GPU_HIDE
+bool
+adapterOwnSubgroups(const GPUAdapter *adapter);
+
+GPU_HIDE
+GPUShaderStageFlags
+adapterSubgroupStages(const GPUAdapter *adapter);
 
 #endif /* gpu_device_internal_h */

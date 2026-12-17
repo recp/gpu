@@ -813,7 +813,9 @@ shaderEntriesUnsupported(const GPUDevice     *device,
 
     unsupported = unsupported || groupRequiresIndexing;
 
-    if (!unsupported && entry->subgroup_operation_flags != USL_RUNTIME_SUBGROUP_OPERATION_NONE) {
+    /* in a stage without the device's own, subgroups are one lane wide: any entry runs */
+    if (!unsupported && entry->subgroup_operation_flags != USL_RUNTIME_SUBGROUP_OPERATION_NONE
+        && (!shaderVisibilityFromUSLStage(entry->stage, &stage) || (device->subgroupStages & stage))) {
       unsupported = !api->device.supportsSubgroupOperations
                     || !shaderVisibilityFromUSLStage(entry->stage, &stage)
                     || !subgroupOperationsFromUSL(entry->subgroup_operation_flags, &operations)
@@ -2899,6 +2901,40 @@ createShaderLibraryFromBinary(GPUDevice                        *device,
                                               outLibrary);
 }
 
+/* every stage, vertex to callable */
+#define GPU_SUBGROUP_ALL_STAGES ((GPU_SHADER_STAGE_CALLABLE_BIT << 1u) - 1u)
+
+/* USL's stages (1 << USLRuntimeStage) of GPU-C's: a node is a compute entry */
+
+static uint32_t
+uslSubgroupLaneStages(GPUShaderStageFlags stages) {
+  static const struct {
+    GPUShaderStageFlags stage;
+    uint32_t            usl;
+  } map[] = {
+    {GPU_SHADER_STAGE_VERTEX_BIT,         1u << USL_RUNTIME_STAGE_VERTEX},
+    {GPU_SHADER_STAGE_FRAGMENT_BIT,       1u << USL_RUNTIME_STAGE_FRAGMENT},
+    {GPU_SHADER_STAGE_COMPUTE_BIT,        1u << USL_RUNTIME_STAGE_COMPUTE | 1u << USL_RUNTIME_STAGE_NODE},
+    {GPU_SHADER_STAGE_TASK_BIT,           1u << USL_RUNTIME_STAGE_TASK},
+    {GPU_SHADER_STAGE_MESH_BIT,           1u << USL_RUNTIME_STAGE_MESH},
+    {GPU_SHADER_STAGE_RAY_GENERATION_BIT, 1u << USL_RUNTIME_STAGE_RAY_GENERATION},
+    {GPU_SHADER_STAGE_MISS_BIT,           1u << USL_RUNTIME_STAGE_MISS},
+    {GPU_SHADER_STAGE_CLOSEST_HIT_BIT,    1u << USL_RUNTIME_STAGE_CLOSEST_HIT},
+    {GPU_SHADER_STAGE_ANY_HIT_BIT,        1u << USL_RUNTIME_STAGE_ANY_HIT},
+    {GPU_SHADER_STAGE_INTERSECTION_BIT,   1u << USL_RUNTIME_STAGE_INTERSECTION},
+    {GPU_SHADER_STAGE_CALLABLE_BIT,       1u << USL_RUNTIME_STAGE_CALLABLE}
+  };
+  uint32_t usl;
+  uint32_t i;
+
+  for (i = 0u, usl = 0u; i < GPU_ARRAY_LEN(map); i++) {
+    if (stages & map[i].stage)
+      usl |= map[i].usl;
+  }
+
+  return usl;
+}
+
 /* the USL target a device's libraries compile for: the backend's own
  * (usl_target.h), then the device's profile and the atoms its features and
  * quirks name. outTarget points at targetAtoms (GPU_USL_TARGET_ATOMS), which
@@ -2915,6 +2951,7 @@ deviceUSLTarget(const GPUDevice       *device,
   uint32_t      targetAtomCount;
   uint32_t      floatModeIndex;
   uint32_t      floatAtomicIndex;
+  uint32_t      lanes;
 
   if (!(api = deviceApi(device))) {
     return GPU_ERROR_BACKEND_FAILURE;
@@ -2948,7 +2985,7 @@ deviceUSLTarget(const GPUDevice       *device,
       }
     }
 
-    if (GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUPS)) {
+    if (device->subgroupStages != 0u) {
       if (us_cap_atom_init(&targetAtoms[targetAtomCount++],
                            USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE,
                            USL_SEMANTIC_FEATURE_ID_SUBGROUP,
@@ -3113,7 +3150,7 @@ deviceUSLTarget(const GPUDevice       *device,
       }
     }
 
-    if (GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUPS)) {
+    if (device->subgroupStages != 0u) {
       if (us_cap_atom_init(&targetAtoms[targetAtomCount++],
                            USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE,
                            USL_SEMANTIC_FEATURE_ID_SUBGROUP,
@@ -3205,12 +3242,12 @@ deviceUSLTarget(const GPUDevice       *device,
 
     /* wave ops for USL's own use (half stores paired across lanes), apart
      * from the subgroups an app enables for its own shaders */
-    if (device->adapter && GPUIsFeatureSupported(device->adapter, GPU_FEATURE_SUBGROUPS)
+    if (device->adapter && adapterOwnSubgroups(device->adapter)
         && us_cap_atom_text(&targetAtoms[targetAtomCount++], "hlsl_wave_ops") != USLOk) {
       return GPU_ERROR_BACKEND_FAILURE;
     }
 
-    if (GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUPS)) {
+    if (device->subgroupStages != 0u) {
       if (us_cap_atom_init(&targetAtoms[targetAtomCount++],
                            USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE,
                            USL_SEMANTIC_FEATURE_ID_SUBGROUP,
@@ -3271,7 +3308,7 @@ deviceUSLTarget(const GPUDevice       *device,
       return GPU_ERROR_BACKEND_FAILURE;
     }
 
-    if (GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUPS)) {
+    if (device->subgroupStages != 0u) {
       if (us_cap_atom_init(&targetAtoms[targetAtomCount++],
                            USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE,
                            USL_SEMANTIC_FEATURE_ID_SUBGROUP,
@@ -3310,7 +3347,7 @@ deviceUSLTarget(const GPUDevice       *device,
       }
     }
 
-    if (GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUPS)) {
+    if (device->subgroupStages != 0u) {
       if (us_cap_atom_init(&targetAtoms[targetAtomCount++],
                            USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE,
                            USL_SEMANTIC_FEATURE_ID_SUBGROUP,
@@ -3389,6 +3426,19 @@ deviceUSLTarget(const GPUDevice       *device,
              (unsigned long long)device->imageBufferFormats);
 
     if (us_cap_atom_text(&targetAtoms[targetAtomCount++], imageBuffers) != USLOk) {
+      return GPU_ERROR_BACKEND_FAILURE;
+    }
+  }
+
+  /* subgroups one lane wide in the stages without the device's own */
+
+  if (GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUPS)
+      && (lanes = uslSubgroupLaneStages(~device->subgroupStages)) != 0u) {
+    char subgroupLanes[USL_CAPABILITY_ATOM_TEXT_MAX];
+
+    snprintf(subgroupLanes, sizeof(subgroupLanes), USL_SUBGROUP_LANE_ATOM_PREFIX "%x", lanes);
+
+    if (us_cap_atom_text(&targetAtoms[targetAtomCount++], subgroupLanes) != USLOk) {
       return GPU_ERROR_BACKEND_FAILURE;
     }
   }
@@ -3621,6 +3671,18 @@ shaderTargetSupportsFeature(const GPUAdapter *adapter,
   USLCapabilityAtomDesc targetAtoms[GPU_USL_TARGET_ATOMS];
   USLTargetSpec         target;
   GPUApi               *api;
+  char                  lanes[USL_CAPABILITY_ATOM_TEXT_MAX];
+
+  /* subgroups: whether the backend's target can run every stage's one lane
+   * wide (a device's own answer: GPUIsFeatureEnabled) */
+  if (feature == GPU_FEATURE_SUBGROUPS) {
+    snprintf(lanes, sizeof(lanes), USL_SUBGROUP_LANE_ATOM_PREFIX "%x", uslSubgroupLaneStages(GPU_SUBGROUP_ALL_STAGES));
+
+    return !device && (api = adapterApi(adapter)) && uslDefaultTarget(api->backend, &target)
+           && us_cap_atom_text(&targetAtoms[0], lanes) == USLOk
+           && us_target_extra_atoms(&target, targetAtoms, 1u) == USLOk
+           && us_target_supports_feature(&target, USL_SEMANTIC_FEATURE_ID_SUBGROUP);
+  }
 
   if (feature != GPU_FEATURE_DEVICE_FENCE) {
     return false;

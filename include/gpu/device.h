@@ -119,6 +119,10 @@ typedef enum GPUFeature {
   GPU_FEATURE_PIPELINE_STATISTICS = 2,
   GPU_FEATURE_INDIRECT_DRAW       = 3,
   GPU_FEATURE_MULTI_DRAW          = 4,
+
+  /* every device: its own subgroups, or one lane wide in the stages without
+   * them (GPULimits.subgroupStages); 8x8 subgroup matrices with them (one
+   * lane holds a whole one) */
   GPU_FEATURE_SUBGROUPS           = 5,
   GPU_FEATURE_SHADER_F16          = 6,
 
@@ -232,6 +236,12 @@ typedef struct GPULimits {
   uint32_t maxSubgroupSize;
   uint64_t minTexelBufferOffsetAlignment; /* GPU_BINDING_TEXEL_BUFFER offsets */
   uint32_t maxTexelBufferElements;        /* texels in one texel buffer view; 0: none */
+
+  /* the stages whose subgroups are the device's own, min/maxSubgroupSize
+   * theirs. GPU_FEATURE_SUBGROUPS runs the others' one lane wide: a subgroup
+   * of one invocation, its size 1, its lane 0, a shuffle reading its own
+   * value. none: every stage's, and the sizes 1 */
+  GPUShaderStageFlags subgroupStages;
 } GPULimits;
 
 typedef struct GPUAdapterCapabilities {

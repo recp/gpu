@@ -882,6 +882,60 @@ if(GPU_BUILD_DX12 AND WIN32)
     SKIP_RETURN_CODE 77 LABELS "library;subgroup;dx12" TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 
+# subgroups everywhere: the device's own, or one lane wide where it has none
+# (src/api/device.c; GPU_SUBGROUPS=0 runs the adapter as if it had none). a
+# kernel's size, lane and shuffles read back agree with the limits
+
+set(GPU_USL_FIXTURE_TARGET_CAPS subgroup)
+gpu_add_usl_fixtures(GPU_SUBGROUP_LANES_FIXTURE metal api-subgroup-lanes
+  "${CMAKE_CURRENT_SOURCE_DIR}/subgroup_lanes.usl")
+unset(GPU_USL_FIXTURE_TARGET_CAPS)
+
+add_executable(gpu-subgroup-lanes-test subgroup_lanes.c runner.c ${GPU_SUBGROUP_LANES_FIXTURE})
+
+set_target_properties(gpu-subgroup-lanes-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-subgroup-lanes-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-subgroup-lanes-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-subgroup-lanes-test PRIVATE gpu)
+
+set(gpu_subgroup_lanes_backends)
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  list(APPEND gpu_subgroup_lanes_backends metal)
+endif()
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  list(APPEND gpu_subgroup_lanes_backends vulkan)
+endif()
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  list(APPEND gpu_subgroup_lanes_backends webgpu)
+endif()
+if(GPU_BUILD_DX12 AND WIN32)
+  list(APPEND gpu_subgroup_lanes_backends dx12)
+endif()
+
+foreach(backend IN LISTS gpu_subgroup_lanes_backends)
+  foreach(mode own one)
+    add_test(NAME subgroup-lanes-${backend}-${mode}
+      COMMAND gpu-subgroup-lanes-test ${backend} ${GPU_SUBGROUP_LANES_FIXTURE})
+    set(env)
+    if(mode STREQUAL "one")
+      list(APPEND env GPU_SUBGROUPS=0)
+    endif()
+    if(backend STREQUAL "metal")
+      list(APPEND env MTL_DEBUG_LAYER=1)
+    elseif(backend STREQUAL "vulkan")
+      list(APPEND env ${gpu_tile_kernels_env})
+    endif()
+    set_tests_properties(subgroup-lanes-${backend}-${mode} PROPERTIES
+      ENVIRONMENT "${env}"
+      SKIP_RETURN_CODE 77 LABELS "subgroup;${backend}" TIMEOUT 120 RUN_SERIAL TRUE)
+  endforeach()
+endforeach()
+
 # a kernel that never ends doesn't take its queue's waits with it, once the
 # system gives up on the work stalled behind it. Metal does in seconds; on
 # MoltenVK nothing ever gives up, and real drivers reset the GPU for it, which

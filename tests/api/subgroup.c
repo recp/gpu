@@ -85,8 +85,9 @@ gpu_subgroupValidateRelative(const GPULimits *limits,
   }
 
   if (!limits || subgroupSize == 0u
-      || subgroupSize < limits->minSubgroupSize
-      || subgroupSize > limits->maxSubgroupSize
+      || (!(limits->subgroupStages & GPU_SHADER_STAGE_COMPUTE_BIT) && subgroupSize != 1u)
+      || ((limits->subgroupStages & GPU_SHADER_STAGE_COMPUTE_BIT)
+          && (subgroupSize < limits->minSubgroupSize || subgroupSize > limits->maxSubgroupSize))
       || (GPU_SUBGROUP_TEST_VALUE_COUNT % subgroupSize) != 0u) {
     fprintf(stderr, "subgroup relative size is invalid: %u\n", subgroupSize);
     return 0;
@@ -253,7 +254,8 @@ gpu_subgroupRun(GPUDevice       *device,
     }
   } else {
     for (uint32_t readbackIndex = 0u; readbackIndex < GPU_SUBGROUP_TEST_VALUE_COUNT; readbackIndex++) {
-      if (output[readbackIndex] != input[readbackIndex ^ 1u]) {
+      /* one lane wide where compute has none of the device's own: a shuffle reads its own value */
+      if (output[readbackIndex] != input[readbackIndex ^ ((limits->subgroupStages & GPU_SHADER_STAGE_COMPUTE_BIT) ? 1u : 0u)]) {
         fprintf(stderr, "subgroup shuffle mismatch at %u: %u\n", readbackIndex, output[readbackIndex]);
         goto cleanup;
       }

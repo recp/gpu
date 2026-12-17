@@ -46,7 +46,7 @@ kern(64, 1, 1) refusal_subgroup(out: &mut [float] #buffer(0) #group(0), gid: uin
   out[gid as usize] = float(simd_shuffle_xor(gid, 1u))
 }
 
-/* subgroups in a vertex: some devices have them in fragments and kernels only */
+/* subgroups in a vertex: some devices have them in fragments and kernels only, one lane wide here */
 vert refusal_subgroup_vs(id: uint #vertex_id) -> float4 {
   let lane = simd_shuffle_xor(id, 1u)
   return float4(float(lane & 1u), float(id >> 1u), 0.0, 1.0)

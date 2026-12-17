@@ -17,7 +17,7 @@
 /* a library whose entries need different device features loads on a device
  * without them: its ordinary kernel runs and its ordinary render pipeline is
  * made, and only the pipelines of entries needing a feature the device hasn't
- * enabled (or lacks in that stage, or for that matrix) are refused,
+ * enabled (or for that matrix) are refused,
  * GPU_ERROR_UNSUPPORTED. first with compute alone, then with halves,
  * subgroups, subgroup matrices and imageblocks where the adapter has them
  * (never tile shaders, so the tile kernel stays refused) */
@@ -231,12 +231,10 @@ er_device(ERTest *t, GPUAdapter *adapter, const void *bytecode, uint64_t size, c
   GPURenderPipeline   *render     = NULL;
   GPUTilePipeline     *tile       = NULL;
   GPUResult            result;
-  bool                 f16, subgroups, matrices, webgpu, metal;
+  bool                 f16, subgroups, matrices;
   uint32_t             failures;
 
   failures = t->failures;
-  webgpu   = strcmp(t->backend, "webgpu") == 0;
-  metal    = strcmp(t->backend, "metal") == 0;
 
   deviceInfo.chain.sType           = GPU_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
   deviceInfo.chain.structSize      = sizeof(deviceInfo);
@@ -282,12 +280,9 @@ er_device(ERTest *t, GPUAdapter *adapter, const void *bytecode, uint64_t size, c
   GPUDestroyComputePipeline(compute);
   compute = NULL;
 
-  /* subgroups in a vertex: WebGPU has none there, Metal has; others answer for their device */
+  /* subgroups in a vertex: the device's own where it has them there, one lane wide where not (WebGPU's) */
   result = er_render(t, "refusal_subgroup_vs", &render);
-  er_expect(t, "refusal_subgroup_vs", result,
-            !subgroups || webgpu ? result == GPU_ERROR_UNSUPPORTED
-            : metal              ? result == GPU_OK
-                                 : result == GPU_OK || result == GPU_ERROR_UNSUPPORTED);
+  er_expect(t, "refusal_subgroup_vs", result, result == (subgroups ? GPU_OK : GPU_ERROR_UNSUPPORTED));
   GPUDestroyRenderPipeline(render);
   render = NULL;
 
