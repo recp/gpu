@@ -15,7 +15,7 @@
  */
 
 #include <gpu/gpu.h>
-#include "../../src/api/cmdqueue_internal.h"
+#include "../../src/backend/mt/common.h"
 #import <Metal/Metal.h>
 #include <assert.h>
 #include <stdatomic.h>
@@ -33,21 +33,96 @@ wake(void *user) {
 }
 
 static void
-holdQueue(GPUQueue *queue, GPUSemaphore *gate, GPUFence *fence) {
+submitHeld(GPUQueue *queue, GPUCommandBuffer **commands, uint32_t count,
+           GPUSemaphore *gate, GPUFence *fence) {
   GPUQueueSubmitExInfo  submit = {0};
   GPUQueueSemaphoreWait wait   = {0};
-  GPUCommandBuffer     *command;
 
-  assert(GPUAcquireCommandBuffer(queue, "uploader ready gate", &command) == GPU_OK);
   wait.semaphore            = gate;
   wait.value                = 1u;
   wait.waitStages           = GPU_STAGE_TRANSFER;
-  submit.ppCommandBuffers   = &command;
-  submit.commandBufferCount = 1u;
+  submit.ppCommandBuffers   = commands;
+  submit.commandBufferCount = count;
   submit.pWaits             = &wait;
   submit.waitCount          = 1u;
   submit.fence              = fence;
   assert(GPUQueueSubmitEx(queue, &submit) == GPU_OK);
+}
+
+static void
+holdQueue(GPUQueue *queue, GPUSemaphore *gate, GPUFence *fence) {
+  GPUCommandBuffer *command;
+
+  assert(GPUAcquireCommandBuffer(queue, "uploader ready gate", &command) == GPU_OK);
+  submitHeld(queue, &command, 1u, gate, fence);
+}
+
+/* block the producer, overwrite its output through the staging queue, then
+ * consume it on the original queue. neither handoff may run out of order. */
+static void
+checkTransfer(GPUDevice *device, GPUQueue *queue, uint32_t count) {
+  GPUQueueSubmitInfo      submit = {0};
+  GPUBufferCreateInfo     info   = {0};
+  GPUBufferCopyRegion     region = {0};
+  MTCommandQueue         *native = mt_commandQueue(queue);
+  GPUCommandBuffer       *commands[2];
+  GPUTransferPassEncoder *pass;
+  GPUBuffer              *source, *target;
+  GPUSemaphore           *gate;
+  GPUFence               *held, *done;
+  uint8_t                 bytes[256], actual[256];
+  uint64_t                before;
+  uint32_t                i;
+
+  info.sizeBytes   = sizeof(bytes);
+  info.usage       = GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST;
+  region.sizeBytes = sizeof(bytes);
+  assert(GPUCreateBuffer(device, &info, &source) == GPU_OK);
+  assert(GPUCreateBuffer(device, &info, &target) == GPU_OK);
+  assert(GPUCreateSemaphore(device, NULL, &gate) == GPU_OK);
+  assert(GPUCreateFence(device, NULL, &held) == GPU_OK);
+  assert(GPUCreateFence(device, NULL, &done) == GPU_OK);
+  memset(bytes, 0x35, sizeof(bytes));
+  assert(GPUQueueWriteBuffer(queue, source, 0u, bytes, sizeof(bytes)) == GPU_OK);
+  assert(GPUQueueReadBuffer(queue, source, 0u, actual, sizeof(actual)) == GPU_OK);
+  assert(!memcmp(actual, bytes, sizeof(bytes)));
+  before = native->transferValue;
+
+  assert(count && count <= GPU_ARRAY_LEN(commands));
+  for (i = 0u; i < count; i++)
+    assert(GPUAcquireCommandBuffer(queue, "producer", &commands[i]) == GPU_OK);
+  assert((pass = GPUBeginTransferPass(commands[count - 1u], NULL)));
+  GPUCopyBufferToBuffer(pass, source, target, &region);
+  GPUEndTransferPass(pass);
+  submitHeld(queue, commands, count, gate, held);
+  assert(native->transferValue == before);
+
+  memset(bytes, 0xc7, sizeof(bytes));
+  assert(GPUQueueWriteBuffer(queue, target, 0u, bytes, sizeof(bytes)) == GPU_OK);
+  if (native->mode == MTCommandMode4)
+    assert(native->transferValue == before + 1u);
+
+  assert(GPUAcquireCommandBuffer(queue, "consumer", &commands[0]) == GPU_OK);
+  assert((pass = GPUBeginTransferPass(commands[0], NULL)));
+  GPUCopyBufferToBuffer(pass, target, source, &region);
+  GPUEndTransferPass(pass);
+  submit.ppCommandBuffers   = commands;
+  submit.commandBufferCount = 1u;
+  submit.fence              = done;
+  assert(GPUQueueSubmit(queue, &submit) == GPU_OK);
+  if (native->mode == MTCommandMode4)
+    assert(native->transferValue == before + 2u);
+  assert(!GPUIsFenceSignaled(held) && !GPUIsFenceSignaled(done));
+  ((__bridge id<MTLSharedEvent>)gate->_priv).signaledValue = 1u;
+  assert(GPUWaitFence(done, WAIT_NS) == GPU_OK);
+  assert(GPUWaitFence(held, WAIT_NS) == GPU_OK);
+  assert(GPUQueueReadBuffer(queue, source, 0u, actual, sizeof(actual)) == GPU_OK);
+  assert(!memcmp(actual, bytes, sizeof(bytes)));
+  GPUDestroyFence(done);
+  GPUDestroyFence(held);
+  GPUDestroySemaphore(gate);
+  GPUDestroyBuffer(target);
+  GPUDestroyBuffer(source);
 }
 
 static void
@@ -182,7 +257,9 @@ main(void) {
 
     queue = GPUGetQueue(device, GPU_QUEUE_GRAPHICS, 0u);
     assert(queue);
+    checkTransfer(device, queue, 1u);
     checkReady(device, queue, false);
+    checkTransfer(device, queue, 2u);
     checkReady(device, queue, true);
     GPUDestroyDevice(device);
     GPUDestroyInstance(instance);

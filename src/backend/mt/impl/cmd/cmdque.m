@@ -1080,6 +1080,23 @@ mt_trimTransferStaging(GPUQueue *queue, MTCommandQueue *native) {
   }
 }
 
+#if MT_HAS_METAL4
+/* under the submit lock, signal once for all preceding Metal 4 work when
+ * the classic transfer queue, an uploader or a present needs its value.
+ * ordinary submissions still get their own completion and fence. */
+static uint64_t
+mt_transferPoint(MTCommandQueue *queue) {
+  if (queue->transferPending) {
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+      [queue->modern signalEvent:queue->transferEvent value:++queue->transferValue];
+      queue->transferPending = false;
+    }
+  }
+
+  return queue->transferValue;
+}
+#endif
+
 GPU_HIDE
 GPUResult
 mt_beginTransfer(GPUQueue                  *queue,
@@ -1166,7 +1183,7 @@ mt_beginTransfer(GPUQueue                  *queue,
 #if MT_HAS_METAL4
     if (native->mode == MTCommandMode4) {
       [slot->command encodeWaitForEvent:native->transferEvent
-                                 value:native->transferValue];
+                                 value:mt_transferPoint(native)];
     }
 #endif
     slot->blit    = [[slot->command blitCommandEncoder] retain];
@@ -1791,10 +1808,10 @@ mt_cmdbufCommit(GPUCommandBuffer *__restrict cmdb) {
       [queue->modern commit:buffers
                       count:1u
                     options:options];
-      [queue->modern signalEvent:queue->transferEvent
-                          value:++queue->transferValue];
+      queue->transferPending = true;
 
       if (drawable) {
+        mt_transferPoint(queue);
         /* a transaction shows the layer's contents at its commit, so its
          * drawable goes finished, as classic's after waitUntilScheduled:
          * one signalled on the queue never reaches the screen there,
@@ -1922,8 +1939,7 @@ mt_submitCommandBuffers(GPUQueue                *__restrict queueHandle,
     }
 
     [queue->modern commit:modern count:count options:options];
-    [queue->modern signalEvent:queue->transferEvent
-                        value:++queue->transferValue];
+    queue->transferPending = true;
     return GPU_OK;
   }
 
@@ -1992,7 +2008,7 @@ mt_uploadProgress(GPUQueue *queue, bool completed) {
   if (native->mode != MTCommandMode4)
     return 0u;
 
-  return completed ? native->transferEvent.signaledValue : native->transferValue;
+  return completed ? native->transferEvent.signaledValue : mt_transferPoint(native);
 }
 
 static GPUResult

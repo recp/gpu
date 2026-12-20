@@ -335,6 +335,7 @@ typedef struct MTCommandQueue {
   uint32_t            nextTransferSlot;
   uint32_t            transfersSinceLarge; /* transfer batches begun since one needed large staging */
   bool                transferOpen;
+  bool                transferPending; /* Metal 4 commits since the last transfer event */
   bool                pendingSparseBarrier;
   bool                shaderValidation;
 
