@@ -27,9 +27,11 @@ typedef struct MTBufferDescriptorArray {
 } MTBufferDescriptorArray;
 
 typedef struct MTBindGroup {
+  id                     *texels; /* a texture-buffer view per texel binding, indexed by layout entry */
+  id                      residency;
+  atomic_uint             uses;
   uint32_t                arrayCount;
   uint32_t                layoutEntryCount;
-  id                     *texels; /* a texture-buffer view a texel binding, by layout entry; NULL with none */
   MTBufferDescriptorArray arrays[];
 } MTBindGroup;
 
@@ -37,6 +39,7 @@ typedef struct MTBindGroupScan {
   uint32_t arrayCount;
   uint32_t layoutEntryCount;
   uint32_t texelCount;
+  uint32_t hostBuffers;
 } MTBindGroupScan;
 
 typedef struct MTBindGroupBuild {
@@ -126,6 +129,9 @@ mt_scanBindGroup(void *ctx, const GPUBindGroupBindingView *binding) {
 
   if (binding->bindingType == GPU_BINDING_TEXEL_BUFFER) {
     scan->texelCount++;
+  } else if (binding->visibility == GPU_SHADER_STAGE_COMPUTE_BIT
+             && binding->kind == GPUBindKindBuffer && binding->buffer && binding->buffer->_hostImported) {
+    scan->hostBuffers++;
   }
 }
 
@@ -294,6 +300,9 @@ static GPUResult
 mt_createBindGroup(GPUDevice *device, GPUBindGroup *group) {
   MTBindGroupBuild build;
   MTBindGroupScan  scan;
+#if MT_HAS_METAL4
+  GPUBindGroupPriv *priv;
+#endif
   MTBindGroup     *native;
   uint32_t        *recordMap;
   size_t           storageSize;
@@ -311,6 +320,18 @@ mt_createBindGroup(GPUDevice *device, GPUBindGroup *group) {
   }
 
   if (scan.arrayCount == 0u && scan.texelCount == 0u) {
+#if MT_HAS_METAL4
+    /* immutable imported buffers have fixed addresses and no pooled heaps.
+     * other groups keep their existing per-command residency. */
+    priv = group->_priv;
+    if (scan.hostBuffers && scan.hostBuffers == priv->count && priv->count <= MT_BIND_GROUP_BUFFER_COUNT
+        && !priv->bindless && !priv->dynamicOffsetCount
+        && ((GPUDeviceMT *)device->_priv)->commandMode == MTCommandMode4
+        && (native = calloc(1, sizeof(*native)))) {
+      atomic_init(&native->uses, 0u);
+      group->_native = native;
+    }
+#endif
     return GPU_OK;
   }
 
@@ -440,6 +461,7 @@ mt_destroyBindGroup(GPUBindGroup *group) {
   }
 
   mt_releaseTexels(native);
+  [native->residency release];
   free(native);
   group->_native = NULL;
 }
@@ -1274,6 +1296,97 @@ mt_bindRenderGroup(GPURenderPassEncoder *pass,
          && ctx.valid;
 }
 
+#if MT_HAS_METAL4
+/* building a set costs several submissions on M6. give short-lived groups
+ * the direct buffer path. one encoder builds, concurrent readers never wait. */
+static id
+mt_hostResidency(GPUDeviceMT *device, MTBindGroup *native, GPUBindGroupPriv *priv) {
+  enum { BUILD = 5u, READY = BUILD + 1u };
+  id<MTLAllocation>          buffers[MT_BIND_GROUP_BUFFER_COUNT];
+  MTLResidencySetDescriptor *desc;
+  id<MTLResidencySet>        set;
+  uint32_t                   uses, i;
+
+  uses = atomic_load_explicit(&native->uses, memory_order_acquire);
+  if (uses == READY)
+    return native->residency;
+
+  if (uses >= BUILD)
+    return nil;
+
+  if (!atomic_compare_exchange_strong_explicit(&native->uses, &uses, uses + 1u,
+                                               memory_order_relaxed, memory_order_relaxed)
+      || uses + 1u != BUILD)
+    return nil;
+
+  if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (!(desc = [MTLResidencySetDescriptor new]))
+      return nil;
+
+    desc.initialCapacity = priv->count;
+    set = [device->device newResidencySetWithDescriptor:desc error:NULL];
+    [desc release];
+    if (!set)
+      return nil;
+
+    for (i = 0u; i < priv->count; i++)
+      buffers[i] = priv->bindings[i].buffer->_priv;
+    [set addAllocations:buffers count:priv->count];
+    [set commit];
+    native->residency = set;
+    atomic_store_explicit(&native->uses, READY, memory_order_release);
+    return set;
+  }
+
+  return nil;
+}
+
+static bool
+mt_bindHostBuffers(GPUComputePassEncoder *pass,
+                   GPUPipelineLayout     *layout,
+                   uint32_t               groupIndex,
+                   GPUBindGroup          *group) {
+  GPUBindGroupPriv        *priv;
+  GPUPipelineLayoutPriv   *pipeline;
+  GPUBindGroupBindingPriv *binding;
+  MTComputeEncoder        *enc;
+  MTArgumentState         *args;
+  uint32_t                *indices;
+  id                       set;
+  uint32_t                 i, index;
+  bool                     resident;
+
+  priv     = group->_priv;
+  pipeline = layout ? layout->_priv : NULL;
+  enc      = pass ? pass->_priv : NULL;
+  if (!pipeline || groupIndex >= pipeline->bindGroupLayoutCount
+      || pipeline->bindGroupLayouts[groupIndex] != priv->layout
+      || !pipeline->backendBindings || !(indices = pipeline->backendBindings[groupIndex])
+      || !enc || !enc->modern || !(args = enc->arguments) || !args->table)
+    return false;
+
+  if (@available(macOS 26.0, iOS 26.0, *)) {
+    set      = mt_hostResidency(group->_device->_priv, group->_native, priv);
+    resident = set && mt_useGroupResidency(pass->_cmdb, set);
+    for (i = 0u; i < priv->count; i++) {
+      binding = &priv->bindings[i];
+      index   = indices[binding->layoutEntryIndex];
+      if (index >= MT_ARGUMENT_BUFFER_COUNT)
+        return false;
+
+      [(id<MTL4ArgumentTable>)args->table setAddress:binding->buffer->_gpuAddress + binding->offset
+                                            atIndex:index];
+      args->bufferMask |= 1u << index;
+      if (!resident)
+        mt_useAllocation(pass->_cmdb, binding->buffer->_priv);
+    }
+    return true;
+  }
+
+  return false;
+}
+#endif
+
 static bool
 mt_bindComputeGroup(GPUComputePassEncoder *pass,
                     GPUPipelineLayout     *pipelineLayout,
@@ -1287,6 +1400,11 @@ mt_bindComputeGroup(GPUComputePassEncoder *pass,
   ctx.compute = pass;
   ctx.native  = group ? group->_native : NULL;
   ctx.valid   = true;
+
+#if MT_HAS_METAL4
+  if (ctx.native && !ctx.native->arrayCount && !ctx.native->texels && !dynamicOffsetCount)
+    return mt_bindHostBuffers(pass, pipelineLayout, groupIndex, group);
+#endif
 
   return forEachBindGroupBindingWithDynamicOffsets(pipelineLayout,
                                                    groupIndex,

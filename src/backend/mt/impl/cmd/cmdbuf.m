@@ -280,21 +280,27 @@ mt_prepareArgumentState(GPUCommandBuffer *cmdb,
 #endif
 }
 
-/* retained until the GPU is done with this command buffer (mt__releaseHeld) */
-static void
-mt__appendHeld(MTCommandBuffer *native, id object) {
+static bool
+mt__reserveHeld(MTCommandBuffer *native) {
   id      *grown;
   uint32_t capacity;
 
   if (native->heldObjectCount == native->heldObjectCapacity) {
     capacity = native->heldObjectCapacity ? native->heldObjectCapacity * 2u : 16u;
     if (!(grown = realloc(native->heldObjects, capacity * sizeof(*grown))))
-      return;
+      return false;
     native->heldObjects        = grown;
     native->heldObjectCapacity = capacity;
   }
 
-  native->heldObjects[native->heldObjectCount++] = [object retain];
+  return true;
+}
+
+/* retained until the GPU is done with this command buffer (mt__releaseHeld) */
+static void
+mt__appendHeld(MTCommandBuffer *native, id object) {
+  if (mt__reserveHeld(native))
+    native->heldObjects[native->heldObjectCount++] = [object retain];
 }
 
 #if MT_HAS_METAL4
@@ -336,6 +342,28 @@ mt__residencyFirstUse(MTCommandBuffer *native, id allocation) {
   native->residencySeen[i] = (void *)allocation;
   native->residencyAllocationCount++;
   return true;
+}
+
+/* the group may be released after recording. reserve its hold before
+ * recording first use so a failed allocation can take the buffer path. */
+GPU_HIDE
+bool
+mt_useGroupResidency(GPUCommandBuffer *cmdb, id set) {
+  MTCommandBuffer *native;
+
+  native = mt_commandBuffer(cmdb);
+  if (!set || !native || !native->modern || !mt__reserveHeld(native))
+    return false;
+
+  if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (mt__residencyFirstUse(native, set)) {
+      native->heldObjects[native->heldObjectCount++] = [set retain];
+      [native->modern useResidencySet:set];
+    }
+    return true;
+  }
+
+  return false;
 }
 #endif
 

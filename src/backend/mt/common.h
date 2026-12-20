@@ -529,6 +529,12 @@ GPU_HIDE
 void
 mt_useAllocation(GPUCommandBuffer *cmdb, id allocation);
 
+#if MT_HAS_METAL4
+GPU_HIDE
+bool
+mt_useGroupResidency(GPUCommandBuffer *cmdb, id set);
+#endif
+
 static inline void
 mt_useTextureAllocation(GPUCommandBuffer *cmdb, GPUTexture *texture) {
   if (texture && !texture->_memoryless)

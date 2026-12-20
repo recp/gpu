@@ -23,6 +23,21 @@ if(GPU_BUILD_VULKAN AND UNIX AND NOT EMSCRIPTEN AND NOT BUILD_SHARED_LIBS)
 endif()
 
 if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  gpu_add_usl_fixtures(GPU_HOST_GROUP_FIXTURE metal api-host-group
+    "${CMAKE_CURRENT_SOURCE_DIR}/compute.usl")
+  add_executable(gpu-metal-host-group-test metal_host_group.m ${GPU_HOST_GROUP_FIXTURE})
+  target_compile_options(gpu-metal-host-group-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+  target_link_libraries(gpu-metal-host-group-test PRIVATE gpu)
+  gpu_link_apple_framework(gpu-metal-host-group-test Metal "${GPU_FRAMEWORK_METAL}")
+  gpu_link_apple_framework(gpu-metal-host-group-test Foundation "${GPU_FRAMEWORK_FOUNDATION}")
+
+  foreach(mode classic metal4)
+    add_test(NAME metal-host-group-${mode} COMMAND gpu-metal-host-group-test ${GPU_HOST_GROUP_FIXTURE})
+    set_tests_properties(metal-host-group-${mode} PROPERTIES
+      ENVIRONMENT "GPU_METAL_MODE=${mode};MTL_DEBUG_LAYER=1;MTL_SHADER_VALIDATION=1"
+      SKIP_RETURN_CODE 77 LABELS "buffer;residency" TIMEOUT 30 RUN_SERIAL TRUE)
+  endforeach()
+
   add_executable(gpu-metal-uploader-ready-test metal_uploader_ready.m)
   target_compile_options(gpu-metal-uploader-ready-test PRIVATE -UNDEBUG)
   target_link_libraries(gpu-metal-uploader-ready-test PRIVATE gpu)
