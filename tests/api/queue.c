@@ -1951,9 +1951,12 @@ check_queue_submit_fence(GPUDevice *device) {
   }
 
   ok = GPUIsFenceSignaled(fence);
+  ok = ok && GPUWaitFence(fence, 1000000u) == GPU_OK;
   GPUResetFence(fence);
   ok = ok && !GPUIsFenceSignaled(fence);
   ok = ok && GPUWaitFence(fence, 0) == GPU_ERROR_TIMEOUT;
+  ok = ok && GPUWaitFence(fence, 1000000u) == GPU_ERROR_TIMEOUT;
+  ok = ok && !GPUIsFenceSignaled(fence);
 
   submittedCmdb._submitted = true;
   submittedCmdb._priv      = (void *)(uintptr_t)0xdeadbeefu;

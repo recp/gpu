@@ -911,7 +911,7 @@ GPUWaitFence(GPUFence *__restrict fence, uint64_t timeoutNs) {
   timeoutMs = timeoutNs == UINT64_MAX ? INFINITE : (DWORD)((timeoutNs + 999999ull) / 1000000ull);
   EnterCriticalSection(&fence->lock);
 
-  while (!fence->signaled) {
+  while (!fence->signaled && timeoutNs != 0u) {
     ok = SleepConditionVariableCS(&fence->cond, &fence->lock, timeoutMs);
 
     if (!ok) {
@@ -924,7 +924,7 @@ GPUWaitFence(GPUFence *__restrict fence, uint64_t timeoutNs) {
     }
   }
 
-  result = fence->result;
+  result = fence->signaled ? fence->result : GPU_ERROR_TIMEOUT;
   LeaveCriticalSection(&fence->lock);
 #else
   pthread_mutex_lock(&fence->mutex);
@@ -938,7 +938,12 @@ GPUWaitFence(GPUFence *__restrict fence, uint64_t timeoutNs) {
         return GPU_ERROR_BACKEND_FAILURE;
       }
     }
-  } else {
+  } else if (!fence->signaled) {
+    if (!timeoutNs) {
+      pthread_mutex_unlock(&fence->mutex);
+      return GPU_ERROR_TIMEOUT;
+    }
+
     timeoutFromNow(timeoutNs, &deadline);
 
     while (!fence->signaled) {
