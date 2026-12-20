@@ -181,7 +181,7 @@ vk_computeCommandEncoder(GPUCommandBuffer               *cmdb,
 
   encoder = &command->computeEncoder;
   native  = &command->computeState;
-  memset(encoder, 0, sizeof(*encoder));
+  computePassReset(encoder);
   memset(native, 0, sizeof(*native));
   native->command            = command->command;
   native->bindPoint          = VK_PIPELINE_BIND_POINT_COMPUTE;

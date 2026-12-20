@@ -56,7 +56,7 @@ struct GPUComputePassEncoder {
   bool                    _executionGraph;
   bool                    _pushConstantsEmitted;
   bool                    _ended;
-  uint8_t                 _pushConstants[4096];
+  uint8_t                 _pushConstants[4096]; /* keep last, outside computePassReset */
 };
 
 typedef struct GPUComputeApi {

@@ -18,6 +18,14 @@
 #define gpu_compute_internal_h
 
 #include "../common.h"
+#include <stddef.h>
+
+/* Pipeline and execution graph binds clear the declared push range.
+ * Until then its size is zero, even on a recycled encoder. */
+static inline void
+computePassReset(GPUComputePassEncoder *pass) {
+  memset(pass, 0, offsetof(GPUComputePassEncoder, _pushConstants));
+}
 
 struct GPUComputePipelineState {
   void    *_priv;

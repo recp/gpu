@@ -685,6 +685,45 @@ count_compute_push_constants(GPUComputePassEncoder *enc,
   gComputePushConstantCalls++;
 }
 
+static void
+bind_test_pipeline(GPUComputePassEncoder *pass, GPUComputePipelineState *state) {
+  (void)pass;
+  (void)state;
+}
+
+static int
+check_reused_compute_pass(GPUDevice *device) {
+  GPUApi                  api = {0};
+  GPUComputePassEncoder   pass;
+  GPUComputePipeline      pipeline = {0};
+  GPUComputePipelineState state = {0};
+  const uint32_t          expected[] = {0u, 73u, 0u, 0u};
+
+  api.compute.setComputePipelineState = bind_test_pipeline;
+  api.compute.pushConstants           = count_compute_push_constants;
+  pipeline._api                       = &api;
+  pipeline._device                    = device;
+  pipeline._state                     = &state;
+  pipeline._pushConstantSizeBytes     = sizeof(expected);
+  pipeline._pushConstantStages        = GPU_SHADER_STAGE_COMPUTE_BIT;
+
+  memset(&pass, 0xff, sizeof(pass));
+  computePassReset(&pass);
+  if (pass._ended || pass._hasPipeline || pass._pushConstantSizeBytes || pass._pushConstantsEmitted)
+    return 0;
+
+  pass._api    = &api;
+  pass._device = device;
+  GPUBindComputePipeline(&pass, &pipeline);
+  GPUSetComputePushConstants(&pass, sizeof(uint32_t), sizeof(uint32_t), &expected[1]);
+  if (!pass._pushConstantsEmitted || memcmp(pass._pushConstants, expected, sizeof(expected))) {
+    fprintf(stderr, "partial push inherited data from a previous compute pass\n");
+    return 0;
+  }
+
+  return 1;
+}
+
 static int
 check_compute_push_constant_shadowing_calls(GPUDevice *activeDevice) {
   GPUDevice             device = {0};
@@ -1874,6 +1913,7 @@ gpu_test_compute(GPUDevice *device, const char *bytecodePath) {
                           && check_compute_cache_reused_library(device, bytecodePath)
                           && check_compute_shared_shader_layout(device, bytecodePath)
                           && check_compute_dispatch_validation_calls(device)
+                          && check_reused_compute_pass(device)
                           && check_compute_push_constant_shadowing_calls(device)
                           && check_compute_readback(device, bytecodePath);
 

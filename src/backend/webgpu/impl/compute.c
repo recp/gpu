@@ -266,7 +266,7 @@ webgpu_computeCommandEncoder(GPUCommandBuffer               *cmdb,
     return NULL;
   }
 
-  memset(&command->compute, 0, sizeof(command->compute));
+  computePassReset(&command->compute);
   descriptor.label = webgpuString(info->label);
 
   if (info->timestampWrites) {

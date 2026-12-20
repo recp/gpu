@@ -314,7 +314,7 @@ cuda_computeCommandEncoder(GPUCommandBuffer               *cmdb,
     return NULL;
   }
 
-  memset(&command->compute, 0, sizeof(command->compute));
+  computePassReset(&command->compute);
   command->compute._priv             = command;
   command->compute._workgroupSize[0] = 1u;
   command->compute._workgroupSize[1] = 1u;

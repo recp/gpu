@@ -304,7 +304,7 @@ mt_computeCommandEncoder(GPUCommandBuffer               *cmdb,
 
   enc         = &commandState->computeEncoder;
   nativeState = &commandState->computeState;
-  memset(enc, 0, sizeof(*enc));
+  computePassReset(enc);
   memset(nativeState, 0, sizeof(*nativeState));
 
 #if MT_HAS_METAL4
