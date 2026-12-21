@@ -3325,6 +3325,12 @@ deviceUSLTarget(const GPUDevice       *device,
         return GPU_ERROR_BACKEND_FAILURE;
       }
     }
+
+    /* 6.7's advanced texture ops: compares at a level, one SampleCmpLevel */
+    if (device->uslAdvancedTextureOps
+        && us_cap_atom_text(&targetAtoms[targetAtomCount++], USL_ADVANCED_TEXTURE_OPS_ATOM) != USLOk) {
+      return GPU_ERROR_BACKEND_FAILURE;
+    }
   } else if (api->backend == GPU_BACKEND_METAL) {
     if (GPUIsFeatureEnabled(device, GPU_FEATURE_TILE_SHADERS)) {
       if (us_cap_atom_init(&targetAtoms[targetAtomCount++],
