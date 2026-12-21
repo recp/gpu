@@ -317,8 +317,13 @@ mt_computeCommandEncoder(GPUCommandBuffer               *cmdb,
     }
 
     if (@available(macOS 26.0, iOS 26.0, *)) {
-      if (!(nativeState->modern = mt_reuseOpenEncoder(cmdb, info->label && info->label[0] != '\0')))
-        nativeState->modern = [[commandState->modern computeCommandEncoder] retain];
+      if (!(nativeState->modern = mt_reuseOpenEncoder(cmdb, info->label && info->label[0] != '\0'))) {
+        /* C callers can submit indefinitely without draining an outer pool. */
+        @autoreleasepool {
+          nativeState->modern = [[commandState->modern computeCommandEncoder] retain];
+        }
+      }
+
       mt_applyPendingBarrier(cmdb, nativeState->modern, MT_ENCODER_STAGES(MTLStageDispatch));
 
       nativeState->arguments = &commandState->computeArguments;

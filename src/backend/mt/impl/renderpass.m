@@ -941,7 +941,10 @@ mt_beginTransferPass(GPUCommandBuffer *cmdb, const char *label) {
   if (commandState->mode == MTCommandMode4) {
     if (@available(macOS 26.0, iOS 26.0, *)) {
       mt_flushPendingBarrier(cmdb);
-      native->modern = [[commandState->modern computeCommandEncoder] retain];
+      @autoreleasepool {
+        native->modern = [[commandState->modern computeCommandEncoder] retain];
+      }
+
       mt_applyPendingBarrier(cmdb, native->modern, MT_ENCODER_STAGES(MTLStageBlit));
       commandState->refreshModern |= commandState->owner->shaderValidation;
       if (cmdb->_orderedUploads) {
