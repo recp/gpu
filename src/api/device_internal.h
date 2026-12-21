@@ -186,7 +186,7 @@ struct GPUDevice {
   bool                        uslStorageExtAccess;
   bool                        uslStorageExtFormats;
   bool                        uslBoundedDescriptorIndexing;
-  bool                        uslAdvancedTextureOps; /* USL_ADVANCED_TEXTURE_OPS_ATOM: D3D compares at a level */
+  bool                        uslAdvancedTextureOps; /* USL_ADVANCED_TEXTURE_OPS_ATOM: D3D levelled compares, int samples */
   GPUShaderStageFlags         subgroupStages; /* SUBGROUPS enabled: the stages with the device's own, the
                                                  others one lane wide (USL_SUBGROUP_LANE_ATOM_PREFIX) */
   bool                        uslUntypedPointers;

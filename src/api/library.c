@@ -3326,7 +3326,7 @@ deviceUSLTarget(const GPUDevice       *device,
       }
     }
 
-    /* 6.7's advanced texture ops: compares at a level, one SampleCmpLevel */
+    /* 6.7's advanced texture ops: compares at a level, one SampleCmpLevel; integer textures by runtime samplers */
     if (device->uslAdvancedTextureOps
         && us_cap_atom_text(&targetAtoms[targetAtomCount++], USL_ADVANCED_TEXTURE_OPS_ATOM) != USLOk) {
       return GPU_ERROR_BACKEND_FAILURE;

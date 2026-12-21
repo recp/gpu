@@ -381,7 +381,7 @@ dx12_supportsAtomic64(ID3D12Device    *device,
          && options11.AtomicInt64OnDescriptorHeapResourceSupported != FALSE;
 }
 
-/* shader model 6.7's advanced texture ops (OPTIONS14): SampleCmpLevel among them */
+/* shader model 6.7's advanced texture ops (OPTIONS14): SampleCmpLevel and integer samples among them */
 static bool
 dx12_supportsAdvancedTextureOps(ID3D12Device *device) {
   D3D12_FEATURE_DATA_D3D12_OPTIONS14 options14 = {0};
@@ -1659,7 +1659,8 @@ dx12_createDevice(GPUAdapter   *__restrict adapter,
   device->uslTargetProfile = deviceDX12->uslTargetProfile;
   device->uslBoundedDescriptorIndexing = (enabledFeatureMask & (1ull << GPU_FEATURE_DESCRIPTOR_INDEXING)) != 0u
                                          && !deviceDX12->descriptorIndexing;
-  /* compares at a level stay one SampleCmpLevel where shaders compile for 6.7 or later */
+  /* compares at a level stay one SampleCmpLevel, and integer textures take runtime samplers, where shaders compile
+     for 6.7 or later */
   device->uslAdvancedTextureOps = deviceDX12->uslTargetProfile >= USL_TARGET_PROFILE_HLSL_SM_6_7
                                   && dx12_supportsAdvancedTextureOps(deviceDX12->d3dDevice);
   device->uslWide64        = dx12_wide64(deviceDX12->d3dDevice, deviceDX12->dxcAvailable);
