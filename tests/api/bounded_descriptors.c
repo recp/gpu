@@ -17,8 +17,8 @@
 /* descriptor arrays indexed per invocation, by the device or, where it
  * can't (GPU_DESCRIPTOR_INDEXING=bounded runs it so), by branches over the
  * elements: every element's texture, sampler and buffer read back, and the
- * mip a fragment's derivatives pick with its texture, cube or array of
- * layers changing inside a quad */
+ * mip a fragment's derivatives pick with its texture, cube, array of layers,
+ * depth compare or offset sample changing inside a quad */
 
 #include "test.h"
 
@@ -32,11 +32,15 @@ enum {
   BD_CUBE_SIZE  = 32,
   BD_ARRAYS     = 2, /* of BD_LAYERS layers, BD_SIZE a side */
   BD_LAYERS     = 2,
+  BD_DEPTHS     = 2, /* BD_MIPS levels, BD_SIZE a side */
+  BD_GRIDS      = 2,
+  BD_GRID_MIPS  = 4,
+  BD_GRID_SIZE  = 32,
   BD_THREADS    = 64,
   BD_SLOTS      = 32,
   BD_ROW_BYTES  = 256,
   BD_TARGET     = 8,
-  BD_ENTRIES    = BD_TEXTURES + BD_SAMPLERS + BD_TEXTURES + 1 + BD_CUBES + BD_ARRAYS
+  BD_ENTRIES    = BD_TEXTURES + BD_SAMPLERS + BD_TEXTURES + 1 + BD_CUBES + BD_ARRAYS + 1 + BD_DEPTHS + BD_GRIDS
 };
 
 typedef struct BDTest {
@@ -51,7 +55,12 @@ typedef struct BDTest {
   GPUTextureView   *cubeViews[BD_CUBES];
   GPUTexture       *arrays[BD_ARRAYS];
   GPUTextureView   *arrayViews[BD_ARRAYS];
+  GPUTexture       *depths[BD_DEPTHS];
+  GPUTextureView   *depthViews[BD_DEPTHS];
+  GPUTexture       *grids[BD_GRIDS];
+  GPUTextureView   *gridViews[BD_GRIDS];
   GPUSampler       *samplers[BD_SAMPLERS];
+  GPUSampler       *shadow;
   GPUBuffer        *counters[BD_TEXTURES];
   GPUBuffer        *out;
   GPUBindGroup     *group;
@@ -80,6 +89,43 @@ bd_color(uint32_t texture, uint32_t mip) {
   return (40u * (texture + 1u)) | (10u + 60u * mip) << 8u | 200u << 16u | 255u << 24u;
 }
 
+/* grid i's texel (x, y) at mip m: its level's colour, its place in blue */
+static uint32_t
+bd_grid(uint32_t grid, uint32_t mip, uint32_t x, uint32_t y) {
+  return (bd_color(grid, mip) & ~0xff0000u) | ((x & 15u) | (y & 15u) << 4u) << 16u;
+}
+
+/* depths i's level m */
+static float
+bd_depth(uint32_t depths, uint32_t mip) {
+  return ((float)(depths * BD_MIPS + mip) + 0.5f) / 8.0f;
+}
+
+/* what pixel (x, y) of an entry gives */
+typedef uint32_t (*BDWant)(uint32_t x, uint32_t y, uint32_t elements);
+
+static uint32_t
+bd_want_color(uint32_t x, uint32_t y, uint32_t elements) {
+  (void)y;
+  return bd_color(x % elements, 2u);
+}
+
+/* the references passing: the depth's 4 * element + level, as 32 a step */
+static uint32_t
+bd_want_compare(uint32_t x, uint32_t y, uint32_t elements) {
+  (void)y;
+  return ((x % elements) * BD_MIPS + 2u) * 32u | 255u << 24u;
+}
+
+/* mip 2 of the grid is eight texels a side, one a pixel: the texel right of and above the pixel's */
+static uint32_t
+bd_want_offset(uint32_t x, uint32_t y, uint32_t elements) {
+  return bd_grid(x % elements, 2u, (x + 1u) & 7u, (y - 1u) & 7u);
+}
+
+static GPUResult
+bd_submit(BDTest *t, GPUCommandBuffer *command);
+
 static GPUResult
 bd_buffer(BDTest *t, uint64_t size, const void *data, GPUBuffer **out) {
   GPUBufferCreateInfo info = {0};
@@ -94,6 +140,66 @@ bd_buffer(BDTest *t, uint64_t size, const void *data, GPUBuffer **out) {
     return result != GPU_OK ? result : GPU_ERROR_BACKEND_FAILURE;
 
   return data ? GPUQueueWriteBuffer(t->queue, *out, 0u, data, size) : GPU_OK;
+}
+
+/* each level of a depth texture cleared to its depth, then read by shaders */
+static GPUResult
+bd_clear_depths(BDTest *t, GPUTexture *texture, uint32_t depths) {
+  GPUTextureViewCreateInfo            viewInfo = {0};
+  GPURenderPassDepthStencilAttachment depth    = {0};
+  GPURenderPassCreateInfo             passInfo = {0};
+  GPUTextureView                     *views[BD_MIPS] = {0};
+  GPUCommandBuffer                   *command  = NULL;
+  GPURenderPassEncoder               *pass;
+  uint32_t                            m;
+  GPUResult                           result;
+
+  viewInfo.chain.sType      = GPU_STRUCTURE_TYPE_TEXTURE_VIEW_CREATE_INFO;
+  viewInfo.chain.structSize = sizeof(viewInfo);
+  viewInfo.viewType         = GPU_TEXTURE_VIEW_2D;
+  viewInfo.format           = GPU_FORMAT_DEPTH32_FLOAT;
+  viewInfo.mipLevelCount    = 1u;
+  viewInfo.arrayLayerCount  = 1u;
+  depth.depthLoadOp         = GPU_LOAD_OP_CLEAR;
+  depth.depthStoreOp        = GPU_STORE_OP_STORE;
+  depth.stencilLoadOp       = GPU_LOAD_OP_DONT_CARE;
+  depth.stencilStoreOp      = GPU_STORE_OP_DONT_CARE;
+  passInfo.chain.sType      = GPU_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+  passInfo.chain.structSize = sizeof(passInfo);
+  passInfo.label            = "bounded depths";
+  passInfo.pDepthStencilAttachment = &depth;
+
+  if ((result = GPUAcquireCommandBuffer(t->queue, passInfo.label, &command)) != GPU_OK)
+    return result;
+
+  for (m = 0u; m < BD_MIPS; m++) {
+    viewInfo.baseMipLevel = m;
+
+    if ((result = GPUCreateTextureView(texture, &viewInfo, &views[m])) != GPU_OK) {
+      GPUDiscardCommandBuffer(command);
+      goto cleanup;
+    }
+
+    depth.view       = views[m];
+    depth.clearDepth = bd_depth(depths, m);
+
+    if (!(pass = GPUBeginRenderPass(command, &passInfo))) {
+      GPUDiscardCommandBuffer(command);
+      result = GPU_ERROR_BACKEND_FAILURE;
+      goto cleanup;
+    }
+
+    GPUEndRenderPass(pass);
+  }
+
+  GPUTransitionTexture(command, texture, GPU_ACCESS_DEPTH_WRITE, GPU_ACCESS_SHADER_READ);
+  result = bd_submit(t, command);
+
+cleanup:
+  for (m = 0u; m < BD_MIPS; m++)
+    GPUDestroyTextureView(views[m]);
+
+  return result;
 }
 
 static GPUResult
@@ -220,6 +326,56 @@ bd_resources(BDTest *t) {
       return result;
   }
 
+  /* grid i's level m: bd_grid(i, m, x, y) at each texel */
+  textureInfo.width         = BD_GRID_SIZE;
+  textureInfo.height        = BD_GRID_SIZE;
+  textureInfo.depthOrLayers = 1u;
+  textureInfo.mipLevelCount = BD_GRID_MIPS;
+  viewInfo.viewType         = GPU_TEXTURE_VIEW_2D;
+  viewInfo.mipLevelCount    = BD_GRID_MIPS;
+  viewInfo.arrayLayerCount  = 1u;
+  region.layerCount         = 1u;
+
+  for (i = 0u; i < BD_GRIDS; i++) {
+    if ((result = GPUCreateTexture(t->device, &textureInfo, &t->grids[i])) != GPU_OK)
+      return result;
+
+    for (m = 0u; m < BD_GRID_MIPS; m++) {
+      n = BD_GRID_SIZE >> m;
+
+      for (k = 0u; k < n * n; k++)
+        texels[k] = bd_grid(i, m, k % n, k / n);
+
+      region.width        = n;
+      region.height       = n;
+      region.mipLevel     = m;
+      region.bytesPerRow  = n * 4u;
+      region.rowsPerImage = n;
+
+      if ((result = GPUQueueWriteTexture(t->queue, t->grids[i], &region, texels, n * n * 4u)) != GPU_OK)
+        return result;
+    }
+
+    if ((result = GPUCreateTextureView(t->grids[i], &viewInfo, &t->gridViews[i])) != GPU_OK)
+      return result;
+  }
+
+  /* depths i's level m: bd_depth(i, m), each level cleared to it */
+  textureInfo.width         = BD_SIZE;
+  textureInfo.height        = BD_SIZE;
+  textureInfo.mipLevelCount = BD_MIPS;
+  textureInfo.format        = GPU_FORMAT_DEPTH32_FLOAT;
+  textureInfo.usage         = GPU_TEXTURE_USAGE_SAMPLED | GPU_TEXTURE_USAGE_DEPTH_STENCIL;
+  viewInfo.format           = GPU_FORMAT_DEPTH32_FLOAT;
+  viewInfo.mipLevelCount    = BD_MIPS;
+
+  for (i = 0u; i < BD_DEPTHS; i++) {
+    if ((result = GPUCreateTexture(t->device, &textureInfo, &t->depths[i])) != GPU_OK
+        || (result = GPUCreateTextureView(t->depths[i], &viewInfo, &t->depthViews[i])) != GPU_OK
+        || (result = bd_clear_depths(t, t->depths[i], i)) != GPU_OK)
+      return result;
+  }
+
   samplerInfo.chain.sType      = GPU_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
   samplerInfo.chain.structSize = sizeof(samplerInfo);
   samplerInfo.desc.minFilter   = GPU_FILTER_NEAREST;
@@ -234,6 +390,16 @@ bd_resources(BDTest *t) {
     if ((result = GPUCreateSampler(t->device, &samplerInfo, false, &t->samplers[i])) != GPU_OK)
       return result;
   }
+
+  /* a compare filtering its four texels, the level nearest: one depth over a level passes or fails whole */
+  samplerInfo.desc.minFilter     = GPU_FILTER_LINEAR;
+  samplerInfo.desc.magFilter     = GPU_FILTER_LINEAR;
+  samplerInfo.desc.addressU      = samplerInfo.desc.addressV = samplerInfo.desc.addressW = GPU_ADDRESS_MODE_CLAMP_TO_EDGE;
+  samplerInfo.desc.compare       = GPU_COMPARE_LESS;
+  samplerInfo.desc.compareEnable = true;
+
+  if ((result = GPUCreateSampler(t->device, &samplerInfo, false, &t->shadow)) != GPU_OK)
+    return result;
 
   for (i = 0u; i < BD_TEXTURES; i++) {
     if ((result = bd_buffer(t, BD_SLOTS * sizeof(uint32_t), zeros, &t->counters[i])) != GPU_OK)
@@ -286,6 +452,25 @@ bd_resources(BDTest *t) {
     entries[n].arrayIndex  = i;
     entries[n].bindingType = GPU_BINDING_SAMPLED_TEXTURE;
     entries[n].textureView = t->arrayViews[i];
+  }
+
+  entries[n].binding     = 13u;
+  entries[n].bindingType = GPU_BINDING_SAMPLER;
+  entries[n].sampler     = t->shadow;
+  n++;
+
+  for (i = 0u; i < BD_DEPTHS; i++, n++) {
+    entries[n].binding     = 14u;
+    entries[n].arrayIndex  = i;
+    entries[n].bindingType = GPU_BINDING_SAMPLED_TEXTURE;
+    entries[n].textureView = t->depthViews[i];
+  }
+
+  for (i = 0u; i < BD_GRIDS; i++, n++) {
+    entries[n].binding     = 16u;
+    entries[n].arrayIndex  = i;
+    entries[n].bindingType = GPU_BINDING_SAMPLED_TEXTURE;
+    entries[n].textureView = t->gridViews[i];
   }
 
   groupInfo.chain.sType      = GPU_STRUCTURE_TYPE_BIND_GROUP_CREATE_INFO;
@@ -392,9 +577,9 @@ cleanup:
 }
 
 /* a fragment entry: column x samples element x % elements at the mip its
- * derivatives pick, 2 in every pixel */
+ * derivatives pick, 2 in every pixel, the colour want gives */
 static void
-bd_render(BDTest *t, const char *entry, uint32_t elements) {
+bd_render(BDTest *t, const char *entry, uint32_t elements, BDWant want) {
   GPURenderPipelineCreateInfo  info        = {0};
   GPUColorTargetState          target      = {0};
   GPUTextureCreateInfo         textureInfo = {0};
@@ -519,8 +704,8 @@ bd_render(BDTest *t, const char *entry, uint32_t elements) {
   for (y = 0u; y < BD_TARGET; y++) {
     for (x = 0u; x < BD_TARGET; x++) {
       got = pixels[y * (BD_ROW_BYTES / 4u) + x];
-      if (got != bd_color(x % elements, 2u))
-        bd_fail(t, entry, y * BD_TARGET + x, got, bd_color(x % elements, 2u));
+      if (got != want(x, y, elements))
+        bd_fail(t, entry, y * BD_TARGET + x, got, want(x, y, elements));
     }
   }
 
@@ -604,9 +789,11 @@ main(int argc, char **argv) {
   }
 
   bd_compute(&t);
-  bd_render(&t, "bounded_fs", BD_TEXTURES);
-  bd_render(&t, "bounded_cube_fs", BD_CUBES);
-  bd_render(&t, "bounded_layers_fs", BD_ARRAYS * BD_LAYERS);
+  bd_render(&t, "bounded_fs", BD_TEXTURES, bd_want_color);
+  bd_render(&t, "bounded_cube_fs", BD_CUBES, bd_want_color);
+  bd_render(&t, "bounded_layers_fs", BD_ARRAYS * BD_LAYERS, bd_want_color);
+  bd_render(&t, "bounded_compare_fs", BD_DEPTHS, bd_want_compare);
+  bd_render(&t, "bounded_offset_fs", BD_GRIDS, bd_want_offset);
 
 cleanup:
   printf("bounded descriptors on %s (%s): %s\n", t.backend, mode ? mode : "the device's", t.failures ? "fail" : "pass");
@@ -625,8 +812,17 @@ cleanup:
     GPUDestroyTextureView(t.cubeViews[i]);
     GPUDestroyTexture(t.cubes[i]);
   }
+  for (i = 0u; i < BD_DEPTHS; i++) {
+    GPUDestroyTextureView(t.depthViews[i]);
+    GPUDestroyTexture(t.depths[i]);
+  }
+  for (i = 0u; i < BD_GRIDS; i++) {
+    GPUDestroyTextureView(t.gridViews[i]);
+    GPUDestroyTexture(t.grids[i]);
+  }
   for (i = 0u; i < BD_SAMPLERS; i++)
     GPUDestroySampler(t.samplers[i]);
+  GPUDestroySampler(t.shadow);
   GPUDestroyShaderLayout(t.layout);
   GPUDestroyShaderLibrary(t.library);
   GPUDestroyDevice(t.device);
