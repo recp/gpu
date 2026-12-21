@@ -110,11 +110,13 @@ bd_want_color(uint32_t x, uint32_t y, uint32_t elements) {
   return bd_color(x % elements, 2u);
 }
 
-/* the references passing: the depth's 4 * element + level, as 32 a step */
+/* the references passing, and the depth itself: the depth's 4 * element + level, as 32 a step */
 static uint32_t
 bd_want_compare(uint32_t x, uint32_t y, uint32_t elements) {
+  uint32_t step = ((x % elements) * BD_MIPS + 2u) * 32u;
+
   (void)y;
-  return ((x % elements) * BD_MIPS + 2u) * 32u | 255u << 24u;
+  return step | step << 8u | 255u << 24u;
 }
 
 /* mip 2 of the grid is eight texels a side, one a pixel: the texel right of and above the pixel's */

@@ -1033,6 +1033,58 @@ bindingTypeFromUSLResource(const GPUShaderLibrary   *library,
   }
 }
 
+static GPUTextureSampleType
+textureSampleTypeFromUSL(const USLRuntimeTypeDesc *type);
+
+static const USLRuntimeResource *
+findRuntimeResource(const USRuntimeInfo *runtimeInfo,
+                    uint32_t             entryIndex,
+                    uint32_t             paramIndex);
+
+/* a WebGPU sampler that samples a depth, integer or unfilterable texture in any
+   used entry binds as non-filtering (a filtering one can't pair with them); every
+   entry sharing the binding agrees. pairs the reflection couldn't list leave it
+   filtering */
+static bool
+webgpuSamplerUnfilterable(const USRuntimeInfo *runtimeInfo, const USLRuntimeResource *resource) {
+  const USLRuntimeSampledTexturePair *pair;
+  const USLRuntimeResource           *peer, *texture;
+  GPUTextureSampleType                sampleType;
+  uint32_t                            i, k;
+
+  if (!runtimeInfo->sampled_texture_pairs
+      || (runtimeInfo->flags & (USL_BYTECODE_RUNTIME_INFO_FLAG_SAMPLED_TEXTURE_PAIR_OVERFLOW
+                                | USL_BYTECODE_RUNTIME_INFO_FLAG_SAMPLED_TEXTURE_PAIR_INVALID))) {
+    return false;
+  }
+
+  for (i = 0u; i < runtimeInfo->resource_count; i++) {
+    peer = &runtimeInfo->resources[i];
+
+    if (!peer->used || peer->kind != USL_RUNTIME_RESOURCE_SAMPLER || peer->group != resource->group
+        || peer->binding != resource->binding) {
+      continue;
+    }
+
+    for (k = 0u; k < runtimeInfo->sampled_texture_pair_count; k++) {
+      pair = &runtimeInfo->sampled_texture_pairs[k];
+
+      if (pair->entry_index != peer->entry_index || pair->sampler_param_index != peer->param_index
+          || (pair->flags & USL_RUNTIME_SAMPLED_TEXTURE_PAIR_STATIC_SAMPLER)
+          || !(texture = findRuntimeResource(runtimeInfo, pair->entry_index, pair->texture_param_index))) {
+        continue;
+      }
+
+      sampleType = textureSampleTypeFromUSL(&texture->type);
+
+      if (sampleType != GPU_TEXTURE_SAMPLE_TYPE_FLOAT)
+        return true;
+    }
+  }
+
+  return false;
+}
+
 static GPUBindingType
 webgpuStorageAccess(const USRuntimeInfo *runtimeInfo, const USLRuntimeResource *resource) {
   const USLRuntimeResource *peer;
@@ -2394,6 +2446,12 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
                                       &resourceLayout)) {
       free(metadata);
       return 0;
+    }
+
+    if (backend == GPU_BACKEND_WEBGPU && bindingType == GPU_BINDING_SAMPLER
+        && resourceLayout.sampler.type == GPU_SAMPLER_BINDING_FILTERING
+        && webgpuSamplerUnfilterable(runtimeInfo, sourceResource)) {
+      resourceLayout.sampler.type = GPU_SAMPLER_BINDING_NON_FILTERING;
     }
 
     bindingInfo = NULL;

@@ -73,10 +73,12 @@ frag bounded_layers_fs(p: float4 #position,
 
 /* depth compares per pixel: column x compares depths x & 1, whose level m
  * holds (4 * (x & 1) + m + 0.5) / 8, against seven references k / 8, so the
- * count passing is the element and the level the derivatives pick (2).
+ * count passing is the element and the level the derivatives pick (2); a
+ * plain sample reads the same depth (WebGPU binds its sampler non-filtering).
  * where the target compares at no level, each element compares where the
  * sample was, the quad whole */
 frag bounded_compare_fs(p: float4 #position,
+                        samplers: [sampler; 2] #sampler(3) #group(0),
                         shadow: sampler_comparison #sampler(13) #group(0),
                         depths: [depth2d<float>; 2] #texture(14) #group(0)) -> float4 {
   let index = nonuniform(uint(p.x) & 1u)
@@ -85,7 +87,8 @@ frag bounded_compare_fs(p: float4 #position,
   for (var k = 1; k < 8; k += 1) {
     passed += depths[index].sample_compare(shadow, uv, float(k) * 0.125)
   }
-  return float4(passed * 32.0, 0.0, 0.0, 255.0) / 255.0
+  let depth = depths[index].sample(samplers[0], uv)
+  return float4(passed * 32.0, floor(depth * 8.0) * 32.0, 0.0, 255.0) / 255.0
 }
 
 /* an offset sample per pixel: column x reads grid x & 1, whose texels name

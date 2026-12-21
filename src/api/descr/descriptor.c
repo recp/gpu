@@ -2083,6 +2083,14 @@ reflectionSyntheticBindingBase(const GPUShaderReflection *reflection,
   return base;
 }
 
+/* a sampler that filters: a linear filter or anisotropy */
+
+static bool
+samplerDescFilters(const GPUSamplerDesc *desc) {
+  return desc->minFilter == GPU_FILTER_LINEAR || desc->magFilter == GPU_FILTER_LINEAR
+         || desc->mipFilter == GPU_MIP_FILTER_LINEAR || desc->maxAnisotropy > 1u;
+}
+
 static GPUResult
 createLayoutForReflectionGroup(GPUDevice                 *device,
                                const GPUShaderLibrary    *library,
@@ -2188,9 +2196,13 @@ createLayoutForReflectionGroup(GPUDevice                 *device,
 
     entries[cursor].binding     = syntheticBinding++;
     entries[cursor].bindingType = GPU_BINDING_SAMPLER;
+    /* a static sampler that filters nowhere binds as non-filtering: it may then
+       sample depth, integer and unfilterable textures too */
     entries[cursor].sampler.type     = samplers[samplerIndex].desc.hasCompare
                                          ? GPU_SAMPLER_BINDING_COMPARISON
-                                         : GPU_SAMPLER_BINDING_FILTERING;
+                                         : samplerDescFilters(&entries[cursor].immutableSamplerDesc)
+                                             ? GPU_SAMPLER_BINDING_FILTERING
+                                             : GPU_SAMPLER_BINDING_NON_FILTERING;
     entries[cursor].visibility       = samplers[samplerIndex].visibility;
     entries[cursor].arrayCount       = 1u;
     entries[cursor].immutableSampler = true;
