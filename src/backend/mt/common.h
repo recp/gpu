@@ -133,6 +133,8 @@ typedef struct MTResourcePool MTResourcePool;
 typedef struct GPUDeviceMT {
   id<MTLDevice>          device;
   id                     compiler;
+  NSURL                 *shaderDirectory;
+  id                     computeArchive;
   id                     textureViewPlaceholder;
   MTTextureViewPoolPage *textureViewPools;
   GPUQueue             **createdQueues;

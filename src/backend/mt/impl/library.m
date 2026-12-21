@@ -16,6 +16,7 @@
 
 #include "../common.h"
 #include "../../../api/constants_internal.h"
+#include <CommonCrypto/CommonDigest.h>
 
 static const MTLCompareFunction mt_compareFunctions[] = {
   [GPU_COMPARE_NEVER]         = MTLCompareFunctionNever,
@@ -62,6 +63,47 @@ mt_samplerCompareFunction(GPUCompareOp op) {
   return (uint32_t)op < GPU_ARRAY_LEN(mt_compareFunctions) ? mt_compareFunctions[op] : MTLCompareFunctionNever;
 }
 
+/* one metallib per USL module keeps entry names and reflection scoped.
+ * key the exact MSL bytes with the language version and math policy. */
+static id<MTLLibrary>
+mt_packagedLibrary(GPUDeviceMT *device, const char *source, uint64_t size, uint32_t flags) {
+  static const char digits[] = "0123456789abcdef";
+  unsigned char     digest[CC_SHA256_DIGEST_LENGTH];
+  char              key[2 * CC_SHA256_DIGEST_LENGTH + 1];
+  const char       *mode;
+  NSString         *name;
+  NSURL            *url;
+  size_t            i;
+
+  if (size > UINT32_MAX)
+    return nil;
+
+  if (flags == GPU_SHADER_SOURCE_COMPILE_STRICT_IEEE)
+    mode = "safe";
+  else if (flags == GPU_SHADER_SOURCE_COMPILE_RELAXED_FP)
+    mode = "relaxed";
+  else
+    return nil;
+
+  CC_SHA256(source, (CC_LONG)size, digest);
+  for (i = 0; i < sizeof(digest); i++) {
+    key[2 * i]     = digits[digest[i] >> 4];
+    key[2 * i + 1] = digits[digest[i] & 15];
+  }
+  key[2 * i] = 0;
+
+  @autoreleasepool {
+    name = [NSString stringWithFormat:@"%s-%s.metallib", key, mode];
+    url  = [device->shaderDirectory URLByAppendingPathComponent:name];
+
+    @try {
+      return [device->device newLibraryWithURL:url error:NULL];
+    } @catch (NSException *exception) {
+      return nil;
+    }
+  }
+}
+
 GPU_HIDE
 GPUShaderLibrary*
 mt_newLibraryWithSource(GPUDevice  *device,
@@ -78,7 +120,13 @@ mt_newLibraryWithSource(GPUDevice  *device,
   MTL4LibraryDescriptor *descriptor;
 #endif
 
-  deviceMT  = device->_priv;
+  deviceMT = device->_priv;
+  if (deviceMT && deviceMT->shaderDirectory && device->uslTargetVersion == 401u) {
+    mtLibrary = mt_packagedLibrary(deviceMT, source, sourceSize, compileFlags);
+    if (mtLibrary)
+      goto ready;
+  }
+
   error     = nil;
   nsSource  = [[NSString alloc] initWithBytes:source
                                        length:(NSUInteger)sourceSize
@@ -142,6 +190,7 @@ mt_newLibraryWithSource(GPUDevice  *device,
     return NULL;
   }
 
+ready:
   if (!(library = calloc(1, sizeof(*library)))) {
     [mtLibrary release];
     return NULL;

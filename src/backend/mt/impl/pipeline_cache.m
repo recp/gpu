@@ -188,6 +188,33 @@ mt_nativeCache(GPUPipelineCache *cache) {
 
 #if MT_HAS_METAL4
 
+/* read-only application resources. never search the working directory or
+ * a caller's shader path. a device-specific archive is optional. */
+static void
+mt_openShaderBundle(GPUDeviceMT *device) {
+  NSBundle *bundle;
+  NSURL    *directory;
+  NSURL    *url;
+
+  bundle = [NSBundle mainBundle];
+  if (![bundle.bundleURL.pathExtension isEqualToString:@"app"])
+    return;
+
+  directory = [bundle URLForResource:@"Metal41" withExtension:nil subdirectory:@"GPUShaders"];
+  if (!directory)
+    return;
+
+  if (@available(macOS 27.0, iOS 27.0, *)) {
+    device->shaderDirectory = [directory retain];
+    url = [directory URLByAppendingPathComponent:@"compute.archive"];
+    @try {
+      device->computeArchive = [device->device newArchiveWithURL:url error:NULL];
+    } @catch (NSException *exception) {
+      /* the library still works without a compatible archive. */
+    }
+  }
+}
+
 static GPUResult
 mt_createCache4(GPUDeviceMT                      *device,
                 const GPUPipelineCacheCreateInfo *info,
@@ -589,6 +616,9 @@ mt_initPipelineCompiler(GPUDeviceMT *device) {
       return GPU_ERROR_BACKEND_FAILURE;
     }
 
+    @autoreleasepool {
+      mt_openShaderBundle(device);
+    }
     return GPU_OK;
   }
 #endif
@@ -603,8 +633,12 @@ mt_destroyPipelineCompiler(GPUDeviceMT *device) {
     return;
   }
 
+  [device->computeArchive release];
+  [device->shaderDirectory release];
   [device->compiler release];
-  device->compiler = nil;
+  device->computeArchive  = nil;
+  device->shaderDirectory = nil;
+  device->compiler        = nil;
 }
 
 GPU_HIDE
@@ -802,7 +836,17 @@ mt_compileComputePipeline4(GPUPipelineCache *cache,
   }
 
   if (@available(macOS 26.0, iOS 26.0, *)) {
-    native   = mt_nativeCache(cache);
+    native = mt_nativeCache(cache);
+
+    /* an explicit cache must still capture every pipeline for its next save. */
+    if (!cache && device->computeArchive) {
+      archived = [(id<MTL4Archive>)device->computeArchive
+        newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                      error:NULL];
+      if (archived)
+        return archived;
+    }
+
     compiler = native && native->modern ? (id<MTL4Compiler>)native->compiler : (id<MTL4Compiler>)device->compiler;
 
     if (!compiler) {
