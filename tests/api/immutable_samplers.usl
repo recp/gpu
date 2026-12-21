@@ -1,0 +1,47 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* a texture read through samplers its group's layout holds (immutable), none
+ * given with the group: linear filtering that repeats (an array of two, read
+ * by its second) and nearest filtering that mirrors, neither the sampler a
+ * backend falls back to without one. a 2x2 texture, red its column and green
+ * its row, read from 5/16 of it before its start to 9/16 past its end, off
+ * texel centres and edges */
+
+vert immutable_vs(id: uint #vertex_id) -> float4 {
+  return float4(float(id & 1u) * 4.0 - 1.0, float(id >> 1u & 1u) * 4.0 - 1.0, 0.0, 1.0)
+}
+
+frag immutable_fs(p: float4 #position,
+                  image: texture2d<float> #texture(0) #group(0),
+                  repeating: [sampler; 2] #sampler(1) #group(0),
+                  mirroring: sampler #sampler(2) #group(0)) -> float4 {
+  let uv = p.xy * 0.25 - 0.4375
+  let a  = image.sample(repeating[1], uv, level(0.0))
+  let b  = image.sample(mirroring, uv, level(0.0))
+  return float4(a.x, a.y, b.x, b.y)
+}
+
+kern(8, 8, 1) immutable_cs(image: texture2d<float> #texture(0) #group(0),
+                           repeating: [sampler; 2] #sampler(1) #group(0),
+                           mirroring: sampler #sampler(2) #group(0),
+                           inout texels: [float4] #buffer(3) #group(0),
+                           gid: uint3 #global_id) {
+  let uv = (float2(gid.xy) + 0.5) * 0.25 - 0.4375
+  let a  = image.sample(repeating[1], uv, level(0.0))
+  let b  = image.sample(mirroring, uv, level(0.0))
+  texels[gid.y * 8u + gid.x] = float4(a.x, a.y, b.x, b.y)
+}

@@ -1036,14 +1036,16 @@ findBindGroupEntry(const GPUBindGroupEntry       *entries,
   return NULL;
 }
 
+/* an entry the group binds: all but immutable samplers, which are too where the backend sets them with the group
+   (GPUDescriptorApi.immutableSamplersInGroups) */
 static int
-bindGroupLayoutEntryNeedsBinding(const GPUBindGroupLayoutEntry *entry) {
-  if (!entry) {
-    return 0;
-  }
+bindGroupLayoutEntryNeedsBinding(const GPUBindGroupLayoutPriv *layout, uint32_t index) {
+  const GPUBindGroupLayoutEntry *entry;
 
-  return !(entry->immutableSampler
-           && layoutEntryKind(entry) == GPUBindKindSampler);
+  entry = &layout->entries[index];
+
+  return !(entry->immutableSampler && layoutEntryKind(entry) == GPUBindKindSampler)
+         || (layout->immutableSamplers && layout->immutableSamplers[index]);
 }
 
 static int
@@ -1059,7 +1061,7 @@ bindGroupRuntimeCount(const GPUBindGroupLayoutPriv *layout,
   count = 0u;
 
   for (i = 0u; i < layout->count; i++) {
-    if (!bindGroupLayoutEntryNeedsBinding(&layout->entries[i])) {
+    if (!bindGroupLayoutEntryNeedsBinding(layout, i)) {
       continue;
     }
 
@@ -1073,6 +1075,17 @@ bindGroupRuntimeCount(const GPUBindGroupLayoutPriv *layout,
   *outCount = count;
 
   return 1;
+}
+
+/* the bindings a group takes from its layout, not its entries: the samplers the layout holds */
+static uint32_t
+bindGroupHeldCount(const GPUBindGroupLayoutPriv *layout) {
+  uint32_t count, i;
+
+  for (i = 0u, count = 0u; layout->immutableSamplers && i < layout->count; i++)
+    count += layout->immutableSamplers[i] ? layout->entries[i].arrayCount : 0u;
+
+  return count;
 }
 
 static int
@@ -1089,7 +1102,7 @@ bindGroupRuntimeBase(const GPUBindGroupLayoutPriv *layout,
   base = 0u;
 
   for (i = 0u; i < layoutEntryIndex; i++) {
-    if (!bindGroupLayoutEntryNeedsBinding(&layout->entries[i])) {
+    if (!bindGroupLayoutEntryNeedsBinding(layout, i)) {
       continue;
     }
 
@@ -1209,8 +1222,10 @@ validateBindGroupEntries(const GPUBindGroupLayoutPriv *layoutPriv,
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
+  /* the entries given: all the group binds but the samplers its layout holds */
   if (!bindGroupRuntimeCount(layoutPriv, &runtimeCount)
-      || count > runtimeCount || (!allowPartial && count != runtimeCount)) {
+      || count > runtimeCount - bindGroupHeldCount(layoutPriv)
+      || (!allowPartial && count != runtimeCount - bindGroupHeldCount(layoutPriv))) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
@@ -1328,6 +1343,47 @@ layoutHasDescriptorArrays(const GPUBindGroupLayoutEntry *entries,
   }
 
   return false;
+}
+
+static void
+layoutImmutableSamplersFree(GPUBindGroupLayoutPriv *priv) {
+  uint32_t i;
+
+  for (i = 0u; priv->immutableSamplers && i < priv->count; i++)
+    GPUDestroySampler(priv->immutableSamplers[i]);
+
+  free(priv->immutableSamplers);
+  priv->immutableSamplers = NULL;
+}
+
+/* where the backend has no immutable samplers of its own (GPUDescriptorApi.immutableSamplersInGroups): each such
+   entry's sampler, made once with the layout and bound in every element of every group made from it */
+
+static GPUResult
+layoutImmutableSamplers(GPUDevice *device, GPUBindGroupLayoutPriv *priv) {
+  GPUSamplerCreateInfo info;
+  GPUResult            result;
+  uint32_t             i;
+
+  for (i = 0u; i < priv->count; i++) {
+    if (!priv->entries[i].immutableSampler || layoutEntryKind(&priv->entries[i]) != GPUBindKindSampler)
+      continue;
+
+    if (!priv->immutableSamplers && !(priv->immutableSamplers = calloc(priv->count, sizeof(*priv->immutableSamplers))))
+      return GPU_ERROR_OUT_OF_MEMORY;
+
+    memset(&info, 0, sizeof(info));
+    info.chain.sType      = GPU_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    info.chain.structSize = sizeof(info);
+    info.desc             = priv->entries[i].immutableSamplerDesc;
+
+    if ((result = GPUCreateSampler(device, &info, false, &priv->immutableSamplers[i])) != GPU_OK) {
+      layoutImmutableSamplersFree(priv);
+      return result;
+    }
+  }
+
+  return GPU_OK;
 }
 
 static GPUResult
@@ -1476,6 +1532,15 @@ gpu_createBindGroupLayout(GPUDevice                          *device,
   layout->_device          = device;
   layout->_priv            = priv;
 
+  if (api && api->descriptor.immutableSamplersInGroups
+      && (result = layoutImmutableSamplers(device, priv)) != GPU_OK) {
+    free(priv->backendBindings);
+    free(priv->entries);
+    free(priv);
+    free(layout);
+    return result;
+  }
+
   if (api && api->descriptor.createBindGroupLayout) {
     result = api->descriptor.createBindGroupLayout(device, layout);
 
@@ -1484,6 +1549,7 @@ gpu_createBindGroupLayout(GPUDevice                          *device,
         api->descriptor.destroyBindGroupLayout(layout);
       }
 
+      layoutImmutableSamplersFree(priv);
       free(priv->backendBindings);
       free(priv->entries);
       free(priv);
@@ -3964,6 +4030,7 @@ GPUDestroyBindGroupLayout(GPUBindGroupLayout *layout) {
   priv = gpu_layoutPriv(layout);
 
   if (priv) {
+    layoutImmutableSamplersFree(priv);
     free(priv->backendBindings);
     free(priv->entries);
     free(priv);
@@ -4719,7 +4786,7 @@ GPUCreateBindGroup(GPUDevice                    *device,
 
     layoutEntry = &layoutPriv->entries[layoutIndex];
 
-    if (!bindGroupLayoutEntryNeedsBinding(layoutEntry)) {
+    if (!bindGroupLayoutEntryNeedsBinding(layoutPriv, layoutIndex)) {
       continue;
     }
 
@@ -4741,10 +4808,7 @@ GPUCreateBindGroup(GPUDevice                    *device,
       const GPUBindGroupEntry *entry;
       GPUBindGroupBindingPriv *binding;
 
-      entry = findBindGroupEntry(entries,
-                                 count,
-                                 layoutEntry,
-                                 arrayIndex);
+      entry = layoutEntry->immutableSampler ? NULL : findBindGroupEntry(entries, count, layoutEntry, arrayIndex);
 
       if (cursor >= runtimeCount) {
         if (heapCandidate) {
@@ -4770,6 +4834,13 @@ GPUCreateBindGroup(GPUDevice                    *device,
       }
 
       binding->kindIndex = kindCounts[binding->kind]++;
+
+      /* the layout's own sampler, in each of its elements */
+      if (layoutEntry->immutableSampler) {
+        binding->sampler = layoutPriv->immutableSamplers[layoutIndex];
+        binding->uid     = gpuObjectUid(&binding->sampler->_uid);
+        continue;
+      }
 
       if (!entry) {
         if (layoutPriv->bindless) {

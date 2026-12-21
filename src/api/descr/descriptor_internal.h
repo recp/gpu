@@ -52,6 +52,7 @@ typedef enum GPUBindKind {
 typedef struct GPUBindGroupLayoutPriv {
   GPUBindGroupLayoutEntry *entries;
   uint32_t                *backendBindings;
+  struct GPUSampler      **immutableSamplers; /* per entry where the backend binds them with each group, else NULL */
   uint32_t                 count;
   bool                     hasBackendBindings;
   bool                     bindless;

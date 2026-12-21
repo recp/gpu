@@ -1591,4 +1591,8 @@ mt_initDescriptor(GPUDescriptorApi *api) {
   api->destroyBindGroup = mt_destroyBindGroup;
   api->bindRenderGroup  = mt_bindRenderGroup;
   api->bindComputeGroup = mt_bindComputeGroup;
+
+  /* Metal's samplers are the shaders' own (constexpr) or set with the
+     encoder: an immutable one is set with its group */
+  api->immutableSamplersInGroups = true;
 }

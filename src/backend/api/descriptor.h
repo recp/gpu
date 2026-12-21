@@ -63,6 +63,10 @@ typedef struct GPUDescriptorApi {
 
   void (*destroyBindGroup)(struct GPUBindGroup *group);
 
+  /* the backend has no immutable samplers of its own: a layout makes its
+     entries' samplers and every group binds them as given ones */
+  bool immutableSamplersInGroups;
+
   GPUBindRenderGroupFn bindRenderGroup;
 
   bool

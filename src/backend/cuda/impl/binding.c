@@ -602,4 +602,7 @@ cuda_rebindComputeGroups(GPUComputePassEncoder *pass) {
 void
 cuda_initDescriptor(GPUDescriptorApi *api) {
   api->bindComputeGroup = cuda_bindComputeGroup;
+
+  /* a texture object takes its sampler's state from the group's binding */
+  api->immutableSamplersInGroups = true;
 }
