@@ -1328,8 +1328,8 @@ completeAdapterRequest(GPUResult   result,
 }
 
 /* subgroup matrices for USL (uslMatrix): the device's own where its backend
- * has them, held in registers otherwise or for the 8x8x8 forms it lacks; the
- * lanes they spread over from its subgroup sizes */
+ * has them, held in registers otherwise or by kernels using an 8x8x8 form it
+ * lacks; the lanes they spread over from its subgroup sizes */
 static void
 initSubgroupMatrixDevice(GPUDevice *device) {
   GPULimits limits;
@@ -1339,6 +1339,7 @@ initSubgroupMatrixDevice(GPUDevice *device) {
 
   device->uslMatrix      = 0u;
   device->uslMatrixLanes = 0u;
+  device->uslMatrixForms = 0u;
 
   if (!GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUP_MATRIX) || !(api = deviceApi(device))) {
     return;
@@ -1354,8 +1355,10 @@ initSubgroupMatrixDevice(GPUDevice *device) {
              : api->backend == GPU_BACKEND_VULKAN || api->backend == GPU_BACKEND_DX12 ? 0xffu
              : 0u;
 
+    /* lacking some: kernels using only the others keep the device's */
     if ((gpuSubgroupMatrixOwnForms(device->adapter) & wanted) != wanted) {
-      device->uslMatrix |= GPU_USL_MATRIX_IN_REGISTERS;
+      device->uslMatrix      |= GPU_USL_MATRIX_IN_REGISTERS;
+      device->uslMatrixForms  = gpuSubgroupMatrixUSLForms(gpuSubgroupMatrixOwnForms(device->adapter) & wanted);
     }
   }
 

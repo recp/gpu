@@ -3565,9 +3565,16 @@ deviceUSLTarget(const GPUDevice       *device,
     }
   }
 
-  if ((device->uslMatrix & GPU_USL_MATRIX_IN_REGISTERS)
-      && us_cap_atom_text(&targetAtoms[targetAtomCount++], USL_SUBGROUP_MATRIX_EMULATED_ATOM) != USLOk) {
-    return GPU_ERROR_BACKEND_FAILURE;
+  /* its own forms where it lacks some, none: every one in registers */
+  if (device->uslMatrix & GPU_USL_MATRIX_IN_REGISTERS) {
+    char forms[USL_CAPABILITY_ATOM_TEXT_MAX];
+
+    snprintf(forms, sizeof(forms), USL_SUBGROUP_MATRIX_FORMS_ATOM_PREFIX "%x", (unsigned)device->uslMatrixForms);
+
+    if (us_cap_atom_text(&targetAtoms[targetAtomCount++],
+                         device->uslMatrixForms ? forms : USL_SUBGROUP_MATRIX_EMULATED_ATOM) != USLOk) {
+      return GPU_ERROR_BACKEND_FAILURE;
+    }
   }
 
   if (device->uslMatrixLanes) {

@@ -100,9 +100,10 @@ enum {
 };
 
 /* subgroup matrices for USL (uslMatrix): the backend's own (USL's
- * subgroup_matrix atom); 8x8 held in registers though (the device lacks some
- * of those forms: USL_SUBGROUP_MATRIX_EMULATED_ATOM); every subgroup
- * uslMatrixLanes wide, not at least */
+ * subgroup_matrix atom); 8x8 held in registers though where the device lacks
+ * some of those forms (uslMatrixForms the ones it has: USL's
+ * USL_SUBGROUP_MATRIX_FORMS_ATOM_PREFIX, USL_SUBGROUP_MATRIX_EMULATED_ATOM
+ * where it has none); every subgroup uslMatrixLanes wide, not at least */
 enum {
   GPU_USL_MATRIX_OWN          = 1u << 0,
   GPU_USL_MATRIX_IN_REGISTERS = 1u << 1,
@@ -112,6 +113,10 @@ enum {
 /* the 8x8x8 forms (subgroup.c) an adapter's backend has of its own, as bits */
 uint32_t
 gpuSubgroupMatrixOwnForms(const GPUAdapter *adapter);
+
+/* those forms as USL's USL_SUBGROUP_MATRIX_FORM bits */
+uint32_t
+gpuSubgroupMatrixUSLForms(uint32_t forms);
 
 struct GPUDevice {
   GPUInstance                *inst;
@@ -171,6 +176,7 @@ struct GPUDevice {
   uint8_t                     uslRasterOrder;   /* GPU_USL_RASTER_ORDER_* */
   uint8_t                     uslMatrix;        /* GPU_USL_MATRIX_* */
   uint8_t                     uslMatrixLanes;   /* the least subgroup width, 1 to 64; 0: no matrices */
+  uint32_t                    uslMatrixForms;   /* GPU_USL_MATRIX_IN_REGISTERS: the device's own 8x8 forms, USL's bits */
   bool                        uslPortabilitySubset; /* VK_KHR_portability_subset: 64-bit division in words */
   bool                        uslIOF16;
   bool                        uslCubeGradFixup;

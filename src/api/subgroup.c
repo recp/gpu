@@ -16,6 +16,9 @@
 
 #include "../common.h"
 #include "adapter_internal.h"
+#include "device_internal.h"
+
+#include <us/compiler.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +36,20 @@ static const GPUSubgroupMatrixComponentTypeEXT gpu_emulatedMatrixForms[][2] = {
   {GPU_SUBGROUP_MATRIX_COMPONENT_I8_EXT,  GPU_SUBGROUP_MATRIX_COMPONENT_I8_EXT},
   {GPU_SUBGROUP_MATRIX_COMPONENT_U8_EXT,  GPU_SUBGROUP_MATRIX_COMPONENT_U8_EXT}
 };
+
+/* gpu_emulatedMatrixForms' as USL names them (USL_SUBGROUP_MATRIX_FORM) */
+static const USLSubgroupMatrixFormElem gpu_uslMatrixForms[][2] = {
+  {USL_SUBGROUP_MATRIX_FORM_F16, USL_SUBGROUP_MATRIX_FORM_F16},
+  {USL_SUBGROUP_MATRIX_FORM_F16, USL_SUBGROUP_MATRIX_FORM_F32},
+  {USL_SUBGROUP_MATRIX_FORM_F32, USL_SUBGROUP_MATRIX_FORM_F32},
+  {USL_SUBGROUP_MATRIX_FORM_I8,  USL_SUBGROUP_MATRIX_FORM_I32},
+  {USL_SUBGROUP_MATRIX_FORM_U8,  USL_SUBGROUP_MATRIX_FORM_I32},
+  {USL_SUBGROUP_MATRIX_FORM_I32, USL_SUBGROUP_MATRIX_FORM_I32},
+  {USL_SUBGROUP_MATRIX_FORM_I8,  USL_SUBGROUP_MATRIX_FORM_I8},
+  {USL_SUBGROUP_MATRIX_FORM_U8,  USL_SUBGROUP_MATRIX_FORM_U8}
+};
+
+_Static_assert(GPU_ARRAY_LEN(gpu_uslMatrixForms) == GPU_ARRAY_LEN(gpu_emulatedMatrixForms), "a USL form a form");
 
 /* the emulated form a property is, as its bit; 0 for any other */
 static uint32_t
@@ -109,6 +126,18 @@ gpuSubgroupMatrixOwnForms(const GPUAdapter *adapter) {
 
   free(owned);
   return forms;
+}
+
+uint32_t
+gpuSubgroupMatrixUSLForms(uint32_t forms) {
+  uint32_t usl, i;
+
+  for (usl = 0u, i = 0u; i < GPU_ARRAY_LEN(gpu_uslMatrixForms); i++) {
+    if (forms & (1u << i))
+      usl |= USL_SUBGROUP_MATRIX_FORM(gpu_uslMatrixForms[i][0], gpu_uslMatrixForms[i][1]);
+  }
+
+  return usl;
 }
 
 GPU_EXPORT
