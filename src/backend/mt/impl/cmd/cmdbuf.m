@@ -765,12 +765,23 @@ mt_uploadConstants(GPUCommandBuffer *cmdb,
 GPU_HIDE
 uint64_t
 mt_chainBarrierStages(MTCommandQueue *queue, uint64_t afterStages, uint64_t beforeStages) {
-  uint64_t widened, bits;
+  uint64_t widened, bits, missing;
 
   if (!queue || !afterStages || !beforeStages)
     return afterStages;
 
+  /* chains only grow: once a barrier's own are in them, as a frame or two
+   * makes them, reading says so without the lock */
   widened = afterStages;
+  for (bits = afterStages & (uint64_t)INT64_MAX; bits; bits &= bits - 1u)
+    widened |= __atomic_load_n(&queue->stageChains[__builtin_ctzll(bits)], __ATOMIC_RELAXED);
+
+  missing = 0u;
+  for (bits = beforeStages & (uint64_t)INT64_MAX; bits; bits &= bits - 1u)
+    missing |= widened & ~__atomic_load_n(&queue->stageChains[__builtin_ctzll(bits)], __ATOMIC_RELAXED);
+
+  if (!missing)
+    return widened;
 
   os_unfair_lock_lock(&queue->poolLock);
 
@@ -778,7 +789,7 @@ mt_chainBarrierStages(MTCommandQueue *queue, uint64_t afterStages, uint64_t befo
     widened |= queue->stageChains[__builtin_ctzll(bits)];
 
   for (bits = beforeStages & (uint64_t)INT64_MAX; bits; bits &= bits - 1u)
-    queue->stageChains[__builtin_ctzll(bits)] |= widened;
+    __atomic_fetch_or(&queue->stageChains[__builtin_ctzll(bits)], widened, __ATOMIC_RELAXED);
 
   os_unfair_lock_unlock(&queue->poolLock);
 
@@ -893,9 +904,19 @@ mt_barrierOnOpenEncoder(MTCommandBuffer *native,
         native->openOrdered |= (afterStages & inside & MTLStageDispatch) != 0u;
       }
 
-      [encoder barrierAfterQueueStages:afterStages
-                          beforeStages:inside
-                     visibilityOptions:visibility];
+      /* earlier encoders stay the same ones: waiting for them once will do */
+      if ((afterStages & ~native->waitedAfterStages) || (inside & ~native->waitedBeforeStages)
+          || (visibility & ~native->waitedVisibility)) {
+        [encoder barrierAfterQueueStages:afterStages
+                            beforeStages:inside
+                       visibilityOptions:visibility];
+        if (!(native->waitedAfterStages & ~afterStages) && !(native->waitedBeforeStages & ~inside)
+            && !(native->waitedVisibility & ~visibility)) {
+          native->waitedAfterStages  = afterStages;
+          native->waitedBeforeStages = inside;
+          native->waitedVisibility   = visibility;
+        }
+      }
     }
 
     /* every later encoder, here or in a later command buffer */
@@ -939,7 +960,6 @@ mt_applyPendingBarrier(GPUCommandBuffer *cmdb,
 #if MT_HAS_METAL4
   MTCommandQueue  *queue;
   uint64_t         destinationStages;
-  bool             sparseBarrier;
 #endif
 #endif
 
@@ -953,13 +973,9 @@ mt_applyPendingBarrier(GPUCommandBuffer *cmdb,
 #if MT_HAS_METAL4
   queue = native->owner;
 
-  if (native->mode == MTCommandMode4 && queue) {
-    os_unfair_lock_lock(&queue->poolLock);
-    sparseBarrier               = queue->pendingSparseBarrier;
-    queue->pendingSparseBarrier = false;
-    os_unfair_lock_unlock(&queue->poolLock);
-
-    if (sparseBarrier) {
+  if (native->mode == MTCommandMode4 && queue
+      && __atomic_load_n(&queue->pendingSparseBarrier, __ATOMIC_RELAXED)) {
+    if (__atomic_exchange_n(&queue->pendingSparseBarrier, false, __ATOMIC_ACQ_REL)) {
       native->pendingAfterStages  |= MTLStageResourceState;
       native->pendingBeforeStages |= MTLStageAll;
       native->pendingVisibility   |= MTL4VisibilityOptionDevice;

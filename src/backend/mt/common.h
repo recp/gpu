@@ -415,6 +415,9 @@ struct MTCommandBuffer {
   uint64_t                               groupAfterStages;  /* Metal 4: barriers since the last encoder */
   uint64_t                               groupBeforeStages;
   uint64_t                               groupVisibility;
+  uint64_t                               waitedAfterStages; /* what the compute encoder's later work waits for already */
+  uint64_t                               waitedBeforeStages;
+  uint64_t                               waitedVisibility;
   id                                     openCompute; /* Metal 4: a compute pass's encoder kept open for the next */
   MTTextureViewSlot                     *heldViews;   /* view slots bound here: given back once the GPU is done */
   id                                    *heldObjects; /* sampler states bound here: released then too */

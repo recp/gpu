@@ -777,9 +777,7 @@ mt_submitSparse(GPUQueue                       *queueHandle,
         [queue->modern signalEvent:signalEvent value:info->pSignals[signalIndex].value];
       }
 
-      os_unfair_lock_lock(&queue->poolLock);
-      queue->pendingSparseBarrier = true;
-      os_unfair_lock_unlock(&queue->poolLock);
+      __atomic_store_n(&queue->pendingSparseBarrier, true, __ATOMIC_RELEASE);
 
       return GPU_OK;
     }

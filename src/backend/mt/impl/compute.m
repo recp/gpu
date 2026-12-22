@@ -322,6 +322,9 @@ mt_computeCommandEncoder(GPUCommandBuffer               *cmdb,
         @autoreleasepool {
           nativeState->modern = [[commandState->modern computeCommandEncoder] retain];
         }
+        commandState->waitedAfterStages  = 0u;
+        commandState->waitedBeforeStages = 0u;
+        commandState->waitedVisibility   = 0u;
       }
 
       mt_applyPendingBarrier(cmdb, nativeState->modern, MT_ENCODER_STAGES(MTLStageDispatch));
