@@ -432,7 +432,7 @@ dx12__makeLayoutPlan(GPUDeviceDX12             *device,
       return GPU_ERROR_INVALID_ARGUMENT;
     }
 
-    entries         = GPUGetBindGroupLayoutEntries(groups[groupIndex], &entryCount);
+    entries         = getBindGroupLayoutBackendEntries(groups[groupIndex], &entryCount);
     backendBindings = getPipelineLayoutBackendBindings(layout,
                                                        groupIndex,
                                                        &backendBindingCount);
@@ -560,7 +560,7 @@ dx12__fillLayoutPlan(GPUDeviceDX12             *device,
     GPUDescriptorTableDX12        *samplerTable;
     uint32_t                       entryCount;
 
-    entries         = GPUGetBindGroupLayoutEntries(groups[groupIndex], &entryCount);
+    entries         = getBindGroupLayoutBackendEntries(groups[groupIndex], &entryCount);
     backendBindings = getPipelineLayoutBackendBindings(layout,
                                                        groupIndex,
                                                        NULL);
@@ -979,7 +979,7 @@ dx12__createNullTables(GPUDevice                 *device,
   for (groupIndex = 0u; groupIndex < groupCount; groupIndex++) {
     uint32_t entryCount;
 
-    entries       = GPUGetBindGroupLayoutEntries(groups[groupIndex], &entryCount);
+    entries       = getBindGroupLayoutBackendEntries(groups[groupIndex], &entryCount);
     resourceTable = &native->resourceTables[groupIndex];
     samplerTable  = &native->samplerTables[groupIndex];
 
@@ -1096,7 +1096,7 @@ dx12__fillStaticSamplers(GPUPipelineLayout                *layout,
     const uint32_t                *backendBindings;
     uint32_t                       entryCount;
 
-    entries         = GPUGetBindGroupLayoutEntries(groups[groupIndex], &entryCount);
+    entries         = getBindGroupLayoutBackendEntries(groups[groupIndex], &entryCount);
     backendBindings = getPipelineLayoutBackendBindings(layout,
                                                        groupIndex,
                                                        NULL);
@@ -1174,7 +1174,7 @@ dx12__fillRanges11(const GPUDeviceDX12         *device,
     uint32_t                       samplerOffset;
     uint32_t                       samplerRange;
 
-    entries         = GPUGetBindGroupLayoutEntries(groups[groupIndex], &entryCount);
+    entries         = getBindGroupLayoutBackendEntries(groups[groupIndex], &entryCount);
     backendBindings = getPipelineLayoutBackendBindings(layout,
                                                        groupIndex,
                                                        NULL);
@@ -1260,7 +1260,7 @@ dx12__fillRanges10(const GPUDeviceDX12         *device,
     uint32_t                       samplerOffset;
     uint32_t                       samplerRange;
 
-    entries         = GPUGetBindGroupLayoutEntries(groups[groupIndex], &entryCount);
+    entries         = getBindGroupLayoutBackendEntries(groups[groupIndex], &entryCount);
     backendBindings = getPipelineLayoutBackendBindings(layout,
                                                        groupIndex,
                                                        NULL);
@@ -2109,7 +2109,7 @@ dx12__runtimeBindingCount(GPUBindGroupLayout *layout) {
   uint32_t                       runtimeCount;
   uint32_t                       i;
 
-  entries      = GPUGetBindGroupLayoutEntries(layout, &entryCount);
+  entries      = getBindGroupLayoutBackendEntries(layout, &entryCount);
   runtimeCount = 0u;
 
   if (!entries && entryCount > 0u) {
@@ -2151,7 +2151,7 @@ dx12__prepareResourceTable(GPUCommandBufferDX12 *command,
     return true;
   }
 
-  entries = GPUGetBindGroupLayoutEntries(layout, &entryCount);
+  entries = getBindGroupLayoutBackendEntries(layout, &entryCount);
 
   if (!entries && entryCount > 0u) {
     return false;
@@ -3451,7 +3451,7 @@ dx12_createBindGroup(GPUDevice *device, GPUBindGroup *group) {
   }
 
   layout  = bindGroupGetLayout(group);
-  entries = GPUGetBindGroupLayoutEntries(layout, &entryCount);
+  entries = getBindGroupLayoutBackendEntries(layout, &entryCount);
 
   if (!layout || (entryCount > 0u && !entries)) {
     return GPU_ERROR_BACKEND_FAILURE;

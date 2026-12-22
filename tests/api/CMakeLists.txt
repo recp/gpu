@@ -1009,6 +1009,56 @@ foreach(run IN LISTS gpu_bounded_descriptor_runs)
     SKIP_RETURN_CODE 77 LABELS "descriptor;${backend}" TIMEOUT 120 RUN_SERIAL TRUE)
 endforeach()
 
+# integer textures by runtime samplers, per pixel: sampled where the device
+# can, fetched by the sampler's state the bind group binds where it can't
+# (WebGPU, D3D's cubes and pre-6.7 ones)
+
+gpu_add_usl_fixtures(GPU_INTEGER_SAMPLES_FIXTURE metal api-integer-samples
+  "${CMAKE_CURRENT_SOURCE_DIR}/integer_samples.usl")
+
+add_executable(gpu-integer-samples-test integer_samples.c runner.c ${GPU_INTEGER_SAMPLES_FIXTURE})
+
+set_target_properties(gpu-integer-samples-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-integer-samples-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-integer-samples-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-integer-samples-test PRIVATE gpu)
+if(NOT WIN32)
+  target_link_libraries(gpu-integer-samples-test PRIVATE m)
+endif()
+
+set(gpu_integer_samples_backends)
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  list(APPEND gpu_integer_samples_backends metal)
+endif()
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  list(APPEND gpu_integer_samples_backends vulkan)
+endif()
+if(GPU_BUILD_DX12 AND WIN32)
+  list(APPEND gpu_integer_samples_backends dx12)
+endif()
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  list(APPEND gpu_integer_samples_backends webgpu)
+endif()
+
+foreach(backend IN LISTS gpu_integer_samples_backends)
+  add_test(NAME integer-samples-${backend}
+    COMMAND gpu-integer-samples-test ${backend} ${GPU_INTEGER_SAMPLES_FIXTURE})
+  set(env)
+  if(backend STREQUAL "metal")
+    list(APPEND env MTL_DEBUG_LAYER=1)
+  elseif(backend STREQUAL "vulkan")
+    list(APPEND env ${gpu_tile_kernels_env})
+  endif()
+  set_tests_properties(integer-samples-${backend} PROPERTIES
+    ENVIRONMENT "${env}"
+    SKIP_RETURN_CODE 77 LABELS "texture;${backend}" TIMEOUT 120 RUN_SERIAL TRUE)
+endforeach()
+
 # a kernel that never ends doesn't take its queue's waits with it, once the
 # system gives up on the work stalled behind it. Metal does in seconds; on
 # MoltenVK nothing ever gives up, and real drivers reset the GPU for it, which

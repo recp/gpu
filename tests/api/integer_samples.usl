@@ -1,0 +1,85 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* integer textures sampled by runtime samplers, each texel naming its place:
+ * the level a sample's level of detail picks within the sampler's range, the
+ * texel its address modes give, an array's layer, a cube's face. where the
+ * device samples none (WebGPU) or not every one (D3D before 6.7, cubes and
+ * 64-bit ones at 6.7) they're fetched by the sampler's state, which the bind
+ * group binds itself. coordinates keep clear of texel and level edges */
+
+vert integer_vs(id: uint #vertex_id) -> float4 {
+  return float4(float(id & 1u) * 4.0 - 1.0, float(id >> 1u & 1u) * 4.0 - 1.0, 0.0, 1.0)
+}
+
+/* across: two texels of the base left of it to two right of it; down: the level of detail y / 2 - 1 / 4 */
+fn integer_uv(p: float4) -> float2 {
+  return float2((p.x - 2.0) * 0.25 + 0.015625, (p.y - 0.25) * 0.125)
+}
+
+frag integer_level_fs(p: float4 #position,
+                      grid: texture2d<uint> #texture(0) #group(0),
+                      s: sampler #sampler(3) #group(0)) -> uint {
+  return grid.sample(s, integer_uv(p), level(floor(p.y) * 0.5 - 0.25)).x
+}
+
+/* the derivatives pick level 2 (four texels of the base a pixel), the texel past the edges on both sides */
+frag integer_derived_fs(p: float4 #position,
+                        grid: texture2d<uint> #texture(0) #group(0),
+                        s: sampler #sampler(3) #group(0)) -> uint {
+  return grid.sample(s, p.xy * 0.25 - 0.5 + 0.015625).x
+}
+
+/* the same, one texel right and one up */
+frag integer_offset_fs(p: float4 #position,
+                       grid: texture2d<uint> #texture(0) #group(0),
+                       s: sampler #sampler(3) #group(0)) -> uint {
+  return grid.sample(s, p.xy * 0.25 - 0.5 + 0.015625, offset(int2(1, -1))).x
+}
+
+/* gradients of two texels of the base: level 1 */
+frag integer_grad_fs(p: float4 #position,
+                     grid: texture2d<uint> #texture(0) #group(0),
+                     s: sampler #sampler(3) #group(0)) -> uint {
+  return grid.sample(s, integer_uv(p), gradient2d(float2(0.125, 0.0), float2(0.0, 0.125))).x
+}
+
+/* derivatives of two texels of the base and a bias of one: level 2 */
+frag integer_bias_fs(p: float4 #position,
+                     grid: texture2d<uint> #texture(0) #group(0),
+                     s: sampler #sampler(3) #group(0)) -> uint {
+  return grid.sample(s, p.xy * 0.125 - 0.25 + 0.015625, bias(1.0)).x
+}
+
+/* down: the layer y / 2 - 0.7, rounded and kept in the array */
+frag integer_layer_fs(p: float4 #position,
+                      layers: texture2d_array<uint> #texture(1) #group(0),
+                      s: sampler #sampler(3) #group(0)) -> uint {
+  return layers.sample(s, float3(integer_uv(p), floor(p.y) * 0.5 - 0.7)).x
+}
+
+/* down: the face, +x, -x, +y, -y, +z, -z, then +x and -z again at level 0; across: the face's first coordinate */
+frag integer_cube_fs(p: float4 #position,
+                     cube: texturecube<uint> #texture(2) #group(0),
+                     s: sampler #sampler(3) #group(0)) -> uint {
+  let row = uint(p.y)
+  let a = p.x * 0.25 - 1.0 + 0.015625
+  let b = 0.3
+  let face = row < 6u ? row : (row == 6u ? 0u : 5u)
+  let sign = (face & 1u) == 0u ? 1.0 : -1.0
+  let dir = face >= 4u ? float3(a, b, sign) : (face >= 2u ? float3(a, sign, b) : float3(sign, b, a))
+  return cube.sample(s, dir, level(row < 6u ? 1.0 : 0.0)).x
+}

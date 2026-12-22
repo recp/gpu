@@ -75,6 +75,7 @@ typedef struct ShaderResourceBindingInfo {
   uint32_t       binding;
   GPUBindingType bindingType;
   uint32_t       backendBinding;
+  uint64_t       samplerStates; /* the entries that read a sampler's state (USL_RUNTIME_BUFFER_ACCESS_SAMPLER_STATE) */
 } ShaderResourceBindingInfo;
 
 typedef struct ShaderResourceBindingInfoList {
@@ -2454,6 +2455,10 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
       resourceLayout.sampler.type = GPU_SAMPLER_BINDING_NON_FILTERING;
     }
 
+    /* its state read where integer textures are fetched by it: its layouts add the group's sampler states */
+    if (bindingType == GPU_BINDING_SAMPLER && (sourceResource->buffer_access & USL_RUNTIME_BUFFER_ACCESS_SAMPLER_STATE))
+      resourceLayout.sampler.integerSamples = true;
+
     bindingInfo = NULL;
 
     for (uint32_t bindingIndex = 0u; bindingIndex < resourceBindings->count; bindingIndex++) {
@@ -2482,6 +2487,17 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
       bindingInfo->backendBinding = backendBinding;
     }
 
+    if (bindingType == GPU_BINDING_SAMPLER && (sourceResource->buffer_access & USL_RUNTIME_BUFFER_ACCESS_SAMPLER_STATE)) {
+      /* its state at its binding in its group's sampler states */
+      if (binding >= USL_SAMPLER_STATE_SLOTS || arrayCount != 1u
+          || sourceResource->entry_index >= 64u) {
+        free(metadata);
+        return 0;
+      }
+
+      bindingInfo->samplerStates |= UINT64_C(1) << sourceResource->entry_index;
+    }
+
     canonical = NULL;
 
     for (uint32_t canonicalIndex = 0u; canonicalIndex < resourceCount; canonicalIndex++) {
@@ -2507,6 +2523,10 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
       canonical->visibility       |= resourceVisibility;
       canonical->hasDynamicOffset  = canonical->hasDynamicOffset
                                      || sourceResource->dynamic_offset != 0u;
+
+      /* the layouts' union: a sampler's alone */
+      if (bindingType == GPU_BINDING_SAMPLER)
+        canonical->sampler.integerSamples |= resourceLayout.sampler.integerSamples;
     } else {
       canonical                   = &resources[resourceCount++];
       *canonical                  = resourceLayout;
@@ -2545,11 +2565,17 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
       entryResource->visibility |= resourceVisibility;
       entryResource->hasDynamicOffset = entryResource->hasDynamicOffset
                                         || sourceResource->dynamic_offset != 0u;
+
+      if (bindingType == GPU_BINDING_SAMPLER)
+        entryResource->sampler.integerSamples |= resourceLayout.sampler.integerSamples;
     } else {
       entryResource                   = &entryResources[shaderEntry->resourceStart +
                                       shaderEntry->resourceCount++];
       *entryResource                  = *canonical;
       entryResource->visibility       = resourceVisibility;
+
+      if (bindingType == GPU_BINDING_SAMPLER)
+        entryResource->sampler.integerSamples = resourceLayout.sampler.integerSamples;
       entryResource->hasDynamicOffset = sourceResource->dynamic_offset != 0u;
     }
   }
@@ -3476,6 +3502,14 @@ deviceUSLTarget(const GPUDevice       *device,
   /* read-only arrays through texel views where the device reads those faster */
 
   if (texelReads && us_cap_atom_text(&targetAtoms[targetAtomCount++], USL_TEXEL_READS_ATOM) != USLOk) {
+    return GPU_ERROR_BACKEND_FAILURE;
+  }
+
+  /* integer textures by runtime samplers where the device samples none (WebGPU) or not every one (D3D12): fetched
+     by the sampler's state, which bind groups bind themselves (descr/descriptor.c) */
+
+  if ((api->backend == GPU_BACKEND_WEBGPU || api->backend == GPU_BACKEND_DX12)
+      && us_cap_atom_text(&targetAtoms[targetAtomCount++], USL_SAMPLER_STATE_ATOM) != USLOk) {
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
@@ -4880,6 +4914,26 @@ getShaderResourceBackendBinding(const GPUShaderLibrary            *library,
   }
 
   return 0;
+}
+
+GPU_HIDE
+bool
+getShaderResourceSamplerState(const GPUShaderLibrary            *library,
+                              const GPUShaderResourceReflection *resource,
+                              uint64_t                           entryMask) {
+  const ShaderResourceBindingInfoList *list;
+  uint32_t                             i;
+
+  if (!library || !resource || resource->bindingType != GPU_BINDING_SAMPLER || !(list = library->_resourceBindings))
+    return false;
+
+  for (i = 0u; i < list->count; i++) {
+    if (list->entries[i].groupIndex == resource->groupIndex && list->entries[i].binding == resource->binding
+        && list->entries[i].bindingType == GPU_BINDING_SAMPLER)
+      return (list->entries[i].samplerStates & entryMask) != 0u;
+  }
+
+  return false;
 }
 
 GPU_HIDE

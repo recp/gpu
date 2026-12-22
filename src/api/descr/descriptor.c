@@ -31,6 +31,7 @@
 #include "descriptor_internal.h"
 
 #include <us/compiler.h>
+#include <float.h>
 #include <limits.h>
 
 #if !defined(_WIN32) && !defined(WIN32)
@@ -78,6 +79,16 @@ typedef struct BindGroupCacheEntry {
   GPUBindGroup *group;
 } BindGroupCacheEntry;
 
+/* a group's sampler states, one buffer for every bind group whose states hold the same words: made by the first,
+   destroyed with the last (the backend keeps it while a command buffer reads it) */
+typedef struct SamplerStates {
+  GPUBuffer *buffer;
+  uint32_t  *words;
+  uint64_t   hash;
+  uint32_t   count; /* words */
+  uint32_t   refs;
+} SamplerStates;
+
 typedef struct BindGroupCache {
 #if defined(_WIN32) || defined(WIN32)
   CRITICAL_SECTION lock;
@@ -85,6 +96,9 @@ typedef struct BindGroupCache {
   pthread_mutex_t lock;
 #endif
   BindGroupCacheEntry    entries[GPU_BIND_GROUP_CACHE_CAPACITY];
+  SamplerStates         *states;
+  uint32_t               stateCount;
+  uint32_t               stateCapacity;
 } BindGroupCache;
 
 _Static_assert((GPU_BIND_GROUP_CACHE_CAPACITY &
@@ -142,6 +156,53 @@ gpu_groupPriv(GPUBindGroup *group) {
   return group ? group->_priv : NULL;
 }
 
+static void
+layoutImmutableSamplersFree(GPUBindGroupLayoutPriv *priv) {
+  uint32_t i;
+
+  for (i = 0u; priv->immutableSamplers && i < priv->count; i++)
+    GPUDestroySampler(priv->immutableSamplers[i]);
+
+  free(priv->immutableSamplers);
+  priv->immutableSamplers = NULL;
+}
+
+static void
+layoutPrivFree(GPUBindGroupLayoutPriv *priv) {
+  if (priv) {
+    layoutImmutableSamplersFree(priv);
+    free(priv->backendBindings);
+    free(priv->entries);
+    free(priv);
+  }
+}
+
+/* whether the layout's entry 'index' is its group's sampler states, which bind groups fill themselves */
+
+static inline bool
+layoutIsStateEntry(const GPUBindGroupLayoutPriv *priv, uint32_t index) {
+  return priv && priv->samplerStateCount && index + 1u == priv->count;
+}
+
+/* whether the layout's entry 'index' is a sampler whose state its group's sampler states hold: at its binding */
+
+static inline bool
+layoutHasSamplerState(const GPUBindGroupLayoutPriv *priv, uint32_t index) {
+  return priv && priv->samplerStateCount && index + 1u < priv->count
+         && priv->entries[index].bindingType == GPU_BINDING_SAMPLER && priv->entries[index].sampler.integerSamples;
+}
+
+/* the device fetches integer textures by their samplers' states (USL_SAMPLER_STATE_ATOM, library.c) */
+
+static inline bool
+deviceFetchesIntegerSamples(const GPUApi *api) {
+  return api && (api->backend == GPU_BACKEND_WEBGPU || api->backend == GPU_BACKEND_DX12);
+}
+
+/* a bind group's sampler states, named by its samplers: what they hold follows from theirs */
+#define GPU_BIND_GROUP_STATES_UID UINT64_MAX
+
+
 static BindGroupCache*
 bindGroupCache(GPUDevice *device) {
   return device ? device->_bindGroupCache : NULL;
@@ -163,6 +224,159 @@ bindGroupCacheUnlock(BindGroupCache    *cache) {
 #else
   pthread_mutex_unlock(&cache->lock);
 #endif
+}
+
+static uint64_t
+samplerStatesHash(const uint32_t *words, uint32_t count) {
+  uint64_t hash;
+  uint32_t i;
+
+  for (i = 0u, hash = 14695981039346656037ull; i < count; i++)
+    hash = GPU_BIND_GROUP_HASH(hash, words[i]);
+
+  return hash;
+}
+
+/* the sampler states holding these words: the device's one, else made and kept (SamplerStates) */
+
+static GPUResult
+samplerStatesAcquire(GPUDevice *device, const uint32_t *words, uint32_t count, GPUBuffer **outStates) {
+  BindGroupCache *cache;
+  SamplerStates  *entry, *grown;
+  uint64_t        hash;
+  uint32_t        capacity, i;
+  GPUResult       result;
+
+  *outStates = NULL;
+
+  if (!(cache = bindGroupCache(device)))
+    return gpu_createSamplerStates(device, words, (uint64_t)count * sizeof(*words), outStates);
+
+  hash = samplerStatesHash(words, count);
+  bindGroupCacheLock(cache);
+
+  for (i = 0u; i < cache->stateCount; i++) {
+    entry = &cache->states[i];
+
+    if (entry->hash == hash && entry->count == count && memcmp(entry->words, words, count * sizeof(*words)) == 0) {
+      entry->refs++;
+      *outStates = entry->buffer;
+      bindGroupCacheUnlock(cache);
+      return GPU_OK;
+    }
+  }
+
+  result = GPU_ERROR_OUT_OF_MEMORY;
+
+  if (cache->stateCount == cache->stateCapacity) {
+    capacity = cache->stateCapacity ? cache->stateCapacity * 2u : 8u;
+
+    if ((grown = realloc(cache->states, capacity * sizeof(*grown)))) {
+      cache->states        = grown;
+      cache->stateCapacity = capacity;
+    }
+  }
+
+  if (cache->stateCount < cache->stateCapacity
+      && (entry = &cache->states[cache->stateCount], entry->words = malloc(count * sizeof(*words)))) {
+    memcpy(entry->words, words, count * sizeof(*words));
+
+    if ((result = gpu_createSamplerStates(device, words, (uint64_t)count * sizeof(*words), &entry->buffer))
+        == GPU_OK) {
+      entry->hash  = hash;
+      entry->count = count;
+      entry->refs  = 1u;
+      *outStates   = entry->buffer;
+      cache->stateCount++;
+    } else {
+      free(entry->words);
+    }
+  }
+
+  bindGroupCacheUnlock(cache);
+
+  return result;
+}
+
+/* a bind group's hold on its sampler states let go: the last one's destroys them */
+
+static void
+samplerStatesRelease(GPUDevice *device, GPUBuffer *states) {
+  BindGroupCache *cache;
+  GPUBuffer      *destroy;
+  uint32_t        i;
+
+  if (!states)
+    return;
+
+  if (!(cache = bindGroupCache(device))) {
+    GPUDestroyBuffer(states);
+    return;
+  }
+
+  destroy = NULL;
+  bindGroupCacheLock(cache);
+
+  for (i = 0u; i < cache->stateCount && cache->states[i].buffer != states; i++)
+    ;
+
+  if (i == cache->stateCount) {
+    destroy = states;
+  } else if (--cache->states[i].refs == 0u) {
+    destroy = states;
+    free(cache->states[i].words);
+    cache->states[i] = cache->states[--cache->stateCount];
+  }
+
+  bindGroupCacheUnlock(cache);
+  GPUDestroyBuffer(destroy);
+}
+
+/* a bind group's sampler states: each sampler marked integerSamples its word at its binding, an immutable one's from
+   its layout's description, the rest zero; the device's buffer holding them */
+
+static GPUResult
+bindGroupSamplerStates(GPUDevice                     *device,
+                       const GPUBindGroupLayoutPriv  *layout,
+                       const GPUBindGroupBindingPriv *bindings,
+                       uint32_t                       count,
+                       GPUBuffer                    **outStates) {
+  const GPUBindGroupLayoutEntry *entry;
+  const GPUSampler              *sampler;
+  uint32_t                       stack[64];
+  uint32_t                      *words;
+  uint32_t                       wordCount, i;
+  GPUResult                      result;
+
+  wordCount = (uint32_t)(layout->entries[layout->count - 1u].buffer.minBindingSize / sizeof(*words));
+  words     = wordCount <= GPU_ARRAY_LEN(stack) ? stack : calloc(wordCount, sizeof(*words));
+
+  if (!words)
+    return GPU_ERROR_OUT_OF_MEMORY;
+
+  if (words == stack)
+    memset(stack, 0, wordCount * sizeof(*words));
+
+  for (i = 0u; i + 1u < layout->count; i++) {
+    entry = &layout->entries[i];
+
+    if (layoutHasSamplerState(layout, i) && entry->immutableSampler)
+      words[entry->binding] = gpu_samplerState(&entry->immutableSamplerDesc, 0.0f, FLT_MAX);
+  }
+
+  for (i = 0u; i < count; i++) {
+    if (bindings[i].kind == GPUBindKindSampler && (sampler = bindings[i].sampler)
+        && layoutHasSamplerState(layout, bindings[i].layoutEntryIndex))
+      words[layout->entries[bindings[i].layoutEntryIndex].binding] =
+        gpu_samplerState(&sampler->desc, sampler->minLOD, sampler->maxLOD);
+  }
+
+  result = samplerStatesAcquire(device, words, wordCount, outStates);
+
+  if (words != stack)
+    free(words);
+
+  return result;
 }
 
 /* the cache's key for an object: an id given at its first binding that never
@@ -1222,10 +1436,11 @@ validateBindGroupEntries(const GPUBindGroupLayoutPriv *layoutPriv,
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
-  /* the entries given: all the group binds but the samplers its layout holds */
+  /* the entries given: all the group binds but the samplers its layout holds and its sampler states, the group's
+     own */
   if (!bindGroupRuntimeCount(layoutPriv, &runtimeCount)
-      || count > runtimeCount - bindGroupHeldCount(layoutPriv)
-      || (!allowPartial && count != runtimeCount - bindGroupHeldCount(layoutPriv))) {
+      || count > runtimeCount - bindGroupHeldCount(layoutPriv) - layoutPriv->samplerStateCount
+      || (!allowPartial && count != runtimeCount - bindGroupHeldCount(layoutPriv) - layoutPriv->samplerStateCount)) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
@@ -1246,8 +1461,9 @@ validateBindGroupEntries(const GPUBindGroupLayoutPriv *layoutPriv,
     matchIndex = UINT32_MAX;
 
     for (j = 0; j < layoutPriv->count; j++) {
-      if (!bindGroupEntryMatchesLayout(&layoutPriv->entries[j],
-                                       &entries[i])) {
+      if (layoutIsStateEntry(layoutPriv, j)
+          || !bindGroupEntryMatchesLayout(&layoutPriv->entries[j],
+                                          &entries[i])) {
         continue;
       }
 
@@ -1345,16 +1561,6 @@ layoutHasDescriptorArrays(const GPUBindGroupLayoutEntry *entries,
   return false;
 }
 
-static void
-layoutImmutableSamplersFree(GPUBindGroupLayoutPriv *priv) {
-  uint32_t i;
-
-  for (i = 0u; priv->immutableSamplers && i < priv->count; i++)
-    GPUDestroySampler(priv->immutableSamplers[i]);
-
-  free(priv->immutableSamplers);
-  priv->immutableSamplers = NULL;
-}
 
 /* where the backend has no immutable samplers of its own (GPUDescriptorApi.immutableSamplersInGroups): each such
    entry's sampler, made once with the layout and bound in every element of every group made from it */
@@ -1386,6 +1592,55 @@ layoutImmutableSamplers(GPUDevice *device, GPUBindGroupLayoutPriv *priv) {
   return GPU_OK;
 }
 
+/*
+ * the group's sampler states, where the device fetches integer textures by
+ * their samplers' (USL_SAMPLER_STATE_ATOM): one uniform buffer at backend
+ * binding USL_SAMPLER_STATE_BINDING_BASE, a sampler's state the word at its
+ * binding, four to each 16 bytes, as many as its greatest such sampler needs,
+ * seen where they are; its own binding past the rest. false where no sampler
+ * is marked integerSamples or the device samples them itself
+ */
+
+static GPUResult
+layoutSamplerStates(const GPUApi                  *api,
+                    const GPUBindGroupLayoutEntry *entries,
+                    uint32_t                       count,
+                    GPUBindGroupLayoutEntry       *outEntry,
+                    bool                          *outAdded) {
+  uint32_t slots, last, i;
+
+  *outAdded = false;
+  memset(outEntry, 0, sizeof(*outEntry));
+
+  for (i = 0u, slots = 0u, last = 0u; i < count; i++) {
+    last = entries[i].binding > last ? entries[i].binding : last;
+
+    if (entries[i].bindingType != GPU_BINDING_SAMPLER || !entries[i].sampler.integerSamples)
+      continue;
+
+    /* one sampler a binding, under the slots a uniform buffer holds */
+    if (entries[i].arrayCount > 1u || entries[i].binding >= USL_SAMPLER_STATE_SLOTS)
+      return GPU_ERROR_INVALID_ARGUMENT;
+
+    slots                 = entries[i].binding >= slots ? entries[i].binding + 1u : slots;
+    outEntry->visibility |= entries[i].visibility;
+  }
+
+  if (slots == 0u || !deviceFetchesIntegerSamples(api))
+    return GPU_OK;
+
+  if (last == UINT32_MAX)
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  outEntry->binding               = last + 1u;
+  outEntry->bindingType           = GPU_BINDING_UNIFORM_BUFFER;
+  outEntry->buffer.minBindingSize = (uint64_t)(slots + 3u) / 4u * 16u; /* four states a 16 bytes */
+  outEntry->arrayCount            = 1u;
+  *outAdded                       = true;
+
+  return GPU_OK;
+}
+
 static GPUResult
 gpu_createBindGroupLayout(GPUDevice                          *device,
                           const GPUBindGroupLayoutCreateInfo *info,
@@ -1396,11 +1651,14 @@ gpu_createBindGroupLayout(GPUDevice                          *device,
   const GPUBindGroupLayoutPriv  *sourcePriv;
   const GPUBindGroupLayout      *sourceLayout;
   const GPUBindGroupLayoutEntry *entries;
+  GPUBindGroupLayoutEntry        states;
   GPUApi                        *api;
   GPUResult                      result;
   uint32_t                       count;
+  uint32_t                       total;
   uint32_t                       i;
   bool                           hasBackendBindings;
+  bool                           hasStates;
   bool                           bindless;
 
   if (!outLayout) {
@@ -1436,13 +1694,14 @@ gpu_createBindGroupLayout(GPUDevice                          *device,
   hasBackendBindings = backendBindings != NULL;
   sourcePriv         = sourceLayout ? gpu_layoutPriv(sourceLayout) : NULL;
 
+  /* a source's own entries; its sampler states made again from its samplers */
   if (sourceLayout) {
     if (!sourcePriv || backendBindings || count != 0u || entries) {
       return GPU_ERROR_INVALID_ARGUMENT;
     }
 
     entries            = sourcePriv->entries;
-    count              = sourcePriv->count;
+    count              = sourcePriv->count - sourcePriv->samplerStateCount;
     backendBindings    = sourcePriv->backendBindings;
     hasBackendBindings = sourcePriv->hasBackendBindings;
   }
@@ -1457,6 +1716,13 @@ gpu_createBindGroupLayout(GPUDevice                          *device,
     return result;
   }
 
+  api = deviceApi(device);
+
+  if ((result = layoutSamplerStates(api, entries, count, &states, &hasStates)) != GPU_OK) {
+    return result;
+  }
+
+  total  = count + hasStates;
   layout = calloc(1, sizeof(*layout));
   priv   = calloc(1, sizeof(*priv));
 
@@ -1466,48 +1732,40 @@ gpu_createBindGroupLayout(GPUDevice                          *device,
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
-  if ((size_t)count > SIZE_MAX / sizeof(*priv->entries)) {
+  if ((size_t)total > SIZE_MAX / sizeof(*priv->entries)) {
     free(priv);
     free(layout);
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
-  if (count > 0) {
-    priv->entries         = calloc(count, sizeof(*priv->entries));
-    priv->backendBindings = calloc(count, sizeof(*priv->backendBindings));
+  if (total > 0) {
+    priv->entries         = calloc(total, sizeof(*priv->entries));
+    priv->backendBindings = calloc(total, sizeof(*priv->backendBindings));
 
     if (!priv->entries || !priv->backendBindings) {
-      free(priv->entries);
-      free(priv->backendBindings);
-      free(priv);
+      layoutPrivFree(priv);
       free(layout);
       return GPU_ERROR_BACKEND_FAILURE;
     }
 
-    for (i = 0; i < count; i++) {
-      if (!normalizeLayoutEntry(&entries[i], &priv->entries[i])) {
-        free(priv->backendBindings);
-        free(priv->entries);
-        free(priv);
+    for (i = 0; i < total; i++) {
+      if (!normalizeLayoutEntry(i < count ? &entries[i] : &states, &priv->entries[i])) {
+        layoutPrivFree(priv);
         free(layout);
         return GPU_ERROR_INVALID_ARGUMENT;
       }
 
-      priv->backendBindings[i] = backendBindings
-                                   ? backendBindings[i]
-                                   : priv->entries[i].binding;
+      priv->backendBindings[i] = i == count       ? USL_SAMPLER_STATE_BINDING_BASE
+                                 : backendBindings ? backendBindings[i]
+                                                   : priv->entries[i].binding;
 
       if (priv->backendBindings[i] == UINT32_MAX) {
-        free(priv->backendBindings);
-        free(priv->entries);
-        free(priv);
+        layoutPrivFree(priv);
         free(layout);
         return GPU_ERROR_INVALID_ARGUMENT;
       }
     }
   }
-
-  api = deviceApi(device);
 
   if (!hasBackendBindings && api && api->backend == GPU_BACKEND_WEBGPU
       && layoutHasDescriptorArrays(priv->entries, count)) {
@@ -1516,9 +1774,7 @@ gpu_createBindGroupLayout(GPUDevice                          *device,
                                          priv->backendBindings);
 
     if (result != GPU_OK) {
-      free(priv->backendBindings);
-      free(priv->entries);
-      free(priv);
+      layoutPrivFree(priv);
       free(layout);
       return result;
     }
@@ -1526,7 +1782,18 @@ gpu_createBindGroupLayout(GPUDevice                          *device,
     hasBackendBindings = true;
   }
 
-  priv->count              = count;
+  /* the sampler states' binding no other entry's on WebGPU, where the rest keep theirs */
+  for (i = 0u; hasStates && api->backend == GPU_BACKEND_WEBGPU && i < count; i++) {
+    if (priv->backendBindings[i] <= USL_SAMPLER_STATE_BINDING_BASE
+        && USL_SAMPLER_STATE_BINDING_BASE - priv->backendBindings[i] < priv->entries[i].arrayCount) {
+      layoutPrivFree(priv);
+      free(layout);
+      return GPU_ERROR_INVALID_ARGUMENT;
+    }
+  }
+
+  priv->count              = total;
+  priv->samplerStateCount  = hasStates;
   priv->hasBackendBindings = hasBackendBindings;
   priv->bindless           = bindless;
   layout->_device          = device;
@@ -1534,9 +1801,7 @@ gpu_createBindGroupLayout(GPUDevice                          *device,
 
   if (api && api->descriptor.immutableSamplersInGroups
       && (result = layoutImmutableSamplers(device, priv)) != GPU_OK) {
-    free(priv->backendBindings);
-    free(priv->entries);
-    free(priv);
+    layoutPrivFree(priv);
     free(layout);
     return result;
   }
@@ -1549,10 +1814,7 @@ gpu_createBindGroupLayout(GPUDevice                          *device,
         api->descriptor.destroyBindGroupLayout(layout);
       }
 
-      layoutImmutableSamplersFree(priv);
-      free(priv->backendBindings);
-      free(priv->entries);
-      free(priv);
+      layoutPrivFree(priv);
       free(layout);
       return result;
     }
@@ -1898,6 +2160,11 @@ compilePipelineBindings(GPUPipelineLayoutPriv *priv,
 
     for (uint32_t entryIndex = 0; entryIndex < layout->count; entryIndex++) {
       priv->backendBindings[groupIndex][entryIndex] = UINT32_MAX;
+    }
+
+    /* the group's sampler states: where the shaders read them, whatever the rest take */
+    if (layout->samplerStateCount) {
+      priv->backendBindings[groupIndex][layout->count - 1u] = USL_SAMPLER_STATE_BINDING_BASE;
     }
 
     if (layout->hasBackendBindings) {
@@ -2386,6 +2653,7 @@ layoutContainsStageReflectionResource(const GPUBindGroupLayoutPriv      *priv,
     entry = &priv->entries[i];
 
     if (entry->binding == resource->binding
+        && !layoutIsStateEntry(priv, i)
         && layoutResourceTypeMatches(entry, resource)
         && (entry->visibility & requiredVisibility) == requiredVisibility
         && entry->arrayCount == resourceArrayCount
@@ -2437,7 +2705,8 @@ layoutMatchesReflectionGroup(GPUBindGroupLayout        *layout,
                   reflectionStaticSamplerCountForGroup(library,
                                                        groupIndex);
 
-  if (!priv || priv->count != expectedCount
+  /* the sampler states follow from the samplers, matched below */
+  if (!priv || priv->count - priv->samplerStateCount != expectedCount
       || expectedCount > sizeof(matchedMask) * CHAR_BIT) {
     return 0;
   }
@@ -2460,8 +2729,11 @@ layoutMatchesReflectionGroup(GPUBindGroupLayout        *layout,
     for (uint32_t resourceEntry = 0u; resourceEntry < priv->count; resourceEntry++) {
       resourceBit = UINT64_C(1) << resourceEntry;
 
-      if ((matchedMask & resourceBit) == 0u
-          && layoutMatchesReflectionResource(&priv->entries[resourceEntry], resource)) {
+      /* a sampler whose state the shaders read: marked so */
+      if ((matchedMask & resourceBit) == 0u && !layoutIsStateEntry(priv, resourceEntry)
+          && layoutMatchesReflectionResource(&priv->entries[resourceEntry], resource)
+          && (resource->bindingType != GPU_BINDING_SAMPLER || !resource->sampler.integerSamples
+              || layoutHasSamplerState(priv, resourceEntry))) {
         matchedMask |= resourceBit;
         resourceFound = 1;
         break;
@@ -2610,6 +2882,17 @@ pipelineLayoutMatchesShaderResources(GPUPipelineLayout         *pipelineLayout,
         || pipelinePriv->backendBindings[resource->groupIndex][entryIndex] !=
           backendBinding) {
       return 0;
+    }
+
+    /* a sampler whose state these entries read: marked so, its group's states bound where they read them */
+    if (getShaderResourceSamplerState(library, resource, entryMask)) {
+      uint32_t states = resourceLayout->count - 1u;
+
+      if (!layoutHasSamplerState(resourceLayout, entryIndex)
+          || (resourceLayout->entries[states].visibility & resource->visibility & stages)
+               != (resource->visibility & stages)
+          || pipelinePriv->backendBindings[resource->groupIndex][states] != USL_SAMPLER_STATE_BINDING_BASE)
+        return 0;
     }
 
     requiredGroupMask |= 1u << resource->groupIndex;
@@ -2791,7 +3074,9 @@ validateBindGroupUpdateEntries(GPUBindGroup            *group,
                               &layout,
                               &layoutEntryIndex);
 
+    /* a sampler's state is the bind group's own: it follows its sampler */
     if (!binding || !layout || layoutEntryIndex >= layout->count
+        || layoutIsStateEntry(layout, layoutEntryIndex)
         || !bindGroupEntryMatchesDevice(group->_device,
                                         &layout->entries[layoutEntryIndex],
                                         &entries[i])) {
@@ -3371,6 +3656,14 @@ destroyBindGroupCacheDevice(GPUDevice *device) {
   if (!(cache = bindGroupCache(device))) {
     return;
   }
+
+  /* states groups left undestroyed held: the device's still */
+  for (uint32_t i = 0u; i < cache->stateCount; i++) {
+    GPUDestroyBuffer(cache->states[i].buffer);
+    free(cache->states[i].words);
+  }
+
+  free(cache->states);
 #if defined(_WIN32) || defined(WIN32)
   DeleteCriticalSection(&cache->lock);
 #else
@@ -3517,6 +3810,21 @@ getBindGroupLayoutBackendBindings(GPUBindGroupLayout *layout,
   }
 
   return priv ? priv->backendBindings : NULL;
+}
+
+GPU_HIDE
+const GPUBindGroupLayoutEntry*
+getBindGroupLayoutBackendEntries(const GPUBindGroupLayout *layout,
+                                 uint32_t                 *outCount) {
+  GPUBindGroupLayoutPriv *priv;
+
+  priv = gpu_layoutPriv(layout);
+
+  if (outCount) {
+    *outCount = priv ? priv->count : 0u;
+  }
+
+  return priv ? priv->entries : NULL;
 }
 
 GPU_HIDE
@@ -4004,8 +4312,9 @@ GPUGetBindGroupLayoutEntries(const GPUBindGroupLayout *layout,
 
   priv = gpu_layoutPriv(layout);
 
+  /* the entries given: its sampler states, last, the layout's own */
   if (outCount) {
-    *outCount = priv ? priv->count : 0;
+    *outCount = priv ? priv->count - priv->samplerStateCount : 0;
   }
 
   return priv ? priv->entries : NULL;
@@ -4014,8 +4323,7 @@ GPUGetBindGroupLayoutEntries(const GPUBindGroupLayout *layout,
 GPU_EXPORT
 void
 GPUDestroyBindGroupLayout(GPUBindGroupLayout *layout) {
-  GPUBindGroupLayoutPriv *priv;
-  GPUApi                 *api;
+  GPUApi *api;
 
   if (!layout) {
     return;
@@ -4027,15 +4335,7 @@ GPUDestroyBindGroupLayout(GPUBindGroupLayout *layout) {
     api->descriptor.destroyBindGroupLayout(layout);
   }
 
-  priv = gpu_layoutPriv(layout);
-
-  if (priv) {
-    layoutImmutableSamplersFree(priv);
-    free(priv->backendBindings);
-    free(priv->entries);
-    free(priv);
-  }
-
+  layoutPrivFree(gpu_layoutPriv(layout));
   free(layout);
 }
 
@@ -4572,7 +4872,8 @@ bindGroupLayoutPlainCopy(GPUBindGroupLayout *layout) {
   if (!priv || priv->bindless || !(entries = calloc(priv->count ? priv->count : 1u, sizeof(*entries))))
     return NULL;
 
-  for (i = 0u; i < priv->count; i++) {
+  /* its sampler states made again from its samplers */
+  for (i = 0u; i + priv->samplerStateCount < priv->count; i++) {
     entries[i]                  = priv->entries[i];
     entries[i].buffer.texelView = entries[i].bindingType == GPU_BINDING_READ_ONLY_STORAGE_BUFFER
                                     ? (uint16_t)GPU_FORMAT_UNDEFINED
@@ -4582,7 +4883,7 @@ bindGroupLayoutPlainCopy(GPUBindGroupLayout *layout) {
   info.chain.sType      = GPU_STRUCTURE_TYPE_BIND_GROUP_LAYOUT_CREATE_INFO;
   info.chain.structSize = sizeof(info);
   info.pEntries         = entries;
-  info.entryCount       = priv->count;
+  info.entryCount       = priv->count - priv->samplerStateCount;
 
   if (gpu_createBindGroupLayout(layout->_device, &info, priv->hasBackendBindings ? priv->backendBindings : NULL,
                                 &copy) != GPU_OK)
@@ -4621,7 +4922,9 @@ bindGroupPlainTwin(GPUBindGroup *group, GPUBindGroupLayout *plainLayout) {
     const GPUBindGroupBindingPriv *binding = &priv->bindings[i];
     GPUBindGroupEntry             *entry   = &entries[n];
 
-    if (binding->layoutEntryIndex >= layout->count || !binding->uid)
+    /* the sampler states: the twin's own, from its samplers */
+    if (binding->layoutEntryIndex >= layout->count || !binding->uid
+        || layoutIsStateEntry(layout, binding->layoutEntryIndex))
       continue;
 
     entry->binding     = binding->binding;
@@ -4807,8 +5110,18 @@ GPUCreateBindGroup(GPUDevice                    *device,
          arrayIndex++) {
       const GPUBindGroupEntry *entry;
       GPUBindGroupBindingPriv *binding;
+      GPUBindGroupEntry        state;
 
-      entry = layoutEntry->immutableSampler ? NULL : findBindGroupEntry(entries, count, layoutEntry, arrayIndex);
+      /* the group's sampler states: made once the cache is asked */
+      if (layoutIsStateEntry(layoutPriv, layoutIndex)) {
+        memset(&state, 0, sizeof(state));
+        state.bindingType = GPU_BINDING_UNIFORM_BUFFER;
+        state.buffer.size = layoutEntry->buffer.minBindingSize;
+        entry             = &state;
+      } else {
+        entry = layoutEntry->immutableSampler ? NULL
+                                              : findBindGroupEntry(entries, count, layoutEntry, arrayIndex);
+      }
 
       if (cursor >= runtimeCount) {
         if (heapCandidate) {
@@ -4886,6 +5199,9 @@ GPUCreateBindGroup(GPUDevice                    *device,
           }
           return GPU_ERROR_INVALID_ARGUMENT;
       }
+
+      if (entry == &state)
+        binding->uid = GPU_BIND_GROUP_STATES_UID;
     }
   }
 
@@ -4957,6 +5273,19 @@ GPUCreateBindGroup(GPUDevice                    *device,
     priv->updateScratch = (uint64_t *)&storage->bindings[runtimeCount];
   }
 
+  if (layoutPriv->samplerStateCount
+      && (result = bindGroupSamplerStates(device, layoutPriv, priv->bindings, priv->count,
+                                          &priv->samplerStates)) != GPU_OK) {
+    if (heapCandidate) {
+      free(candidateBindings);
+    }
+    free(storage);
+    return result;
+  }
+
+  if (priv->samplerStates)
+    priv->bindings[priv->count - 1u].buffer = priv->samplerStates;
+
   if (!priv->bindless && priv->count == 1u
       && priv->bindings[0].kind == GPUBindKindBuffer
       && priv->bindings[0].layoutEntryIndex < layoutPriv->count) {
@@ -5001,6 +5330,7 @@ GPUCreateBindGroup(GPUDevice                    *device,
         api->descriptor.destroyBindGroup(group);
       }
 
+      samplerStatesRelease(device, priv->samplerStates);
       free((BindGroupStorage *)group);
       group = cached;
     }
@@ -5085,6 +5415,48 @@ GPUUpdateBindGroupEXT(GPUBindGroup            *group,
     }
   }
 
+  /* a marked sampler given again: the buffer of the group's new states, the old one let go (the backend keeps it
+     while a command buffer reads it) */
+  for (i = 0u; layout->samplerStateCount && i < entryCount; i++) {
+    GPUBindGroupPriv *updated = group->_priv;
+    GPUBindGroupEntry state;
+    GPUBuffer        *states;
+    uint32_t          samplerEntry;
+
+    if (pEntries[i].bindingType != GPU_BINDING_SAMPLER
+        || !bindingForEntry(group, &pEntries[i], NULL, &samplerEntry)
+        || !layoutHasSamplerState(layout, samplerEntry)) {
+      continue;
+    }
+
+    if ((result = bindGroupSamplerStates(group->_device, layout, updated->bindings, updated->count, &states))
+        != GPU_OK) {
+      return result;
+    }
+
+    /* the same words: the same buffer, bound already */
+    if (states == updated->samplerStates) {
+      samplerStatesRelease(group->_device, states);
+      break;
+    }
+
+    memset(&state, 0, sizeof(state));
+    state.binding       = layout->entries[layout->count - 1u].binding;
+    state.bindingType   = GPU_BINDING_UNIFORM_BUFFER;
+    state.buffer.buffer = states;
+    state.buffer.size   = layout->entries[layout->count - 1u].buffer.minBindingSize;
+
+    if (api && api->descriptor.updateBindGroup && !api->descriptor.updateBindGroup(group, 1u, &state)) {
+      samplerStatesRelease(group->_device, states);
+      return GPU_ERROR_BACKEND_FAILURE;
+    }
+
+    samplerStatesRelease(group->_device, updated->samplerStates);
+    updated->samplerStates                         = states;
+    updated->bindings[updated->count - 1u].buffer = states;
+    break;
+  }
+
   /* found again at its next bind */
   ((GPUBindGroupPriv *)group->_priv)->imageBufferGeneration = 0u;
 
@@ -5129,6 +5501,9 @@ GPUDestroyBindGroup(GPUBindGroup *group) {
   if (api && api->descriptor.destroyBindGroup) {
     api->descriptor.destroyBindGroup(group);
   }
+
+  if (group->_priv)
+    samplerStatesRelease(group->_device, ((GPUBindGroupPriv *)group->_priv)->samplerStates);
 
   free((BindGroupStorage *)group);
 }

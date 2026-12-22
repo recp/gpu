@@ -17,6 +17,8 @@
 #include "../common.h"
 #include "../impl.h"
 
+#include <string.h>
+
 #if !defined(__EMSCRIPTEN__)
 typedef struct WebGPUBufferMapRequest {
   atomic_int status;
@@ -127,6 +129,65 @@ webgpu_createBuffer(GPUDevice                 *__restrict device,
     free(buffer);
     return GPU_ERROR_BACKEND_FAILURE;
   }
+
+  *outBuffer = buffer;
+
+  return GPU_OK;
+}
+
+/* a buffer holding 'data' from the start: mapped at creation, written, unmapped */
+
+static GPUResult
+webgpu_createFilledBuffer(GPUDevice                 *__restrict device,
+                          const GPUBufferCreateInfo *__restrict info,
+                          const void                *__restrict data,
+                          GPUBuffer                **__restrict outBuffer) {
+  WGPUBufferDescriptor descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
+  GPUDeviceWebGPU     *native;
+  GPUBuffer           *buffer;
+  void                *mapped;
+  WGPUBufferUsage      usage;
+  uint64_t             nativeSize;
+
+  native = webgpuDevice(device);
+
+  if (!native || !native->device || !info || !data || !outBuffer || info->sizeBytes == 0u
+      || (info->usage & (GPU_BUFFER_USAGE_ACCELERATION_STRUCTURE_INPUT_EXT
+                         | GPU_BUFFER_USAGE_ACCELERATION_STRUCTURE_SCRATCH_EXT | GPU_BUFFER_USAGE_DEVICE_ADDRESS_EXT))) {
+    return GPU_ERROR_INVALID_ARGUMENT;
+  }
+
+  *outBuffer = NULL;
+  usage      = webgpu_bufferUsage(info->usage);
+  nativeSize = (info->sizeBytes + 3u) & ~UINT64_C(3);
+
+  if (usage == WGPUBufferUsage_None || nativeSize < info->sizeBytes || nativeSize > native->limits.maxBufferSize) {
+    return GPU_ERROR_UNSUPPORTED;
+  }
+
+  if (!(buffer = calloc(1, sizeof(*buffer)))) {
+    return GPU_ERROR_OUT_OF_MEMORY;
+  }
+
+  descriptor.label            = webgpuString(info->label);
+  descriptor.usage            = usage;
+  descriptor.size             = nativeSize;
+  descriptor.mappedAtCreation = true;
+
+  if (!(buffer->_priv = wgpuDeviceCreateBuffer(native->device, &descriptor))) {
+    free(buffer);
+    return GPU_ERROR_BACKEND_FAILURE;
+  }
+
+  if (!(mapped = wgpuBufferGetMappedRange(buffer->_priv, 0u, (size_t)nativeSize))) {
+    wgpuBufferDestroy(buffer->_priv);
+    wgpuBufferRelease(buffer->_priv);
+    free(buffer);
+    return GPU_ERROR_BACKEND_FAILURE;
+  }
+
+  memcpy(mapped, data, (size_t)info->sizeBytes);
+  wgpuBufferUnmap(buffer->_priv);
 
   *outBuffer = buffer;
 
@@ -391,4 +452,6 @@ webgpu_initBuffer(GPUBufferApi *api) {
   api->write    = webgpu_writeBuffer;
   api->read     = webgpu_readBuffer;
   api->contents = webgpu_bufferContents;
+
+  api->createFilled = webgpu_createFilledBuffer;
 }

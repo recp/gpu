@@ -1690,7 +1690,7 @@ vk_createBindGroupLayout(GPUDevice          *device,
   }
 
   deviceVk        = device->_priv;
-  entries         = GPUGetBindGroupLayoutEntries(layout, &entryCount);
+  entries         = getBindGroupLayoutBackendEntries(layout, &entryCount);
   bindless        = bindGroupLayoutIsBindless(layout);
   backendBindings = getBindGroupLayoutBackendBindings(layout,
                                                       &backendBindingCount);

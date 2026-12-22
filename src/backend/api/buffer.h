@@ -46,6 +46,13 @@ typedef struct GPUBufferApi {
           uint64_t              sizeBytes);
 
   void * (*contents)(GPUBuffer *__restrict buff);
+
+  /* optional: a buffer made holding 'data' (info->sizeBytes of it), for a backend whose buffers have no contents */
+  GPUResult
+  (*createFilled)(GPUDevice                 *__restrict device,
+                  const GPUBufferCreateInfo *__restrict info,
+                  const void                *__restrict data,
+                  GPUBuffer                **__restrict outBuffer);
 } GPUBufferApi;
 
 #ifdef __cplusplus

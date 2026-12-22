@@ -74,6 +74,11 @@ typedef struct GPUStorageTextureBindingLayout {
 
 typedef struct GPUSamplerBindingLayout {
   GPUSamplerBindingType type;
+  /* the shaders sample integer textures by it: where the device fetches those by the sampler's state (WebGPU, and
+   * D3D12 short of shader model 6.7's advanced texture ops or for integer cubes), the layout binds the states of its
+   * group's such samplers itself, one uniform buffer, and each bind group fills it from its samplers. a layout from
+   * GPUCreateShaderLayout sets it where the shaders need it */
+  bool                  integerSamples;
 } GPUSamplerBindingLayout;
 
 typedef struct GPUBufferBindingLayout {

@@ -54,6 +54,9 @@ typedef struct GPUBindGroupLayoutPriv {
   uint32_t                *backendBindings;
   struct GPUSampler      **immutableSamplers; /* per entry where the backend binds them with each group, else NULL */
   uint32_t                 count;
+  /* 1 where the last entry is the group's sampler states, which the layout adds itself for its samplers marked
+     integerSamples where the device fetches by them and each bind group fills (gpu_createSamplerStates); 0 else */
+  uint32_t                 samplerStateCount;
   bool                     hasBackendBindings;
   bool                     bindless;
 } GPUBindGroupLayoutPriv;
@@ -96,6 +99,7 @@ typedef struct GPUBindGroupPriv {
   bool                     imageBuffers; /* binds emulated read-write textures (image_buffer_internal.h) */
   bool                     texelPlain;   /* texel reads: a range a view can't hold, dispatched on the plain module */
   struct GPUBindGroup     *plainTwin;    /* texel reads: this group over its layout without views (made on demand) */
+  struct GPUBuffer        *samplerStates; /* its layout's sampler states, bound last (gpu_createSamplerStates) */
 } GPUBindGroupPriv;
 
 /* texel reads per bound range (api/compute.c): whether a group layout names a texel view; a copy of it that
@@ -199,6 +203,13 @@ GPU_HIDE
 const uint32_t*
 getBindGroupLayoutBackendBindings(GPUBindGroupLayout *layout,
                                   uint32_t           *outCount);
+
+/* every entry the backend builds, those the layout adds itself (its sampler states, last) with the given ones;
+   GPUGetBindGroupLayoutEntries gives the given ones alone */
+GPU_HIDE
+const GPUBindGroupLayoutEntry*
+getBindGroupLayoutBackendEntries(const GPUBindGroupLayout *layout,
+                                 uint32_t                 *outCount);
 
 GPU_HIDE
 const uint32_t*

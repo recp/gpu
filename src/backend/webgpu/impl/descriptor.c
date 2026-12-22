@@ -228,7 +228,7 @@ webgpu_createBindGroupLayout(GPUDevice          *device,
   bool                           vertexWritable;
 
   native          = webgpuDevice(device);
-  entries         = GPUGetBindGroupLayoutEntries(layout, &count);
+  entries         = getBindGroupLayoutBackendEntries(layout, &count);
   backendBindings = getBindGroupLayoutBackendBindings(layout,
                                                       &backendBindingCount);
 
@@ -426,7 +426,7 @@ webgpu_layoutIsImmutableOnly(GPUBindGroupLayout *layout) {
   uint32_t                       count;
   uint32_t                       i;
 
-  entries = GPUGetBindGroupLayoutEntries(layout, &count);
+  entries = getBindGroupLayoutBackendEntries(layout, &count);
 
   if (!entries || count == 0u) {
     return false;
@@ -460,7 +460,7 @@ webgpu_createImmutableOnlyGroup(GPUDevice          *device,
 
   native          = webgpuDevice(device);
   state           = layout ? layout->_native : NULL;
-  entries         = GPUGetBindGroupLayoutEntries(layout, &count);
+  entries         = getBindGroupLayoutBackendEntries(layout, &count);
   backendBindings = getBindGroupLayoutBackendBindings(layout,
                                                       &backendBindingCount);
 
@@ -631,7 +631,7 @@ webgpu_createBindGroup(GPUDevice *device, GPUBindGroup *group) {
 
   native          = webgpuDevice(device);
   layout          = bindGroupGetLayout(group);
-  layoutEntries   = GPUGetBindGroupLayoutEntries(layout, &count);
+  layoutEntries   = getBindGroupLayoutBackendEntries(layout, &count);
   backendBindings = getBindGroupLayoutBackendBindings(layout,
                                                       &backendBindingCount);
   layoutState     = layout ? layout->_native : NULL;

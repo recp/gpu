@@ -26,7 +26,21 @@ struct GPUSampler {
   uint64_t       _gpuResourceID;
   GPUSamplerDesc desc;
   uint64_t       _uid; /* the bind group cache's key (descr/descriptor.c): never repeats, 0 until first bound */
+  float          minLOD; /* the level of detail's range, for its state (gpu_samplerState) */
+  float          maxLOD;
 };
+
+/* a sampler's state as USL reads it where integer textures it samples are fetched (USL_SAMPLER_STATE_ATOM): one
+   word, its address modes and the first and last levels its level-of-detail range lets nearest mip filtering pick;
+   an immutable sampler's from its description over the whole range */
+GPU_HIDE
+uint32_t
+gpu_samplerState(const GPUSamplerDesc *desc, float minLOD, float maxLOD);
+
+/* a group's sampler states, a uniform buffer holding 'words' (descr/descriptor.c) */
+GPU_HIDE
+GPUResult
+gpu_createSamplerStates(GPUDevice *device, const void *words, uint64_t sizeBytes, GPUBuffer **outBuffer);
 
 static inline const GPUSamplerLODClamp*
 samplerLODClamp(const GPUSamplerCreateInfo *info) {
