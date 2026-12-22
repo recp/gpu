@@ -1632,6 +1632,8 @@ GPUCreateComputePipeline(GPUDevice                          *device,
                          ? computeCompileDeferred(device, &snapshot, outPipeline)
                          : createComputePipeline(device, &snapshot, outPipeline);
   free(prepared.values);
+  if (result == GPU_OK)
+    deviceCountEmulations(device, shaderEntriesEmulations(info->library, &info->entryPoint, 1u));
 
   /* reads through views: what a range they can't hold needs (no twin: such a dispatch is skipped) */
   if (result == GPU_OK && *outPipeline && snapshot.library == info->library && info->layout

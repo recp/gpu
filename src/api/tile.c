@@ -1087,6 +1087,8 @@ GPUCreateTilePipeline(GPUDevice                       *device,
 
   if ((result = createTilePipelineOnce(device, info, outPipeline)) != GPU_OK && device && info)
     pipelineFailed(device, result, "tile pipeline", info->label, info->library, stages, &info->entryPoint, 1u);
+  else if (result == GPU_OK)
+    deviceCountEmulations(device, shaderEntriesEmulations(info->library, &info->entryPoint, 1u));
 
   return result;
 }

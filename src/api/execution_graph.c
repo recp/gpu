@@ -350,6 +350,7 @@ GPUCreateExecutionGraphEXT(GPUDevice                            *device,
     if (cachedGraph) {
       pipelineCacheReleaseKey(&cacheKey);
       free(graph);
+      deviceCountEmulations(device, shaderEntriesEmulations(info->library, entryPoints, entryCount));
       *outGraph = cachedGraph;
       return GPU_OK;
     }
@@ -370,6 +371,7 @@ GPUCreateExecutionGraphEXT(GPUDevice                            *device,
     recordPipelineCompile(device, info->cache);
   }
 
+  deviceCountEmulations(device, shaderEntriesEmulations(info->library, entryPoints, entryCount));
   *outGraph = graph;
 
   return GPU_OK;

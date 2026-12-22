@@ -331,6 +331,24 @@ typedef struct GPUCacheStats {
   uint64_t pipelineCompiles;
 } GPUCacheStats;
 
+/* the pipelines the device made (GPUCreate*Pipeline*, GPUCreateExecutionGraphEXT)
+ * whose entries run an emulated path, as USL marks each entry for the device's
+ * target (GPULimits.emulated's kinds): a pipeline counts once in each kind any
+ * of its entries emulates. unknown: those with an entry from an artifact made
+ * before USL recorded computed indices, counted apart from the kinds (whether
+ * it indexes or compares by them isn't known; its other kinds are counted).
+ * GPUResetStats clears them */
+typedef struct GPUEmulationStats {
+  uint64_t pipelines;          /* every pipeline made */
+  uint64_t emulatedPipelines;  /* those with any kind below */
+  uint64_t descriptorIndexing; /* GPU_EMULATION_DESCRIPTOR_INDEXING_BIT */
+  uint64_t compareLevel;       /* GPU_EMULATION_COMPARE_LEVEL_BIT */
+  uint64_t subgroupMatrix;     /* GPU_EMULATION_SUBGROUP_MATRIX_BIT */
+  uint64_t imageblocks;        /* GPU_EMULATION_IMAGEBLOCKS_BIT */
+  uint64_t integerSamples;     /* GPU_EMULATION_INTEGER_SAMPLES_BIT */
+  uint64_t unknown;
+} GPUEmulationStats;
+
 typedef enum GPUValidationMode {
   GPU_VALIDATION_OFF   = 0,
   GPU_VALIDATION_BASIC = 1,
@@ -451,6 +469,10 @@ GPUGetFormatCapabilities(const GPUAdapter      *adapter,
 GPU_EXPORT
 GPUResult
 GPUGetCacheStats(GPUDevice *device, GPUCacheStats *outStats);
+
+GPU_EXPORT
+GPUResult
+GPUGetEmulationStats(GPUDevice *device, GPUEmulationStats *outStats);
 
 GPU_EXPORT
 GPUResult

@@ -35,6 +35,15 @@ _Static_assert((uint32_t)GPUShaderPTXTextureMetadataSampleCountBit ==
 _Static_assert(GPUShaderEntryExecutionTileBit == USL_RUNTIME_ENTRY_EXECUTION_TILE,
                "USL tile execution ABI drift");
 
+/* an entry's emulations as USL marks them, GPU_EMULATION_*'s bits */
+_Static_assert(GPU_EMULATION_DESCRIPTOR_INDEXING_BIT == USL_RUNTIME_EMULATION_DESCRIPTOR_INDEXING
+                 && GPU_EMULATION_COMPARE_LEVEL_BIT == USL_RUNTIME_EMULATION_COMPARE_LEVEL
+                 && GPU_EMULATION_SUBGROUP_MATRIX_BIT == USL_RUNTIME_EMULATION_SUBGROUP_MATRIX
+                 && GPU_EMULATION_IMAGEBLOCKS_BIT == USL_RUNTIME_EMULATION_IMAGEBLOCKS
+                 && GPU_EMULATION_INTEGER_SAMPLES_BIT == USL_RUNTIME_EMULATION_INTEGER_SAMPLES
+                 && SHADER_EMULATION_UNKNOWN == USL_RUNTIME_EMULATION_UNKNOWN,
+               "USL emulation ABI drift");
+
 typedef struct ShaderEntryInfo {
   char    *name;
   char    *nodeName;
@@ -43,6 +52,7 @@ typedef struct ShaderEntryInfo {
   uint32_t stage;
   uint32_t runtimeStage;
   uint32_t executionFlags;
+  uint32_t emulations; /* the target's, GPU_EMULATION_* bits and SHADER_EMULATION_UNKNOWN */
   uint32_t workgroupSize[3];
   uint32_t meshTopology;
   uint32_t meshMaxVertices;
@@ -2325,6 +2335,10 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
     dst->stage                 = stage;
     dst->runtimeStage          = sourceEntry->stage;
     dst->executionFlags        = sourceEntry->execution_flags;
+    dst->emulations            = sourceEntry->emulations
+                      & (GPU_EMULATION_DESCRIPTOR_INDEXING_BIT | GPU_EMULATION_COMPARE_LEVEL_BIT
+                         | GPU_EMULATION_SUBGROUP_MATRIX_BIT | GPU_EMULATION_IMAGEBLOCKS_BIT
+                         | GPU_EMULATION_INTEGER_SAMPLES_BIT | SHADER_EMULATION_UNKNOWN);
     dst->meshTopology          = sourceEntry->mesh_topology;
     dst->meshMaxVertices       = sourceEntry->mesh_max_vertices;
     dst->meshMaxPrimitives     = sourceEntry->mesh_max_primitives;
@@ -4894,6 +4908,20 @@ shaderLibraryTileCompile(GPUShaderLibrary  *library,
   tile.atom       = atom;
   return createShaderLibraryFromUSLImpl(library->_device, source->artifact, source->artifactSize,
                                         source->disableDiskCache, false, &tile, outLibrary);
+}
+
+GPU_HIDE
+uint32_t
+shaderEntriesEmulations(const GPUShaderLibrary *library, const char *const *entries, uint32_t count) {
+  const ShaderEntryInfo *entry;
+  uint32_t               emulations, i;
+
+  for (i = 0u, emulations = 0u; library && library->_entryInfo && entries && i < count; i++) {
+    if (entries[i] && (entry = findShaderEntry(library, entries[i])))
+      emulations |= entry->emulations;
+  }
+
+  return emulations;
 }
 
 GPU_HIDE

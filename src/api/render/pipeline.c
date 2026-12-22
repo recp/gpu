@@ -1333,5 +1333,18 @@ GPUCreateRenderPipeline(GPUDevice                         *device,
   result               = createRenderPipeline(device, &snapshot, outPipeline);
   free(prepared.values);
 
+  if (result == GPU_OK) {
+    const GPUChainedStruct *chain;
+    const char             *entries[3] = {info->vertexEntry, info->fragmentEntry, NULL};
+
+    for (chain = info->chain.pNext; chain; chain = chain->pNext) {
+      if (chain->sType == GPU_STRUCTURE_TYPE_MESH_PIPELINE_EXT) {
+        entries[0] = ((const GPUMeshPipelineEXT *)chain)->taskEntry;
+        entries[2] = ((const GPUMeshPipelineEXT *)chain)->meshEntry;
+      }
+    }
+    deviceCountEmulations(device, shaderEntriesEmulations(info->library, entries, 3u));
+  }
+
   return result;
 }

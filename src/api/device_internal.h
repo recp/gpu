@@ -137,6 +137,7 @@ struct GPUDevice {
   void                       *errorUserData;
   GPUFeatureSet               enabledFeatures;
   GPUCacheStats               cacheStats;
+  GPUEmulationStats           emulationStats;
   GPUVRSCapabilitiesEXT       vrsCapabilities;
   GPURayTracingLimits         rayTracingLimits;
   GPUMeshLimits               meshLimits;
@@ -324,6 +325,58 @@ deviceResetCacheStats(GPUDevice *device) {
   deviceCacheCounterReset(&device->cacheStats.pipelineHits);
   deviceCacheCounterReset(&device->cacheStats.pipelineMisses);
   deviceCacheCounterReset(&device->cacheStats.pipelineCompiles);
+}
+
+/* an entry from an artifact older than USL's record of computed indices (USL_RUNTIME_EMULATION_UNKNOWN) */
+#define SHADER_EMULATION_UNKNOWN 0x80000000u
+
+/* a pipeline made, what its entries emulate (shaderEntriesEmulations) */
+static inline void
+deviceCountEmulations(GPUDevice *device, uint32_t emulations) {
+  GPUEmulationStats *stats = &device->emulationStats;
+
+  deviceCacheCounterAdd(&stats->pipelines, 1u);
+
+  if (emulations & (GPU_EMULATION_DESCRIPTOR_INDEXING_BIT | GPU_EMULATION_COMPARE_LEVEL_BIT
+                    | GPU_EMULATION_SUBGROUP_MATRIX_BIT | GPU_EMULATION_IMAGEBLOCKS_BIT
+                    | GPU_EMULATION_INTEGER_SAMPLES_BIT))
+    deviceCacheCounterAdd(&stats->emulatedPipelines, 1u);
+  if (emulations & GPU_EMULATION_DESCRIPTOR_INDEXING_BIT)
+    deviceCacheCounterAdd(&stats->descriptorIndexing, 1u);
+  if (emulations & GPU_EMULATION_COMPARE_LEVEL_BIT)
+    deviceCacheCounterAdd(&stats->compareLevel, 1u);
+  if (emulations & GPU_EMULATION_SUBGROUP_MATRIX_BIT)
+    deviceCacheCounterAdd(&stats->subgroupMatrix, 1u);
+  if (emulations & GPU_EMULATION_IMAGEBLOCKS_BIT)
+    deviceCacheCounterAdd(&stats->imageblocks, 1u);
+  if (emulations & GPU_EMULATION_INTEGER_SAMPLES_BIT)
+    deviceCacheCounterAdd(&stats->integerSamples, 1u);
+  if (emulations & SHADER_EMULATION_UNKNOWN)
+    deviceCacheCounterAdd(&stats->unknown, 1u);
+}
+
+static inline void
+deviceGetEmulationStats(const GPUDevice *device, GPUEmulationStats *stats) {
+  stats->pipelines          = deviceCacheCounterLoad(&device->emulationStats.pipelines);
+  stats->emulatedPipelines  = deviceCacheCounterLoad(&device->emulationStats.emulatedPipelines);
+  stats->descriptorIndexing = deviceCacheCounterLoad(&device->emulationStats.descriptorIndexing);
+  stats->compareLevel       = deviceCacheCounterLoad(&device->emulationStats.compareLevel);
+  stats->subgroupMatrix     = deviceCacheCounterLoad(&device->emulationStats.subgroupMatrix);
+  stats->imageblocks        = deviceCacheCounterLoad(&device->emulationStats.imageblocks);
+  stats->integerSamples     = deviceCacheCounterLoad(&device->emulationStats.integerSamples);
+  stats->unknown            = deviceCacheCounterLoad(&device->emulationStats.unknown);
+}
+
+static inline void
+deviceResetEmulationStats(GPUDevice *device) {
+  deviceCacheCounterReset(&device->emulationStats.pipelines);
+  deviceCacheCounterReset(&device->emulationStats.emulatedPipelines);
+  deviceCacheCounterReset(&device->emulationStats.descriptorIndexing);
+  deviceCacheCounterReset(&device->emulationStats.compareLevel);
+  deviceCacheCounterReset(&device->emulationStats.subgroupMatrix);
+  deviceCacheCounterReset(&device->emulationStats.imageblocks);
+  deviceCacheCounterReset(&device->emulationStats.integerSamples);
+  deviceCacheCounterReset(&device->emulationStats.unknown);
 }
 
 static inline GPUResult

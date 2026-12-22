@@ -2160,6 +2160,18 @@ GPUGetCacheStats(GPUDevice *device, GPUCacheStats *outStats) {
 
 GPU_EXPORT
 GPUResult
+GPUGetEmulationStats(GPUDevice *device, GPUEmulationStats *outStats) {
+  if (!device || !outStats) {
+    return GPU_ERROR_INVALID_ARGUMENT;
+  }
+
+  deviceGetEmulationStats(device, outStats);
+
+  return GPU_OK;
+}
+
+GPU_EXPORT
+GPUResult
 GPUConfigureRuntime(GPUDevice *device, const GPURuntimeConfig *config) {
   GPUApi *api;
 
@@ -2367,6 +2379,7 @@ GPUResetStats(GPUDevice *device) {
   }
 
   deviceResetCacheStats(device);
+  deviceResetEmulationStats(device);
   clearFrameStats(device);
   memset(&device->lastFrameStats, 0, sizeof(device->lastFrameStats));
 #if defined(_WIN32) || defined(WIN32)

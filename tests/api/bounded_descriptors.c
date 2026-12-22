@@ -718,6 +718,41 @@ cleanup:
   GPUDestroyRenderPipeline(pipeline);
 }
 
+/* the pipelines made, counted by what they emulate (GPUEmulationStats): every one of the six indexes by
+   a computed value, the depth compare's alone compares by one, as the device's own flags say */
+static void
+bd_stats(BDTest *t) {
+  GPUDeviceCapabilities caps    = {0};
+  GPUEmulationStats     s       = {0};
+  uint64_t              indexed, compared;
+
+  if (GPUGetDeviceCapabilities(t->device, &caps) != GPU_OK || GPUGetEmulationStats(t->device, &s) != GPU_OK) {
+    fprintf(stderr, "bounded descriptors on %s: no capabilities or emulation stats\n", t->backend);
+    t->failures++;
+    return;
+  }
+
+  indexed  = (caps.limits.emulated & GPU_EMULATION_DESCRIPTOR_INDEXING_BIT) ? 6u : 0u;
+  compared = (caps.limits.emulated & GPU_EMULATION_COMPARE_LEVEL_BIT) ? 1u : 0u;
+  printf("  emulation stats: %llu pipelines, %llu emulated, %llu indexing, %llu at a level, %llu unknown\n",
+         (unsigned long long)s.pipelines, (unsigned long long)s.emulatedPipelines,
+         (unsigned long long)s.descriptorIndexing, (unsigned long long)s.compareLevel,
+         (unsigned long long)s.unknown);
+  if (s.pipelines != 6u || s.emulatedPipelines != indexed || s.descriptorIndexing != indexed
+      || s.compareLevel != compared || s.subgroupMatrix || s.imageblocks || s.integerSamples || s.unknown) {
+    fprintf(stderr, "bounded descriptors on %s: emulation stats, want 6 pipelines, %llu indexing, %llu at a level\n",
+            t->backend, (unsigned long long)indexed, (unsigned long long)compared);
+    t->failures++;
+  }
+
+  GPUResetStats(t->device);
+  if (GPUGetEmulationStats(t->device, &s) != GPU_OK || s.pipelines || s.emulatedPipelines || s.descriptorIndexing
+      || s.compareLevel) {
+    fprintf(stderr, "bounded descriptors on %s: emulation stats not cleared\n", t->backend);
+    t->failures++;
+  }
+}
+
 int
 main(int argc, char **argv) {
   static const GPUFeature features[] = {GPU_FEATURE_COMPUTE, GPU_FEATURE_DESCRIPTOR_INDEXING};
@@ -796,6 +831,8 @@ main(int argc, char **argv) {
   bd_render(&t, "bounded_layers_fs", BD_ARRAYS * BD_LAYERS, bd_want_color);
   bd_render(&t, "bounded_compare_fs", BD_DEPTHS, bd_want_compare);
   bd_render(&t, "bounded_offset_fs", BD_GRIDS, bd_want_offset);
+  if (!t.failures)
+    bd_stats(&t);
 
 cleanup:
   printf("bounded descriptors on %s (%s): %s\n", t.backend, mode ? mode : "the device's", t.failures ? "fail" : "pass");

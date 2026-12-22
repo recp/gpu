@@ -327,6 +327,12 @@ GPU_HIDE
 const GPUShaderReflection*
 shaderReflectionView(const GPUShaderLibrary *library);
 
+/* what the library's `entries` (NULLs skipped) emulate together, as USL marked each for the
+   device's target: GPU_EMULATION_* bits and SHADER_EMULATION_UNKNOWN (deviceCountEmulations) */
+GPU_HIDE
+uint32_t
+shaderEntriesEmulations(const GPUShaderLibrary *library, const char *const *entries, uint32_t count);
+
 /* reflection and execution outputs may be omitted for a cold entry-role check. */
 GPU_HIDE
 int

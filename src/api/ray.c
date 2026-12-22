@@ -1153,12 +1153,25 @@ GPUCreateRayTracingPipelineEXT(GPUDevice                                *device,
                                GPURayTracingPipelineEXT                **outPipeline) {
   const char *stages[16];
   const char *entries[16];
-  uint32_t    count, i;
+  uint32_t    count, emulations, i;
   GPUResult   result;
 
   pipelineDriverMessage(NULL);
+  emulations = 0u;
 
-  if ((result = createRayTracingPipelineOnce(device, info, outPipeline)) == GPU_OK || !device || !info)
+  if ((result = createRayTracingPipelineOnce(device, info, outPipeline)) == GPU_OK) {
+    /* the pipeline's emulations: its groups' entries together */
+    for (i = 0u; i < info->groupCount; i++) {
+      const GPURayTracingShaderGroupEXT *group      = &info->pGroups[i];
+      const char                        *inGroup[4] = {group->generalEntry, group->closestHitEntry,
+                                                       group->anyHitEntry, group->intersectionEntry};
+
+      emulations |= shaderEntriesEmulations(info->library, inGroup, 4u);
+    }
+    deviceCountEmulations(device, emulations);
+    return result;
+  }
+  if (!device || !info)
     return result;
 
   count = 0u;
