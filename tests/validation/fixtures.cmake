@@ -292,6 +292,19 @@ if(GPU_BUILD_TESTS OR (GPU_BUILD_CUDA AND GPU_BUILD_SAMPLES))
     DEPENDS ${GPU_CUDA_SUBGROUP_MATRIX_USL_FIXTURE}
   )
 
+  set(GPU_USL_FIXTURE_TARGET_CAPS
+      ptx_6_3,sm_70,subgroup,shader_f16,subgroup_matrix)
+  gpu_add_usl_fixtures(
+    GPU_CUDA_SUBGROUP_MATRIX_TILES_USL_FIXTURE
+    ptx
+    validation
+    "${PROJECT_SOURCE_DIR}/tests/validation/subgroup-matrix-tiles-cuda-usl/subgroup_matrix_tiles.usl"
+  )
+  unset(GPU_USL_FIXTURE_TARGET_CAPS)
+  list(GET GPU_CUDA_SUBGROUP_MATRIX_TILES_USL_FIXTURE
+       0
+       GPU_CUDA_SUBGROUP_MATRIX_TILES_US)
+
   set(GPU_USL_FIXTURE_TARGET_CAPS ptx_4_0,sm_50,atomic64)
   gpu_add_usl_fixtures(
     GPU_CUDA_ATOMIC64_USL_FIXTURE
@@ -312,6 +325,7 @@ if(GPU_BUILD_TESTS OR (GPU_BUILD_CUDA AND GPU_BUILD_SAMPLES))
       ${GPU_CUDA_SUBGROUP_USL_FIXTURES}
       ${GPU_CUDA_ATOMIC32_USL_FIXTURE}
       ${GPU_CUDA_CLOCK_USL_FIXTURES}
+      ${GPU_CUDA_SUBGROUP_MATRIX_TILES_USL_FIXTURE}
   )
   add_dependencies(gpu-cuda-metadata-fixtures
     gpu-cuda-async-copy-fixture
@@ -329,6 +343,7 @@ if(GPU_BUILD_CUDA AND (GPU_BUILD_TESTS OR GPU_BUILD_SAMPLES))
       ${GPU_CUDA_CLOCK_USL_FIXTURES}
       ${GPU_CUDA_ASYNC_COPY_USL_FIXTURE}
       ${GPU_CUDA_SUBGROUP_MATRIX_USL_FIXTURE}
+      ${GPU_CUDA_SUBGROUP_MATRIX_TILES_USL_FIXTURE}
       ${GPU_CUDA_ATOMIC64_USL_FIXTURE})
   add_custom_target(gpu-cuda-fixtures)
   add_dependencies(gpu-cuda-fixtures gpu-cuda-metadata-fixtures)

@@ -484,6 +484,11 @@ if(GPU_BUILD_TESTS)
     "${GPU_CUDA_SUBGROUP_MATRIX_US}"
   )
   gpu_add_cuda_ptx_metadata_test(
+    subgroup-matrix-tiles
+    ${PROJECT_SOURCE_DIR}/tests/validation/subgroup-matrix-tiles-cuda-usl/ptx_metadata.c
+    "${GPU_CUDA_SUBGROUP_MATRIX_TILES_US}"
+  )
+  gpu_add_cuda_ptx_metadata_test(
     atomic64
     ${PROJECT_SOURCE_DIR}/tests/validation/atomic64-cuda-usl/ptx_metadata.c
     "${GPU_CUDA_ATOMIC64_US}"
