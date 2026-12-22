@@ -359,17 +359,17 @@ dx12_compileShader(GPUDeviceDX12              *device,
 
 GPU_HIDE
 bool
-dx12_compileRayLibrary(GPUDeviceDX12    *device,
-                       GPUShaderLibrary *library,
-                       uint64_t          entryMask,
-                       DX12ShaderCode   *outCode);
+dx12_compileRayLibrary(GPUDeviceDX12           *device,
+                       GPUShaderLibrary        *library,
+                       const GPUShaderEntrySet *entries,
+                       DX12ShaderCode          *outCode);
 
 GPU_HIDE
 bool
-dx12_compileExecutionGraphLibrary(GPUDeviceDX12    *device,
-                                  GPUShaderLibrary *library,
-                                  uint64_t          entryMask,
-                                  DX12ShaderCode   *outCode);
+dx12_compileExecutionGraphLibrary(GPUDeviceDX12           *device,
+                                  GPUShaderLibrary        *library,
+                                  const GPUShaderEntrySet *entries,
+                                  DX12ShaderCode          *outCode);
 
 GPU_HIDE
 uint32_t

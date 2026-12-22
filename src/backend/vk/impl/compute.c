@@ -43,7 +43,8 @@ vk_createComputePipeline(GPUDevice                          *device,
   GPUPipelineLayoutVk            *layout;
   GPUComputePipelineState        *state;
   GPUComputePipelineVk           *native;
-  uint64_t                        entryMask;
+  GPUShaderEntrySet               entries = {0};
+  GPUResult                       rc;
   VkResult                        result;
 
   deviceVk = device ? device->_priv : NULL;
@@ -64,22 +65,21 @@ vk_createComputePipeline(GPUDevice                          *device,
   native            = (GPUComputePipelineVk *)(state + 1);
   native->gpuDevice = deviceVk;
   native->device    = deviceVk->device;
-  entryMask      = UINT64_MAX;
-
-  if (shaderLibraryHasEntryResourceInfo(info->library)) {
-    entryMask = shaderEntryBit(info->library, info->entryPoint);
-
-    if (entryMask == 0u) {
-      free(state);
-      return GPU_ERROR_INVALID_ARGUMENT;
-    }
+  /* the entry's static samplers; a library without entry reflection: all of them */
+  if (shaderLibraryHasEntryResourceInfo(info->library)
+      && (rc = shaderEntrySetOf(info->library, &info->entryPoint, 1u, &entries)) != GPU_OK) {
+    free(state);
+    return rc;
   }
 
-  if (vk_createShaderLayout(device,
-                            info->layout,
-                            info->library,
-                            entryMask,
-                            &native->shaderLayout) != GPU_OK) {
+  rc = vk_createShaderLayout(device,
+                             info->layout,
+                             info->library,
+                             shaderLibraryHasEntryResourceInfo(info->library) ? &entries : NULL,
+                             &native->shaderLayout);
+  shaderEntrySetFree(&entries);
+
+  if (rc != GPU_OK) {
     free(state);
     return GPU_ERROR_BACKEND_FAILURE;
   }

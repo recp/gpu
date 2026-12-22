@@ -119,7 +119,7 @@ cuda_createComputePipeline(GPUDevice                          *device,
   const GPUPipelineConstants        *constants;
   const GPUShaderStaticSamplerInfo *staticSamplers;
   GPUShaderPTXParamInfo            *param;
-  uint64_t                          entryBit;
+  uint32_t                          entryIndex;
   uint64_t                          threadCount;
   size_t                            nativeSize;
   size_t                            paramBytes;
@@ -160,16 +160,16 @@ cuda_createComputePipeline(GPUDevice                          *device,
 
   staticSamplers = getShaderLibraryStaticSamplers(info->library,
                                                   &staticSamplerCount);
-  entryBit       = shaderEntryBit(info->library, info->entryPoint);
+  entryIndex     = shaderEntryIndex(info->library, info->entryPoint);
 
-  if (staticSamplerCount > 0u && (!staticSamplers || entryBit == 0u)) {
+  if (staticSamplerCount > 0u && (!staticSamplers || entryIndex == UINT32_MAX)) {
     return GPU_ERROR_UNSUPPORTED;
   }
 
   entryStaticSamplerCount = 0u;
 
   for (i = 0u; i < staticSamplerCount; i++) {
-    entryStaticSamplerCount += (staticSamplers[i].entryMask & entryBit) != 0u;
+    entryStaticSamplerCount += shaderEntrySetHas(&staticSamplers[i].entries, entryIndex);
   }
 
   paramBytes   = (size_t)ptx.paramCount * sizeof(native->params[0]);
@@ -233,7 +233,7 @@ cuda_createComputePipeline(GPUDevice                          *device,
   }
 
   for (i = 0u; i < staticSamplerCount; i++) {
-    if ((staticSamplers[i].entryMask & entryBit) == 0u) {
+    if (!shaderEntrySetHas(&staticSamplers[i].entries, entryIndex)) {
       continue;
     }
 
@@ -258,7 +258,7 @@ cuda_createComputePipeline(GPUDevice                          *device,
     sourceIndex = param->staticSamplerId;
 
     if (sourceIndex >= staticSamplerCount
-        || (staticSamplers[sourceIndex].entryMask & entryBit) == 0u) {
+        || !shaderEntrySetHas(&staticSamplers[sourceIndex].entries, entryIndex)) {
       cuda_releaseModule(native->module);
       free(native);
       return GPU_ERROR_UNSUPPORTED;
@@ -267,7 +267,7 @@ cuda_createComputePipeline(GPUDevice                          *device,
     samplerIndex = 0u;
 
     for (j = 0u; j < sourceIndex; j++) {
-      samplerIndex += (staticSamplers[j].entryMask & entryBit) != 0u;
+      samplerIndex += shaderEntrySetHas(&staticSamplers[j].entries, entryIndex);
     }
 
     if (samplerIndex >= native->staticSamplerCount) {

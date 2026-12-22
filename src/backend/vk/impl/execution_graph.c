@@ -107,13 +107,15 @@ vk_destroyExecutionGraphState(ExecutionGraphVk    *native) {
   free(native);
 }
 
+/* the graph's pipeline, its nodes' stages in arrays of entryCount */
 static GPUResult
-vk_createExecutionGraph(GPUDevice                            *device,
-                        const GPUExecutionGraphCreateInfoEXT *info,
-                        GPUExecutionGraphEXT                 *graph) {
-  GPUShaderExecutionGraphEntryInfo        reflected[USL_RUNTIME_MAX_ENTRY_POINTS];
-  VkPipelineShaderStageNodeCreateInfoAMDX nodeInfos[USL_RUNTIME_MAX_ENTRY_POINTS];
-  VkPipelineShaderStageCreateInfo         stages[USL_RUNTIME_MAX_ENTRY_POINTS];
+vk_createExecutionGraphIn(GPUDevice                               *device,
+                          const GPUExecutionGraphCreateInfoEXT    *info,
+                          GPUExecutionGraphEXT                    *graph,
+                          uint32_t                                 entryCount,
+                          GPUShaderExecutionGraphEntryInfo        *reflected,
+                          VkPipelineShaderStageNodeCreateInfoAMDX *nodeInfos,
+                          VkPipelineShaderStageCreateInfo         *stages) {
   VkExecutionGraphPipelineCreateInfoAMDX  pipelineInfo = {0};
   VkExecutionGraphPipelineScratchSizeAMDX scratch      = {0};
   GPUShaderLibraryVk                     *library;
@@ -122,29 +124,30 @@ vk_createExecutionGraph(GPUDevice                            *device,
   uint8_t                                *storage;
   size_t                                  allocationSize;
   size_t                                  namesSize;
-  uint64_t                                entryMask;
+  GPUShaderEntrySet                       entries;
+  GPUResult                               layoutResult;
   size_t                                  nameSize;
   size_t                                  stageNameSize;
-  uint32_t                                entryCount;
   uint32_t                                programEntryCount;
   VkResult                                result;
   uint32_t                                entryIndex;
   uint32_t                                nodeIndex;
+  bool                                    picked;
 
-  library    = info && info->library ? info->library->_priv : NULL;
-  entryCount = info
-                 ? getShaderLibraryExecutionGraphEntryCount(info->library)
-                 : 0u;
+  library = info && info->library ? info->library->_priv : NULL;
 
   if (!device || !device->_priv || !info || !graph || !library
       || !library->module || entryCount == 0u
-      || entryCount > USL_RUNTIME_MAX_ENTRY_POINTS
       || (info->graphName && strcmp(info->graphName, "main") != 0)) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
+  if (!shaderEntrySetInit(info->library, &entries)) {
+    return GPU_ERROR_OUT_OF_MEMORY;
+  }
+
   namesSize         = 0u;
-  entryMask         = 0u;
+  picked            = false;
   programEntryCount = 0u;
 
   for (entryIndex = 0u; entryIndex < entryCount; entryIndex++) {
@@ -154,13 +157,15 @@ vk_createExecutionGraph(GPUDevice                            *device,
         || !reflected[entryIndex].entryPoint || !reflected[entryIndex].entryPoint[0]
         || !reflected[entryIndex].nodeName || !reflected[entryIndex].nodeName[0]
         || reflected[entryIndex].recordSizeBytes != 0u) {
+      shaderEntrySetFree(&entries);
       return GPU_ERROR_UNSUPPORTED;
     }
 
-    entryMask |= shaderEntryBit(info->library, reflected[entryIndex].entryPoint);
+    picked  |= shaderEntryPick(info->library, reflected[entryIndex].entryPoint, &entries);
     nameSize = strlen(reflected[entryIndex].entryPoint) + 1u;
 
     if (namesSize > SIZE_MAX - nameSize) {
+      shaderEntrySetFree(&entries);
       return GPU_ERROR_OUT_OF_MEMORY;
     }
 
@@ -168,9 +173,10 @@ vk_createExecutionGraph(GPUDevice                            *device,
     programEntryCount += reflected[entryIndex].programEntry;
   }
 
-  if (entryMask == 0u || programEntryCount == 0u
+  if (!picked || programEntryCount == 0u
       || entryCount > (SIZE_MAX - sizeof(*native) - namesSize) /
                      sizeof(*native->entries)) {
+    shaderEntrySetFree(&entries);
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
@@ -178,6 +184,7 @@ vk_createExecutionGraph(GPUDevice                            *device,
                    entryCount * sizeof(*native->entries) + namesSize;
 
   if (!(native = calloc(1, allocationSize))) {
+    shaderEntrySetFree(&entries);
     return GPU_ERROR_OUT_OF_MEMORY;
   }
 
@@ -186,13 +193,12 @@ vk_createExecutionGraph(GPUDevice                            *device,
   native->entryCount = entryCount;
   storage            = (uint8_t *)(native->entries + entryCount);
 
-  if (!native->gpuDevice->executionGraph
-      || !native->gpuDevice->createExecutionGraphPipelines
-      || vk_createShaderLayout(device,
-                               info->layout,
-                               info->library,
-                               entryMask,
-                               &native->shaderLayout) != GPU_OK) {
+  layoutResult = native->gpuDevice->executionGraph && native->gpuDevice->createExecutionGraphPipelines
+                   ? vk_createShaderLayout(device, info->layout, info->library, &entries, &native->shaderLayout)
+                   : GPU_ERROR_UNSUPPORTED;
+  shaderEntrySetFree(&entries);
+
+  if (layoutResult != GPU_OK) {
     vk_destroyExecutionGraphState(native);
     return GPU_ERROR_UNSUPPORTED;
   }
@@ -277,6 +283,44 @@ vk_createExecutionGraph(GPUDevice                            *device,
   graph->_priv                                   = native;
 
   return GPU_OK;
+}
+
+/* a few nodes' stages in place, more in one allocation */
+static GPUResult
+vk_createExecutionGraph(GPUDevice                            *device,
+                        const GPUExecutionGraphCreateInfoEXT *info,
+                        GPUExecutionGraphEXT                 *graph) {
+  GPUShaderExecutionGraphEntryInfo        reflectedLocal[8];
+  VkPipelineShaderStageNodeCreateInfoAMDX nodeInfosLocal[8];
+  VkPipelineShaderStageCreateInfo         stagesLocal[8];
+  GPUShaderExecutionGraphEntryInfo       *reflected;
+  VkPipelineShaderStageNodeCreateInfoAMDX *nodeInfos;
+  VkPipelineShaderStageCreateInfo        *stages;
+  GPUResult                               result;
+  uint32_t                                entryCount;
+  size_t                                  stride;
+
+  entryCount = info ? getShaderLibraryExecutionGraphEntryCount(info->library) : 0u;
+  reflected  = reflectedLocal;
+  nodeInfos  = nodeInfosLocal;
+  stages     = stagesLocal;
+  stride     = sizeof(*stages) + sizeof(*nodeInfos) + sizeof(*reflected);
+
+  if (entryCount > GPU_ARRAY_LEN(stagesLocal)) {
+    if (entryCount > SIZE_MAX / stride || !(stages = malloc((size_t)entryCount * stride)))
+      return GPU_ERROR_OUT_OF_MEMORY;
+
+    /* each array's elements are pointer-aligned (they hold pointers) */
+    nodeInfos = (VkPipelineShaderStageNodeCreateInfoAMDX *)(void *)(stages + entryCount);
+    reflected = (GPUShaderExecutionGraphEntryInfo *)(void *)(nodeInfos + entryCount);
+  }
+
+  result = vk_createExecutionGraphIn(device, info, graph, entryCount, reflected, nodeInfos, stages);
+
+  if (stages != stagesLocal)
+    free(stages);
+
+  return result;
 }
 
 static void

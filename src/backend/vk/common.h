@@ -899,9 +899,9 @@ GPU_HIDE
 GPUResult
 vk_createShaderLayout(GPUDevice              *device,
                       GPUPipelineLayout      *layout,
-                      const GPUShaderLibrary *library,
-                      uint64_t                entryMask,
-                      GPUShaderLayoutVk      *outLayout);
+                      const GPUShaderLibrary  *library,
+                      const GPUShaderEntrySet *entries, /* NULL: every entry */
+                      GPUShaderLayoutVk       *outLayout);
 
 GPU_HIDE
 void

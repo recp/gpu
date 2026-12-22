@@ -77,16 +77,23 @@ typedef struct ShaderEntryInfo {
 
 typedef struct ShaderEntryInfoList {
   uint32_t           count;
+  uint32_t           slotMask;  /* slots - 1; 0: few entries, looked through */
+  uint32_t           nodeCount;
+  uint32_t          *slots;     /* by name hash, an entry's index + 1; 0 empty (findShaderEntry) */
+  uint32_t          *nodes;     /* the execution graph entries' indices, in order */
   ShaderEntryInfo    entries[];
 } ShaderEntryInfoList;
+
+/* past this many entries a library finds one by its name's hash in slots */
+#define SHADER_ENTRY_SCAN_MAX 8u
 
 typedef struct ShaderResourceBindingInfo {
   uint32_t       groupIndex;
   uint32_t       binding;
   GPUBindingType bindingType;
   uint32_t       backendBinding;
-  uint64_t       samplerStates; /* the entries that read a sampler's state (USL_RUNTIME_BUFFER_ACCESS_SAMPLER_STATE) */
-  uint32_t       stateCount;    /* with them, its elements */
+  GPUShaderEntrySet samplerStates; /* the entries that read a sampler's state (USL_RUNTIME_BUFFER_ACCESS_SAMPLER_STATE) */
+  uint32_t       stateCount;    /* with them, its elements; 0 with none */
   uint32_t       stateWord;     /* and the first one's word in its group's states (assignShaderStateWords) */
 } ShaderResourceBindingInfo;
 
@@ -674,26 +681,25 @@ subgroupMatrixPropertyMatches(const GPUSubgroupMatrixPropertiesEXT      *propert
 /* subgroup matrices: the entries whose shapes and types the device has no
  * property for, or all that use them where the feature isn't enabled */
 static int
-subgroupMatrixEntriesUnsupported(const GPUDevice     *device,
-                                 const USRuntimeInfo *runtimeInfo,
-                                 uint64_t             refused,
-                                 uint64_t            *outUnsupported) {
+subgroupMatrixEntriesUnsupported(const GPUDevice         *device,
+                                 const USRuntimeInfo     *runtimeInfo,
+                                 const GPUShaderEntrySet *refused,
+                                 GPUShaderEntrySet       *outUnsupported) {
   const USLRuntimeSubgroupMatrixRequirement *requirement;
   GPUSubgroupMatrixPropertiesEXT            *properties;
   size_t                                     propertyBytes;
-  uint64_t                                   used;
   uint32_t                                   propertyCount;
   uint32_t                                   i;
   uint32_t                                   j;
+  bool                                       used;
 
   properties = NULL;
-  used       = 0u;
+  used       = false;
 
   if (runtimeInfo->subgroup_matrix_requirement_count == 0u)
     return 1;
 
-  if (runtimeInfo->subgroup_matrix_requirement_count > USL_RUNTIME_MAX_SUBGROUP_MATRIX_REQUIREMENTS
-      || !runtimeInfo->subgroup_matrix_requirements)
+  if (!runtimeInfo->subgroup_matrix_requirements)
     return 0;
 
   for (i = 0u; i < runtimeInfo->subgroup_matrix_requirement_count; i++) {
@@ -702,10 +708,11 @@ subgroupMatrixEntriesUnsupported(const GPUDevice     *device,
     if (requirement->entry_index >= runtimeInfo->entry_point_count)
       return 0;
 
-    used |= UINT64_C(1) << requirement->entry_index;
+    used = used || (!shaderEntrySetHas(refused, requirement->entry_index)
+                    && !shaderEntrySetHas(outUnsupported, requirement->entry_index));
   }
 
-  if (!(used &= ~refused))
+  if (!used)
     return 1;
 
   propertyCount = 0u;
@@ -727,7 +734,9 @@ subgroupMatrixEntriesUnsupported(const GPUDevice     *device,
   for (i = 0u; i < runtimeInfo->subgroup_matrix_requirement_count; i++) {
     requirement = &runtimeInfo->subgroup_matrix_requirements[i];
 
-    if (!(used & (UINT64_C(1) << requirement->entry_index)))
+    /* one already refused, or found unsupported, needs no more looks */
+    if (shaderEntrySetHas(refused, requirement->entry_index)
+        || shaderEntrySetHas(outUnsupported, requirement->entry_index))
       continue;
 
     for (j = 0u; j < propertyCount; j++) {
@@ -736,7 +745,7 @@ subgroupMatrixEntriesUnsupported(const GPUDevice     *device,
     }
 
     if (j == propertyCount)
-      *outUnsupported |= UINT64_C(1) << requirement->entry_index;
+      shaderEntrySetAdd(outUnsupported, requirement->entry_index);
   }
 
   free(properties);
@@ -748,22 +757,22 @@ subgroupMatrixEntriesUnsupported(const GPUDevice     *device,
  * the entries a device can't run for a feature the USL target can't tell:
  * descriptor indexing it hasn't enabled, subgroup operations its stage lacks,
  * subgroup matrix shapes it has no property for, tile kernels without tile
- * shaders. their bits (shaderEntryBit's) are refused as the target's are
- * (uslRunnableEntries); the library's other entries run. entries already
- * refused aren't looked at; 0 for a reflection that can't be read
+ * shaders. they are refused as the target's are (uslRunnableEntries); the
+ * library's other entries run. entries already refused aren't looked at; 0
+ * for a reflection that can't be read. outUnsupported: an empty set as wide as
+ * the entries'
  */
 static int
-shaderEntriesUnsupported(const GPUDevice     *device,
-                         const USRuntimeInfo *runtimeInfo,
-                         uint64_t             refused,
-                         uint64_t            *outUnsupported) {
+shaderEntriesUnsupported(const GPUDevice         *device,
+                         const USRuntimeInfo     *runtimeInfo,
+                         const GPUShaderEntrySet *refused,
+                         GPUShaderEntrySet       *outUnsupported) {
   const USLRuntimeCapabilityRequirement *requirement;
   const USLRuntimeCapabilityRequirement *previousRequirement;
   const USLRuntimeEntryPoint            *entry;
   GPUApi                                *api;
   GPUBackendSubgroupOperationFlags       operations;
   GPUShaderStageFlags                    stage;
-  uint64_t                               bit;
   uint32_t                               flags;
   uint32_t                               i;
   uint32_t                               j;
@@ -773,17 +782,12 @@ shaderEntriesUnsupported(const GPUDevice     *device,
   bool                                   clauseRequiresIndexing;
   bool                                   unsupported;
 
-  *outUnsupported = 0u;
-
-  flags = USL_BYTECODE_RUNTIME_INFO_FLAG_ENTRY_OVERFLOW
-          | USL_BYTECODE_RUNTIME_INFO_FLAG_CAPABILITY_REQUIREMENT_OVERFLOW
+  flags = USL_BYTECODE_RUNTIME_INFO_FLAG_CAPABILITY_REQUIREMENT_OVERFLOW
           | USL_BYTECODE_RUNTIME_INFO_FLAG_SUBGROUP_MATRIX_REQUIREMENT_OVERFLOW;
 
   if (!device || !(api = deviceApi(device)) || !uslRuntimeInfoIsUsable(runtimeInfo)
       || (runtimeInfo->flags & flags) != 0u
-      || runtimeInfo->entry_point_count > USL_RUNTIME_MAX_ENTRY_POINTS
-      || runtimeInfo->capability_requirement_count >
-        USL_RUNTIME_MAX_CAPABILITY_REQUIREMENTS) {
+      || (runtimeInfo->capability_requirement_count && !runtimeInfo->capability_requirements)) {
     return 0;
   }
 
@@ -792,8 +796,7 @@ shaderEntriesUnsupported(const GPUDevice     *device,
 
     if ((requirement->flags & USL_RUNTIME_CAPABILITY_REQUIREMENT_FLAG_ATOM_OVERFLOW) != 0u
         || requirement->atom_count != requirement->atom_total_count
-        || requirement->atom_count >
-          USL_RUNTIME_MAX_CAPABILITY_REQUIREMENT_ATOMS) {
+        || (requirement->atom_count && !requirement->atoms)) {
       return 0;
     }
   }
@@ -803,9 +806,8 @@ shaderEntriesUnsupported(const GPUDevice     *device,
 
   for (i = 0u; i < runtimeInfo->entry_point_count; i++) {
     entry = &runtimeInfo->entry_points[i];
-    bit   = UINT64_C(1) << i;
 
-    if (refused & bit)
+    if (shaderEntrySetHas(refused, i))
       continue;
 
     if (entry->capability_requirement_start > runtimeInfo->capability_requirement_count
@@ -857,10 +859,10 @@ shaderEntriesUnsupported(const GPUDevice     *device,
     }
 
     if (unsupported)
-      *outUnsupported |= bit;
+      shaderEntrySetAdd(outUnsupported, i);
   }
 
-  return subgroupMatrixEntriesUnsupported(device, runtimeInfo, refused | *outUnsupported, outUnsupported);
+  return subgroupMatrixEntriesUnsupported(device, runtimeInfo, refused, outUnsupported);
 }
 
 static int
@@ -922,15 +924,88 @@ shaderNameHash(const char *name, size_t length) {
   return hash;
 }
 
+/* an empty set of `words` words: in place for one */
+static bool
+entrySetInitWords(GPUShaderEntrySet *set, uint32_t words) {
+  set->word  = 0u;
+  set->words = words > 1u ? (uint64_t *)calloc(words, sizeof(uint64_t)) : NULL;
+
+  return words <= 1u || set->words;
+}
+
+static bool
+entrySetAnyWords(const GPUShaderEntrySet *set, uint32_t words) {
+  uint32_t i;
+
+  if (!set->words)
+    return set->word != 0u;
+
+  for (i = 0u; i < words; i++) {
+    if (set->words[i])
+      return true;
+  }
+
+  return false;
+}
+
+static uint32_t
+entrySetWordsFor(uint32_t entryCount) {
+  return entryCount > 64u ? (entryCount + 63u) / 64u : 1u;
+}
+
+/* entry names for a compile by name: a few in place, more on the heap */
+typedef struct ShaderEntryNames {
+  const char **items;
+  uint32_t     count;
+  uint32_t     capacity;
+  const char  *local[16];
+} ShaderEntryNames;
+
+static bool
+shaderEntryNamesReserve(ShaderEntryNames *names, uint32_t count) {
+  const char **items;
+
+  names->count = 0u;
+
+  if (count <= names->capacity)
+    return true;
+
+  if (count <= GPU_ARRAY_LEN(names->local)) {
+    names->items    = names->local;
+    names->capacity = GPU_ARRAY_LEN(names->local);
+    return true;
+  }
+
+  if (!(items = (const char **)malloc((size_t)count * sizeof(*items))))
+    return false;
+
+  if (names->items != names->local)
+    free((void *)names->items);
+
+  names->items    = items;
+  names->capacity = count;
+
+  return true;
+}
+
+static void
+shaderEntryNamesFree(ShaderEntryNames *names) {
+  if (names->items != names->local)
+    free((void *)names->items);
+
+  names->items    = NULL;
+  names->count    = 0u;
+  names->capacity = 0u;
+}
+
 static const ShaderEntryInfo*
-findShaderEntry(const GPUShaderLibrary *library, const char *entryPoint) {
-  const ShaderEntryInfoList    *list;
+findShaderEntryIn(const ShaderEntryInfoList *list, const char *entryPoint) {
   const ShaderEntryInfo        *entry;
   uint64_t                      hash;
   size_t                        length;
   uint32_t                      i;
 
-  if (!library || !entryPoint || !library->_entryInfo) {
+  if (!list || !entryPoint) {
     return NULL;
   }
 
@@ -941,7 +1016,18 @@ findShaderEntry(const GPUShaderLibrary *library, const char *entryPoint) {
   }
 
   hash = shaderNameHash(entryPoint, length);
-  list = library->_entryInfo;
+
+  if (list->slotMask) {
+    for (i = (uint32_t)hash & list->slotMask; list->slots[i]; i = (i + 1u) & list->slotMask) {
+      entry = &list->entries[list->slots[i] - 1u];
+
+      if (entry->nameHash == hash && entry->nameLength == (uint32_t)length
+          && memcmp(entry->name, entryPoint, length) == 0)
+        return entry;
+    }
+
+    return NULL;
+  }
 
   for (i = 0u; i < list->count; i++) {
     entry = &list->entries[i];
@@ -954,6 +1040,11 @@ findShaderEntry(const GPUShaderLibrary *library, const char *entryPoint) {
   }
 
   return NULL;
+}
+
+static const ShaderEntryInfo*
+findShaderEntry(const GPUShaderLibrary *library, const char *entryPoint) {
+  return library ? findShaderEntryIn(library->_entryInfo, entryPoint) : NULL;
 }
 
 static int
@@ -1346,7 +1437,6 @@ staticSamplerDescEqual(const GPUStaticSamplerDesc *a,
 static void
 staticSamplerInfoFromUSL(const USLRuntimeStaticSampler *source,
                          GPUShaderStageFlags            visibility,
-                         uint64_t                       entryMask,
                          GPUShaderStaticSamplerInfo    *out) {
   memset(out, 0, sizeof(*out));
   out->desc.logicalIndex  = source->id;
@@ -1358,7 +1448,6 @@ staticSamplerInfoFromUSL(const USLRuntimeStaticSampler *source,
   out->desc.compareFunc   = source->compare_func;
   out->desc.hasCompare    = source->has_compare;
   out->desc.maxAnisotropy = source->max_anisotropy;
-  out->entryMask          = entryMask;
   out->visibility         = visibility;
   out->hlslIndex          = source->hlsl_index >= 0
                               ? (uint32_t)source->hlsl_index
@@ -1431,7 +1520,7 @@ resolvePTXStaticSamplers(const USRuntimeInfo                  *runtime,
       return 0;
     }
 
-    staticSamplerInfoFromUSL(source, 0u, 0u, &item);
+    staticSamplerInfoFromUSL(source, 0u, &item);
 
     samplerIndex = UINT32_MAX;
 
@@ -1993,21 +2082,21 @@ assignShaderStateWords(ShaderResourceBindingInfoList *list) {
   items = list->entries;
 
   for (i = 0u; i < list->count; i++) {
-    if (items[i].bindingType != GPU_BINDING_SAMPLER || !items[i].samplerStates)
+    if (items[i].bindingType != GPU_BINDING_SAMPLER || !items[i].stateCount)
       continue;
 
     /* each group once, from its first such sampler here */
     group = items[i].groupIndex;
 
     for (j = 0u, seen = false; j < i && !seen; j++)
-      seen = items[j].bindingType == GPU_BINDING_SAMPLER && items[j].samplerStates && items[j].groupIndex == group;
+      seen = items[j].bindingType == GPU_BINDING_SAMPLER && items[j].stateCount && items[j].groupIndex == group;
 
     if (seen)
       continue;
 
     for (end = 0u, next = 0u;; next = items[k].binding + 1u) {
       for (j = 0u, k = UINT32_MAX; j < list->count; j++) {
-        if (items[j].bindingType == GPU_BINDING_SAMPLER && items[j].samplerStates && items[j].groupIndex == group
+        if (items[j].bindingType == GPU_BINDING_SAMPLER && items[j].stateCount && items[j].groupIndex == group
             && items[j].binding >= next && (k == UINT32_MAX || items[j].binding < items[k].binding))
           k = j;
       }
@@ -2087,10 +2176,17 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
   size_t                            ptxInfoOffset;
   size_t                            ptxParamOffset;
   size_t                            staticSamplerOffset;
+  size_t                            entrySlotOffset;
+  size_t                            entryNodeOffset;
+  size_t                            entrySetOffset;
   size_t                            textOffset;
   size_t                            textSize;
   size_t                            totalSize;
   GPUBackend                        backend;
+  uint64_t                         *setWords;
+  uint32_t                          entryWords;
+  uint32_t                          entrySlots;
+  uint32_t                          nodeCount;
   uint32_t                          usedResourceCount;
   uint32_t                          entryResourceCount;
   uint32_t                          resourceCount;
@@ -2106,7 +2202,6 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
 
   runtimeInfo = &usReflection->runtime;
   flags       = USL_BYTECODE_RUNTIME_INFO_FLAG_SPEC_CONSTANT_OVERFLOW
-                | USL_BYTECODE_RUNTIME_INFO_FLAG_ENTRY_OVERFLOW
                 | USL_BYTECODE_RUNTIME_INFO_FLAG_RESOURCE_OVERFLOW
                 | USL_BYTECODE_RUNTIME_INFO_FLAG_STATIC_SAMPLER_OVERFLOW
                 | USL_BYTECODE_RUNTIME_INFO_FLAG_SAMPLED_TEXTURE_PAIR_OVERFLOW
@@ -2114,17 +2209,23 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
 
   if (!uslRuntimeInfoIsUsable(runtimeInfo)
       || (runtimeInfo->flags & flags) != 0u
-      || runtimeInfo->entry_point_count > USL_RUNTIME_MAX_ENTRY_POINTS
-      || runtimeInfo->resource_count > USL_RUNTIME_MAX_RESOURCES
-      || runtimeInfo->spec_constant_count > USL_RUNTIME_MAX_SPEC_CONSTANTS
-      || runtimeInfo->static_sampler_count > USL_RUNTIME_MAX_STATIC_SAMPLERS
-      || runtimeInfo->sampled_texture_pair_count >
-        USL_RUNTIME_MAX_SAMPLED_TEXTURE_PAIRS) {
+      || runtimeInfo->spec_constant_count > USL_RUNTIME_MAX_SPEC_CONSTANTS) {
     return 0;
   }
 
   backend       = library->_api ? library->_api->backend : GPU_BACKEND_DEFAULT;
   ptxParamCount = 0u;
+
+  /* the sets of entries: one word to 64 entries; the refused ones as the library was made with */
+  entryWords = runtimeInfo->entry_point_count > 64u ? (runtimeInfo->entry_point_count + 63u) / 64u : 1u;
+
+  if (library->_entryWords && library->_entryWords != entryWords)
+    return 0;
+
+  for (entrySlots = runtimeInfo->entry_point_count > SHADER_ENTRY_SCAN_MAX ? 16u : 0u;
+       entrySlots && entrySlots < 2u * runtimeInfo->entry_point_count; entrySlots *= 2u) {}
+
+  nodeCount = 0u;
 
   if (backend == GPU_BACKEND_CUDA) {
     for (uint32_t ptxCountIndex = 0u; ptxCountIndex < runtimeInfo->entry_point_count; ptxCountIndex++) {
@@ -2159,9 +2260,11 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
                         || textEntry->workgroup_size[2]))
                 /* without tile shaders, refused (shaderEntriesUnsupported) */
                 || (!GPUIsFeatureEnabled(library->_device, GPU_FEATURE_TILE_SHADERS)
-                    && !(library->_refused & (UINT64_C(1) << textEntryIndex)))))) {
+                    && !shaderEntrySetHas(&library->_refused, textEntryIndex))))) {
       return 0;
     }
+
+    nodeCount += textEntry->stage == USL_RUNTIME_STAGE_NODE;
 
     if (!runtimeTextSize(textEntry->name, &size)
         || textSize > SIZE_MAX - size) {
@@ -2247,6 +2350,18 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
                           runtimeInfo->static_sampler_count,
                           sizeof(staticSamplers->items[0]),
                           &staticSamplerOffset)
+      || !reserveMetadata(&totalSize, _Alignof(uint32_t), 0u, entrySlots, sizeof(uint32_t), &entrySlotOffset)
+      || !reserveMetadata(&totalSize, _Alignof(uint32_t), 0u, nodeCount, sizeof(uint32_t), &entryNodeOffset)
+      /* a library past 64 entries: the words of each binding's and static sampler's set */
+      || (entryWords > 1u
+          && (usedResourceCount > UINT32_MAX - runtimeInfo->static_sampler_count
+              || UINT32_MAX / entryWords < usedResourceCount + runtimeInfo->static_sampler_count))
+      || !reserveMetadata(&totalSize,
+                          _Alignof(uint64_t),
+                          0u,
+                          entryWords > 1u ? (usedResourceCount + runtimeInfo->static_sampler_count) * entryWords : 0u,
+                          sizeof(uint64_t),
+                          &entrySetOffset)
       || !reserveMetadata(&totalSize,
                           _Alignof(GPUShaderPTXInfo),
                           0u,
@@ -2306,6 +2421,10 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
                 ? (GPUShaderPTXParamInfo *)(metadata + ptxParamOffset)
                 : NULL;
   textCursor            = textOffset != SIZE_MAX ? (char *)(metadata + textOffset) : NULL;
+  setWords              = entrySetOffset != SIZE_MAX ? (uint64_t *)(void *)(metadata + entrySetOffset) : NULL;
+  entryInfo->slots      = entrySlotOffset != SIZE_MAX ? (uint32_t *)(void *)(metadata + entrySlotOffset) : NULL;
+  entryInfo->nodes      = entryNodeOffset != SIZE_MAX ? (uint32_t *)(void *)(metadata + entryNodeOffset) : NULL;
+  entryInfo->slotMask   = entrySlots ? entrySlots - 1u : 0u;
   entryResourceCount    = 0u;
   resourceCount         = 0u;
   pushConstantSizeBytes = 0u;
@@ -2429,6 +2548,26 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
                               ? sourceEntry->workgroup_size[1] : 1u;
     dst->workgroupSize[2] = (sourceEntry->workgroup_size[2] || dst->executionFlags)
                               ? sourceEntry->workgroup_size[2] : 1u;
+
+    if (sourceEntry->stage == USL_RUNTIME_STAGE_NODE)
+      entryInfo->nodes[entryInfo->nodeCount++] = entryIndex;
+
+    /* the first entry of a name keeps it, as a look through them finds */
+    if (entryInfo->slotMask) {
+      uint32_t slot;
+
+      for (slot = (uint32_t)dst->nameHash & entryInfo->slotMask; entryInfo->slots[slot];
+           slot = (slot + 1u) & entryInfo->slotMask) {
+        const ShaderEntryInfo *held = &entryInfo->entries[entryInfo->slots[slot] - 1u];
+
+        if (held->nameHash == dst->nameHash && held->nameLength == dst->nameLength
+            && memcmp(held->name, dst->name, dst->nameLength) == 0)
+          break;
+      }
+
+      if (!entryInfo->slots[slot])
+        entryInfo->slots[slot] = entryIndex + 1u;
+    }
   }
 
   for (uint32_t usedResourceIndex = 0u; usedResourceIndex < runtimeInfo->resource_count; usedResourceIndex++) {
@@ -2570,16 +2709,21 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
       bindingInfo->binding        = binding;
       bindingInfo->bindingType    = bindingType;
       bindingInfo->backendBinding = backendBinding;
+
+      if (setWords) {
+        bindingInfo->samplerStates.words  = setWords;
+        setWords                         += entryWords;
+      }
     }
 
     if (bindingType == GPU_BINDING_SAMPLER && (sourceResource->buffer_access & USL_RUNTIME_BUFFER_ACCESS_SAMPLER_STATE)) {
       /* its states in its group's sampler states, an element's each */
-      if (binding >= USL_SAMPLER_STATE_SLOTS || sourceResource->entry_index >= 64u) {
+      if (binding >= USL_SAMPLER_STATE_SLOTS || sourceResource->entry_index >= runtimeInfo->entry_point_count) {
         free(metadata);
         return 0;
       }
 
-      bindingInfo->samplerStates |= UINT64_C(1) << sourceResource->entry_index;
+      shaderEntrySetAdd(&bindingInfo->samplerStates, sourceResource->entry_index);
       bindingInfo->stateCount     = arrayCount > bindingInfo->stateCount ? arrayCount : bindingInfo->stateCount;
     }
 
@@ -2669,8 +2813,9 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
   for (uint32_t samplerIndex = 0u; samplerIndex < runtimeInfo->static_sampler_count; samplerIndex++) {
     GPUShaderStaticSamplerInfo     samplerItem;
     const USLRuntimeStaticSampler *sourceSampler;
-    uint64_t                       entryMask;
+    const ShaderEntryInfo         *samplerEntry;
     GPUShaderStageFlags            samplerVisibility;
+    uint32_t                       samplerEntryIndex;
     uint32_t                       duplicate;
 
     sourceSampler = &runtimeInfo->static_samplers[samplerIndex];
@@ -2680,22 +2825,24 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
       return 0;
     }
 
-    entryMask = 0u;
+    /* its entry: the first of its name, which the stage must be; a name another stage's entry keeps first is
+       looked through for */
+    samplerEntryIndex = UINT32_MAX;
 
-    for (uint32_t samplerEntryIndex = 0u; samplerEntryIndex < entryInfo->count; samplerEntryIndex++) {
-      if (entryInfo->entries[samplerEntryIndex].stage == samplerVisibility
-          && strcmp(entryInfo->entries[samplerEntryIndex].name, sourceSampler->entry) == 0) {
-        entryMask = UINT64_C(1) << samplerEntryIndex;
-        break;
-      }
+    if ((samplerEntry = findShaderEntryIn(entryInfo, sourceSampler->entry)) && samplerEntry->stage == samplerVisibility)
+      samplerEntryIndex = (uint32_t)(samplerEntry - entryInfo->entries);
+
+    for (uint32_t i = 0u; samplerEntry && samplerEntryIndex == UINT32_MAX && i < entryInfo->count; i++) {
+      if (entryInfo->entries[i].stage == samplerVisibility && strcmp(entryInfo->entries[i].name, sourceSampler->entry) == 0)
+        samplerEntryIndex = i;
     }
 
-    if (entryMask == 0u) {
+    if (samplerEntryIndex == UINT32_MAX) {
       free(metadata);
       return 0;
     }
 
-    staticSamplerInfoFromUSL(sourceSampler, samplerVisibility, entryMask, &samplerItem);
+    staticSamplerInfoFromUSL(sourceSampler, samplerVisibility, &samplerItem);
 
     if (!staticSamplerDescIsValid(&samplerItem.desc)) {
       free(metadata);
@@ -2712,11 +2859,17 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
     }
 
     if (duplicate != UINT32_MAX) {
-      staticSamplers->items[duplicate].entryMask  |= entryMask;
+      shaderEntrySetAdd(&staticSamplers->items[duplicate].entries, samplerEntryIndex);
       staticSamplers->items[duplicate].visibility |= samplerVisibility;
       continue;
     }
 
+    if (setWords) {
+      samplerItem.entries.words  = setWords;
+      setWords                  += entryWords;
+    }
+
+    shaderEntrySetAdd(&samplerItem.entries, samplerEntryIndex);
     staticSamplers->items[staticSamplers->count++] = samplerItem;
   }
 
@@ -2745,6 +2898,7 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
   }
 
   library->_metadata         = metadata;
+  library->_entryWords       = entryWords;
   library->_entryInfo        = entryInfo;
   library->_entryResources   = entryResources;
   library->_resourceBindings = resourceBindings;
@@ -3911,11 +4065,12 @@ shaderTargetSupportsFeature(const GPUAdapter *adapter,
 
 /*
  * a module the target can't run whole: the entries it can, to compile by name,
- * and the others' bits (shaderEntryBit's, the module's entry order), refused
+ * and the others, a set in the module's entry order, refused
  * where a pipeline names them (shaderEntryRefused) while the rest run; a
  * fragment in raster order where the device can't order fragments, say.
- * UNSUPPORTED when it can run none; *outRefused 0 when it can run each one
- * (the module refused for itself)
+ * UNSUPPORTED when it can run none; *outRefused empty when it can run each
+ * one (the module refused for itself). *outRefused is made as wide as the
+ * module's entries, *outEntryCount, which must be UINT32_MAX (none yet)
  */
 static GPUResult
 uslRunnableEntries(const void          *bytecode,
@@ -3923,49 +4078,64 @@ uslRunnableEntries(const void          *bytecode,
                    const USLTargetSpec *target,
                    USReflection        *reflection,
                    bool                *reflected,
-                   const char         **outNames,
-                   uint32_t            *outCount,
-                   uint64_t            *outRefused) {
-  uint64_t runnable;
-  uint64_t all;
-  uint32_t count;
-  uint32_t i;
-  int      n;
-  char     names[256];
-  size_t   used;
+                   ShaderEntryNames    *outNames,
+                   GPUShaderEntrySet   *outRefused,
+                   uint32_t            *outEntryCount) {
+  GPUShaderEntrySet runnable;
+  GPUResult         rc;
+  uint32_t          count;
+  uint32_t          words;
+  uint32_t          i;
+  int               n;
+  char              names[256];
+  size_t            used;
 
-  *outCount   = 0u;
-  *outRefused = 0u;
+  outNames->count = 0u;
 
-  if (us_entries_support_target(bytecode, size, target, &runnable) != USLOk
-      || (!*reflected && us_reflect(bytecode, size, reflection) != USLOk))
+  if (*outEntryCount != UINT32_MAX || (!*reflected && us_reflect(bytecode, size, reflection) != USLOk))
     return GPU_ERROR_BACKEND_FAILURE;
 
   *reflected = true;
   count      = reflection->runtime.entry_point_count;
+  words      = entrySetWordsFor(count);
 
-  if (count > USL_RUNTIME_MAX_ENTRY_POINTS)
-    return GPU_ERROR_BACKEND_FAILURE;
+  if (!entrySetInitWords(outRefused, words))
+    return GPU_ERROR_OUT_OF_MEMORY;
 
-  all       = count == 64u ? UINT64_MAX : (UINT64_C(1) << count) - 1u;
-  runnable &= all;
+  *outEntryCount = count;
 
-  if (!runnable)
-    return GPU_ERROR_UNSUPPORTED;
+  if (!entrySetInitWords(&runnable, words))
+    return GPU_ERROR_OUT_OF_MEMORY;
 
-  for (i = 0u, used = 0u, names[0] = '\0'; i < count; i++) {
-    if (runnable & (UINT64_C(1) << i)) {
-      outNames[(*outCount)++] = reflection->runtime.entry_points[i].name;
-    } else if (used < sizeof(names)) {
+  rc = us_entries_support_target_words(bytecode, size, target, runnable.words ? runnable.words : &runnable.word, words)
+           != USLOk ? GPU_ERROR_BACKEND_FAILURE
+       : !shaderEntryNamesReserve(outNames, count) ? GPU_ERROR_OUT_OF_MEMORY
+       : GPU_OK;
+
+  for (i = 0u, used = 0u, names[0] = '\0'; rc == GPU_OK && i < count; i++) {
+    if (shaderEntrySetHas(&runnable, i)) {
+      outNames->items[outNames->count++] = reflection->runtime.entry_points[i].name;
+      continue;
+    }
+
+    shaderEntrySetAdd(outRefused, i);
+
+    if (used < sizeof(names)) {
       n    = snprintf(names + used, sizeof(names) - used, "%s%s", used ? ", " : "",
                       reflection->runtime.entry_points[i].name);
       used = n < 0 ? sizeof(names) : used + (size_t)n;
     }
   }
 
-  *outRefused = all & ~runnable;
+  shaderEntrySetFree(&runnable);
 
-  if (*outRefused && getenv("GPU_USL_LOG"))
+  if (rc != GPU_OK)
+    return rc;
+
+  if (!outNames->count)
+    return GPU_ERROR_UNSUPPORTED;
+
+  if (entrySetAnyWords(outRefused, words) && getenv("GPU_USL_LOG"))
     fprintf(stderr, "GPU: USL entries the target can't run, refused at their pipelines: %s\n", names);
 
   return GPU_OK;
@@ -4001,11 +4171,14 @@ createShaderLibraryFromUSLImpl(GPUDevice               *device,
   uint32_t                    moduleGroups;
   uint32_t                    tileGroup;
   char                        tileAtom[USL_CAPABILITY_ATOM_TEXT_MAX];
-  const char                 *runnable[USL_RUNTIME_MAX_ENTRY_POINTS];
-  uint64_t                    refused;
-  uint64_t                    unsupported;
-  uint32_t                    runnableCount;
+  ShaderEntryNames            runnable    = {0};
+  GPUShaderEntrySet           refused     = {0};
+  GPUShaderEntrySet           unsupported = {0};
+  uint32_t                    entryCount;
+  uint32_t                    entryWords;
   uint32_t                    entryIndex;
+  bool                        refusedAny;
+  bool                        first;
   bool                        reflected;
   bool                        targetSupported;
 
@@ -4022,8 +4195,9 @@ createShaderLibraryFromUSLImpl(GPUDevice               *device,
 
   moduleGroups    = 0u;
   tileGroup       = UINT32_MAX;
-  refused         = 0u;
-  runnableCount   = 0u;
+  entryCount      = UINT32_MAX; /* the refused set's, once made */
+  entryWords      = 1u;
+  refusedAny      = false;
   bootstrapIndex  = 0u;
   reflected       = false;
   targetSupported = true;
@@ -4070,7 +4244,8 @@ createShaderLibraryFromUSLImpl(GPUDevice               *device,
                              (size_t)bytecodeSize,
                              &target)) {
     if ((rc = uslRunnableEntries(bytecodeData, (size_t)bytecodeSize, &target, &bootstrapReflection, &reflected,
-                                 runnable, &runnableCount, &refused)) == GPU_OK && !refused)
+                                 &runnable, &refused, &entryCount)) == GPU_OK
+        && !(refusedAny = entrySetAnyWords(&refused, entryWords = entrySetWordsFor(entryCount))))
       rc = GPU_ERROR_UNSUPPORTED;
 
     if (rc != GPU_OK)
@@ -4143,7 +4318,7 @@ entries:
          bootstrapIndex++) {
       entry = &bootstrapReflection.runtime.entry_points[bootstrapIndex];
 
-      if (bootstrapIndex < 64u && (refused & (UINT64_C(1) << bootstrapIndex)))
+      if (shaderEntrySetHas(&refused, bootstrapIndex))
         continue;
 
       if (entry->stage == USL_RUNTIME_STAGE_VERTEX
@@ -4177,12 +4352,12 @@ entries:
   if (compileResult != USLOk && !tile && target.backend != USL_BACKEND_DXIL && !compileInput.entry_point_count
       && !(targetSupported = us_supports_target(bytecodeData, (size_t)bytecodeSize, &target))
       && uslRunnableEntries(bytecodeData, (size_t)bytecodeSize, &target, &bootstrapReflection, &reflected,
-                            runnable, &runnableCount, &refused) == GPU_OK
-      && refused) {
+                            &runnable, &refused, &entryCount) == GPU_OK
+      && (refusedAny = entrySetAnyWords(&refused, entryWords = entrySetWordsFor(entryCount)))) {
     us_free_compile_output(&compileOutput);
     memset(&compileOutput, 0, sizeof(compileOutput));
-    compileInput.entry_point_names = runnable;
-    compileInput.entry_point_count = runnableCount;
+    compileInput.entry_point_names = runnable.items;
+    compileInput.entry_point_count = runnable.count;
     compileResult                  = us_compile(&compileInput, &compileOutput);
     targetSupported                = true;
   }
@@ -4270,7 +4445,7 @@ entries:
 
   /* named entries' compile (dxil's bootstrap, a tile variant, the entries a
    * target can run): their targets */
-  if ((tile || (refused && target.backend != USL_BACKEND_DXIL)
+  if ((tile || (refusedAny && target.backend != USL_BACKEND_DXIL)
          ? compileOutput.reflection.entry_target_count != compileInput.entry_point_count
          : target.backend == USL_BACKEND_DXIL ? compileOutput.reflection.entry_target_count != 1u
                                               : !compileOutput.reflection.target_info_valid)) {
@@ -4283,13 +4458,45 @@ entries:
    * their code reaches the driver; dxil again only when its bootstrap is one.
    * a tile variant's entries passed at their pipeline */
   if (!tile) {
-    if (!shaderEntriesUnsupported(device, &compileOutput.reflection.runtime, refused, &unsupported)) {
+    /* the sets as wide as the module's entries, the compile's reflection holding all of them */
+    if (entryCount == UINT32_MAX) {
+      entryCount = compileOutput.reflection.runtime.entry_point_count;
+      entryWords = entrySetWordsFor(entryCount);
+
+      if (!entrySetInitWords(&refused, entryWords)) {
+        rc = GPU_ERROR_OUT_OF_MEMORY;
+        goto cleanup;
+      }
+    }
+
+    if (entryCount != compileOutput.reflection.runtime.entry_point_count) {
+      rc = GPU_ERROR_BACKEND_FAILURE;
+      goto cleanup;
+    }
+
+    /* made once, emptied for each compile */
+    if (!unsupported.words && !entrySetInitWords(&unsupported, entryWords)) {
+      rc = GPU_ERROR_OUT_OF_MEMORY;
+      goto cleanup;
+    }
+
+    if (unsupported.words)
+      memset(unsupported.words, 0, (size_t)entryWords * sizeof(uint64_t));
+
+    if (!shaderEntriesUnsupported(device, &compileOutput.reflection.runtime, &refused, &unsupported)) {
       rc = GPU_ERROR_UNSUPPORTED;
       goto cleanup;
     }
 
-    if (unsupported) {
-      refused |= unsupported;
+    if (entrySetAnyWords(&unsupported, entryWords)) {
+      if (refused.words) {
+        for (entryIndex = 0u; entryIndex < entryWords; entryIndex++)
+          refused.words[entryIndex] |= unsupported.words[entryIndex];
+      } else {
+        refused.word |= unsupported.word;
+      }
+
+      refusedAny = true;
 
       if (!reflected
           && us_reflect(bytecodeData, (size_t)bytecodeSize, &bootstrapReflection) != USLOk) {
@@ -4301,30 +4508,35 @@ entries:
 
       if (getenv("GPU_USL_LOG")) {
         fputs("GPU: USL entries the device can't run, refused at their pipelines:", stderr);
-        for (entryIndex = 0u; entryIndex < bootstrapReflection.runtime.entry_point_count; entryIndex++) {
-          if (unsupported & (UINT64_C(1) << entryIndex))
-            fprintf(stderr, "%s %s", unsupported & ((UINT64_C(1) << entryIndex) - 1u) ? "," : "",
-                    bootstrapReflection.runtime.entry_points[entryIndex].name);
+        for (entryIndex = 0u, first = true; entryIndex < bootstrapReflection.runtime.entry_point_count; entryIndex++) {
+          if (shaderEntrySetHas(&unsupported, entryIndex)) {
+            fprintf(stderr, "%s %s", first ? "" : ",", bootstrapReflection.runtime.entry_points[entryIndex].name);
+            first = false;
+          }
         }
         fputc('\n', stderr);
       }
 
-      if (target.backend != USL_BACKEND_DXIL || (unsupported & (UINT64_C(1) << bootstrapIndex))) {
-        for (entryIndex = runnableCount = 0u; entryIndex < bootstrapReflection.runtime.entry_point_count;
-             entryIndex++) {
-          if (!(refused & (UINT64_C(1) << entryIndex)))
-            runnable[runnableCount++] = bootstrapReflection.runtime.entry_points[entryIndex].name;
+      if (target.backend != USL_BACKEND_DXIL || shaderEntrySetHas(&unsupported, bootstrapIndex)) {
+        if (!shaderEntryNamesReserve(&runnable, bootstrapReflection.runtime.entry_point_count)) {
+          rc = GPU_ERROR_OUT_OF_MEMORY;
+          goto cleanup;
         }
 
-        if (!runnableCount) {
+        for (entryIndex = 0u; entryIndex < bootstrapReflection.runtime.entry_point_count; entryIndex++) {
+          if (!shaderEntrySetHas(&refused, entryIndex))
+            runnable.items[runnable.count++] = bootstrapReflection.runtime.entry_points[entryIndex].name;
+        }
+
+        if (!runnable.count) {
           rc = GPU_ERROR_UNSUPPORTED;
           goto cleanup;
         }
 
         us_free_compile_output(&compileOutput);
         memset(&compileOutput, 0, sizeof(compileOutput));
-        compileInput.entry_point_names = runnable;
-        compileInput.entry_point_count = runnableCount;
+        compileInput.entry_point_names = runnable.items;
+        compileInput.entry_point_count = runnable.count;
         targetSupported                = true;
         goto entries;
       }
@@ -4363,7 +4575,10 @@ entries:
   }
 
   if (rc == GPU_OK && outLibrary && *outLibrary) {
-    (*outLibrary)->_refused = refused;
+    /* the library keeps the refused set (a tile variant's is empty) */
+    (*outLibrary)->_refused    = refused;
+    (*outLibrary)->_entryWords = entryCount != UINT32_MAX ? entryWords : 0u;
+    refused.words              = NULL;
 
     if (!setShaderLibraryMetadata(*outLibrary,
                                   &compileOutput.reflection)) {
@@ -4391,6 +4606,9 @@ entries:
   }
 
 cleanup:
+  shaderEntrySetFree(&refused);
+  shaderEntrySetFree(&unsupported);
+  shaderEntryNamesFree(&runnable);
   us_free_reflection(&bootstrapReflection);
   us_free_compile_output(&compileOutput);
 
@@ -4416,42 +4634,49 @@ compileShaderLibraryEntry(const GPUShaderLibrary     *library,
 
 GPU_HIDE
 GPUResult
-compileShaderLibraryEntryMask(const GPUShaderLibrary *library,
-                              uint64_t                entryMask,
-                              GPUShaderSourceBlob    *outSource) {
-  const char                   *entryPoints[USL_RUNTIME_MAX_ENTRY_POINTS];
-  const ShaderEntryInfoList    *entries;
-  uint32_t                      entryPointCount;
+compileShaderLibraryEntrySet(const GPUShaderLibrary  *library,
+                             const GPUShaderEntrySet *entries,
+                             GPUShaderSourceBlob     *outSource) {
+  const char                   *inlineNames[16];
+  const char                  **names;
+  const ShaderEntryInfoList    *list;
+  GPUResult                     rc;
+  uint32_t                      count;
   uint32_t                      i;
 
-  if (!library || entryMask == 0u || !outSource) {
+  if (!library || !entries || !outSource) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
-  entries = library->_entryInfo;
+  list = library->_entryInfo;
 
-  if (!entries || entries->count == 0u
-      || entries->count > USL_RUNTIME_MAX_ENTRY_POINTS) {
+  if (!list || list->count == 0u) {
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
-  entryPointCount = 0u;
+  for (i = count = 0u; i < list->count; i++)
+    count += shaderEntrySetHas(entries, i);
 
-  for (i = 0u; i < entries->count; i++) {
-    if ((entryMask & (UINT64_C(1) << i)) != 0u) {
-      entryPoints[entryPointCount++] = entries->entries[i].name;
-    }
-  }
-
-  if (entryPointCount == 0u) {
+  if (count == 0u) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
-  return compileShaderLibraryEntries(library,
-                                     entryPoints,
-                                     entryPointCount,
-                                     NULL,
-                                     outSource);
+  if (count <= GPU_ARRAY_LEN(inlineNames))
+    names = inlineNames;
+  else if (!(names = (const char **)malloc((size_t)count * sizeof(*names))))
+    return GPU_ERROR_OUT_OF_MEMORY;
+
+  for (i = count = 0u; i < list->count; i++) {
+    if (shaderEntrySetHas(entries, i))
+      names[count++] = list->entries[i].name;
+  }
+
+  rc = compileShaderLibraryEntries(library, names, count, NULL, outSource);
+
+  if (names != inlineNames)
+    free((void *)names);
+
+  return rc;
 }
 
 GPU_HIDE
@@ -4466,33 +4691,125 @@ freeShaderSourceBlob(GPUShaderSourceBlob *source) {
 }
 
 GPU_HIDE
-uint64_t
-shaderEntryBit(const GPUShaderLibrary *library, const char *entryPoint) {
+uint32_t
+shaderEntryIndex(const GPUShaderLibrary *library, const char *entryPoint) {
   const ShaderEntryInfoList    *list;
   const ShaderEntryInfo        *entry;
-  ptrdiff_t                     index;
 
   list  = library ? library->_entryInfo : NULL;
   entry = findShaderEntry(library, entryPoint);
 
-  if (!list || !entry) {
-    return 0u;
+  return list && entry ? (uint32_t)(entry - list->entries) : UINT32_MAX;
+}
+
+GPU_HIDE
+bool
+shaderEntrySetInit(const GPUShaderLibrary *library, GPUShaderEntrySet *set) {
+  return entrySetInitWords(set, shaderEntryWords(library));
+}
+
+GPU_HIDE
+void
+shaderEntrySetFree(GPUShaderEntrySet *set) {
+  if (!set)
+    return;
+
+  free(set->words);
+  set->words = NULL;
+  set->word  = 0u;
+}
+
+GPU_HIDE
+bool
+shaderEntryPick(const GPUShaderLibrary *library, const char *entryPoint, GPUShaderEntrySet *set) {
+  uint32_t index;
+
+  if (!set || (index = shaderEntryIndex(library, entryPoint)) == UINT32_MAX || (!set->words && index >= 64u))
+    return false;
+
+  shaderEntrySetAdd(set, index);
+
+  return true;
+}
+
+GPU_HIDE
+GPUResult
+shaderEntrySetOf(const GPUShaderLibrary *library,
+                 const char *const      *names,
+                 uint32_t                count,
+                 GPUShaderEntrySet      *outSet) {
+  bool picked;
+  uint32_t i;
+
+  if (!shaderEntrySetInit(library, outSet))
+    return GPU_ERROR_OUT_OF_MEMORY;
+
+  for (i = 0u, picked = false; names && i < count; i++)
+    picked |= shaderEntryPick(library, names[i], outSet);
+
+  if (!picked) {
+    shaderEntrySetFree(outSet);
+    return GPU_ERROR_INVALID_ARGUMENT;
   }
 
-  index = entry - list->entries;
+  return GPU_OK;
+}
 
-  if (index < 0
-      || index >= (ptrdiff_t)USL_RUNTIME_MAX_ENTRY_POINTS) {
-    return 0u;
+/* a set's word, none past a one-word set's */
+static inline uint64_t
+shaderEntrySetWord(const GPUShaderEntrySet *set, uint32_t word) {
+  return set->words ? set->words[word] : word == 0u ? set->word : 0u;
+}
+
+GPU_HIDE
+bool
+shaderEntrySetAny(const GPUShaderLibrary *library, const GPUShaderEntrySet *set) {
+  uint32_t words;
+  uint32_t i;
+
+  if (!set)
+    return false;
+
+  if (!set->words)
+    return set->word != 0u;
+
+  for (i = 0u, words = shaderEntryWords(library); i < words; i++) {
+    if (set->words[i])
+      return true;
   }
 
-  return UINT64_C(1) << (uint32_t)index;
+  return false;
+}
+
+GPU_HIDE
+bool
+shaderEntrySetMeets(const GPUShaderLibrary  *library,
+                    const GPUShaderEntrySet *set,
+                    const GPUShaderEntrySet *entries) {
+  uint32_t words;
+  uint32_t i;
+
+  if (!set)
+    return false;
+
+  if (!entries)
+    return shaderEntrySetAny(library, set);
+
+  if (!set->words || !entries->words)
+    return (shaderEntrySetWord(set, 0u) & shaderEntrySetWord(entries, 0u)) != 0u;
+
+  for (i = 0u, words = shaderEntryWords(library); i < words; i++) {
+    if (set->words[i] & entries->words[i])
+      return true;
+  }
+
+  return false;
 }
 
 GPU_HIDE
 uint32_t
-shaderWGSLStaticGroups(const GPUShaderLibrary *library,
-                       uint64_t                entryMask) {
+shaderWGSLStaticGroups(const GPUShaderLibrary  *library,
+                       const GPUShaderEntrySet *entries) {
   const GPUShaderStaticSamplerInfo *samplers;
   uint32_t                          samplerCount;
   uint32_t                          groupMask;
@@ -4501,7 +4818,7 @@ shaderWGSLStaticGroups(const GPUShaderLibrary *library,
   groupMask = 0u;
 
   for (uint32_t i = 0u; samplers && i < samplerCount; i++) {
-    if ((samplers[i].entryMask & entryMask) == 0u) {
+    if (!shaderEntrySetMeets(library, &samplers[i].entries, entries)) {
       continue;
     }
 
@@ -4711,22 +5028,10 @@ GPU_HIDE
 uint32_t
 getShaderLibraryExecutionGraphEntryCount(const GPUShaderLibrary *library) {
   const ShaderEntryInfoList    *list;
-  uint32_t                      count;
-  uint32_t                      i;
 
   list = library ? library->_entryInfo : NULL;
 
-  if (!list) {
-    return 0u;
-  }
-
-  count = 0u;
-
-  for (i = 0u; i < list->count; i++) {
-    count += list->entries[i].runtimeStage == USL_RUNTIME_STAGE_NODE;
-  }
-
-  return count;
+  return list ? list->nodeCount : 0u;
 }
 
 GPU_HIDE
@@ -4742,27 +5047,11 @@ getShaderLibraryExecutionGraphEntryAt(const GPUShaderLibrary           *library,
 
   list = library ? library->_entryInfo : NULL;
 
-  if (!list || !outEntry) {
+  if (!list || !outEntry || index >= list->nodeCount) {
     return 0;
   }
 
-  for (uint32_t i = 0u; i < list->count; i++) {
-    const ShaderEntryInfo    *entry;
-
-    entry = &list->entries[i];
-
-    if (entry->runtimeStage != USL_RUNTIME_STAGE_NODE) {
-      continue;
-    }
-
-    if (index == 0u) {
-      return executionGraphEntryInfo(entry, outEntry);
-    }
-
-    index--;
-  }
-
-  return 0;
+  return executionGraphEntryInfo(&list->entries[list->nodes[index]], outEntry);
 }
 
 GPU_HIDE
@@ -5048,7 +5337,7 @@ getShaderResourceStateWord(const GPUShaderLibrary            *library,
 
   for (i = 0u; i < list->count; i++) {
     if (list->entries[i].groupIndex == resource->groupIndex && list->entries[i].binding == resource->binding
-        && list->entries[i].bindingType == GPU_BINDING_SAMPLER && list->entries[i].samplerStates) {
+        && list->entries[i].bindingType == GPU_BINDING_SAMPLER && list->entries[i].stateCount) {
       *outWord = list->entries[i].stateWord;
       return true;
     }
@@ -5061,7 +5350,7 @@ GPU_HIDE
 bool
 getShaderResourceSamplerState(const GPUShaderLibrary            *library,
                               const GPUShaderResourceReflection *resource,
-                              uint64_t                           entryMask) {
+                              const GPUShaderEntrySet           *entries) {
   const ShaderResourceBindingInfoList *list;
   uint32_t                             i;
 
@@ -5071,7 +5360,7 @@ getShaderResourceSamplerState(const GPUShaderLibrary            *library,
   for (i = 0u; i < list->count; i++) {
     if (list->entries[i].groupIndex == resource->groupIndex && list->entries[i].binding == resource->binding
         && list->entries[i].bindingType == GPU_BINDING_SAMPLER)
-      return (list->entries[i].samplerStates & entryMask) != 0u;
+      return list->entries[i].stateCount && shaderEntrySetMeets(library, &list->entries[i].samplerStates, entries);
   }
 
   return false;
@@ -5393,6 +5682,7 @@ GPUDestroyShaderLibrary(GPUShaderLibrary *library) {
   shaderLibraryReleaseLayout(library);
   clearShaderUSLSource(library);
   clearShaderMetadata(library);
+  shaderEntrySetFree(&library->_refused);
 
   if (!(api = library->_api)) {
     free(library);

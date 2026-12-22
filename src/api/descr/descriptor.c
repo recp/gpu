@@ -2864,7 +2864,7 @@ pipelineLayoutMatchesShaderResources(GPUPipelineLayout         *pipelineLayout,
                                      const GPUShaderLibrary    *library,
                                      const GPUShaderReflection *reflection,
                                      GPUShaderStageFlags        stages,
-                                     uint64_t                   entryMask,
+                                     const GPUShaderEntrySet   *entries, /* NULL: every entry */
                                      uint32_t                  *outRequiredGroupMask) {
   uint32_t                           samplerOrdinals[GPU_ENCODER_MAX_BIND_GROUPS] = {0};
   GPUPipelineLayoutPriv             *pipelinePriv;
@@ -2952,7 +2952,7 @@ pipelineLayoutMatchesShaderResources(GPUPipelineLayout         *pipelineLayout,
 
     /* a sampler whose state these entries read: marked so, its words where the shaders read them, its group's states
        bound where they read them */
-    if (getShaderResourceSamplerState(library, resource, entryMask)) {
+    if (getShaderResourceSamplerState(library, resource, entries)) {
       uint32_t states = resourceLayout->count - 1u;
       uint32_t word;
 
@@ -2998,7 +2998,7 @@ pipelineLayoutMatchesShaderResources(GPUPipelineLayout         *pipelineLayout,
     logicalBinding += samplerOrdinals[groupIndex]++;
 
     if ((sampler->visibility & stages) == 0u
-        || (sampler->entryMask & entryMask) == 0u) {
+        || !shaderEntrySetMeets(library, &sampler->entries, entries)) {
       continue;
     }
 
@@ -4002,7 +4002,7 @@ pipelineLayoutMatchesShaderEntries(GPUPipelineLayout      *pipelineLayout,
                                    uint32_t               *outRequiredGroupMask) {
   GPUPipelineLayoutPriv     *pipelinePriv;
   const GPUShaderReflection *reflection;
-  uint64_t                   entryMask;
+  GPUShaderEntrySet          entry;
   uint32_t                   combinedGroupMask;
   int                        ok;
   uint32_t                   i;
@@ -4062,18 +4062,19 @@ pipelineLayoutMatchesShaderEntries(GPUPipelineLayout      *pipelineLayout,
         return 0;
       }
 
-      entryMask = shaderEntryBit(library, entryPoints[entryIndex]);
-
-      if (entryMask == 0u) {
+      /* the entry alone */
+      if (!shaderEntrySetInit(library, &entry)) {
         return 0;
       }
 
-      ok = pipelineLayoutMatchesShaderResources(pipelineLayout,
-                                                library,
-                                                &entryReflection,
-                                                entryStage,
-                                                entryMask,
-                                                &entryGroupMask);
+      ok = shaderEntryPick(library, entryPoints[entryIndex], &entry)
+           && pipelineLayoutMatchesShaderResources(pipelineLayout,
+                                                   library,
+                                                   &entryReflection,
+                                                   entryStage,
+                                                   &entry,
+                                                   &entryGroupMask);
+      shaderEntrySetFree(&entry);
 
       if (!ok) {
         return 0;
@@ -4098,7 +4099,7 @@ pipelineLayoutMatchesShaderEntries(GPUPipelineLayout      *pipelineLayout,
                                             library,
                                             reflection,
                                             fallbackStages,
-                                            UINT64_MAX,
+                                            NULL,
                                             &combinedGroupMask);
 
   if (ok && outRequiredGroupMask) {

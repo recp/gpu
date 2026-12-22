@@ -25,6 +25,28 @@ enum {
   GPUShaderEntryExecutionTileBit = 1u << 0
 };
 
+/* a set of a library's entries: entry i at bit i % 64 of word i / 64, as us_entries_support_target_words answers.
+ * a library of at most 64 entries keeps a set in one word in place, with no allocation; a larger one in
+ * shaderEntryWords' words, the library's for its own sets, the caller's for one it makes (shaderEntrySetInit) */
+typedef struct GPUShaderEntrySet {
+  uint64_t *words; /* NULL: the set is `word` */
+  uint64_t  word;
+} GPUShaderEntrySet;
+
+/* entry below the library's count; a one-word set holds none past 64 */
+static inline bool
+shaderEntrySetHas(const GPUShaderEntrySet *set, uint32_t entry) {
+  return set->words ? (set->words[entry / 64u] >> (entry % 64u)) & 1u : entry < 64u && ((set->word >> entry) & 1u);
+}
+
+static inline void
+shaderEntrySetAdd(GPUShaderEntrySet *set, uint32_t entry) {
+  if (set->words)
+    set->words[entry / 64u] |= UINT64_C(1) << (entry % 64u);
+  else if (entry < 64u)
+    set->word |= UINT64_C(1) << entry;
+}
+
 typedef struct GPUStaticSamplerDesc {
   uint32_t logicalIndex;
   uint32_t minFilter;
@@ -38,7 +60,7 @@ typedef struct GPUStaticSamplerDesc {
 } GPUStaticSamplerDesc;
 
 typedef struct GPUShaderStaticSamplerInfo {
-  uint64_t             entryMask;
+  GPUShaderEntrySet    entries; /* the entries that use it */
   GPUStaticSamplerDesc desc;
   GPUShaderStageFlags  visibility;
   uint32_t             hlslIndex;
@@ -137,9 +159,10 @@ struct GPUShaderLibrary {
   uint64_t                        _payloadHash; /* USL's, as GPU_USL_LOG printed it; 0 unknown */
   uint64_t                        _payloadSize; /* the backend code it was made from */
   uint64_t                        _uid;         /* the pipeline cache's key (api/uid_internal.h) */
-  uint64_t                        _refused;     /* entries the target or device can't run, as shaderEntryBit's bits */
+  GPUShaderEntrySet               _refused;     /* entries the target or device can't run (shaderEntryRefused) */
   void                           *_shaderLayout; /* GPUCreateShaderLayout's, shared (descr/descriptor.c) */
   struct GPUShaderLibrary        *_plain;        /* texel reads: the module with buffer reads, for a layout without views */
+  uint32_t                        _entryWords;  /* a set's words (shaderEntryWords); 0: one */
   uint32_t                        _constantCount;
   bool                            _constantIdsDense;
   bool                            _payloadBinary;
@@ -348,14 +371,14 @@ getShaderResourceBackendBinding(const GPUShaderLibrary            *library,
                                 const GPUShaderResourceReflection *resource,
                                 uint32_t                          *outBinding);
 
-/* a sampler resource whose state one of the entries in 'entryMask' reads (bit
-   i: the library's entry i): the bind group binds its group's states at
-   backend binding USL_SAMPLER_STATE_BINDING_BASE (descr/descriptor.c) */
+/* a sampler resource whose state one of the entries in 'entries' reads (NULL:
+   any): the bind group binds its group's states at backend binding
+   USL_SAMPLER_STATE_BINDING_BASE (descr/descriptor.c) */
 GPU_HIDE
 bool
 getShaderResourceSamplerState(const GPUShaderLibrary            *library,
                               const GPUShaderResourceReflection *resource,
-                              uint64_t                           entryMask);
+                              const GPUShaderEntrySet           *entries);
 
 /* such a sampler's (its first element's) word in its group's states, where
    the shaders read it; false if it has none */
@@ -370,21 +393,67 @@ const GPUShaderStaticSamplerInfo*
 getShaderLibraryStaticSamplers(const GPUShaderLibrary *library,
                                uint32_t               *outCount);
 
+/* the words of the library's entry sets */
+static inline uint32_t
+shaderEntryWords(const GPUShaderLibrary *library) {
+  return library && library->_entryWords ? library->_entryWords : 1u;
+}
+
+/* the named entry's place in the library's entries, found by its name's hash; UINT32_MAX for none */
 GPU_HIDE
-uint64_t
-shaderEntryBit(const GPUShaderLibrary *library, const char *entryPoint);
+uint32_t
+shaderEntryIndex(const GPUShaderLibrary *library, const char *entryPoint);
+
+/* an empty set as wide as the library's (words of its own past 64 entries); false out of memory. free it with
+ * shaderEntrySetFree */
+GPU_HIDE
+bool
+shaderEntrySetInit(const GPUShaderLibrary *library, GPUShaderEntrySet *set);
+
+GPU_HIDE
+void
+shaderEntrySetFree(GPUShaderEntrySet *set);
+
+/* the named entry added to the set; false when the library has no such entry */
+GPU_HIDE
+bool
+shaderEntryPick(const GPUShaderLibrary *library, const char *entryPoint, GPUShaderEntrySet *set);
+
+/* whether the set holds an entry */
+GPU_HIDE
+bool
+shaderEntrySetAny(const GPUShaderLibrary *library, const GPUShaderEntrySet *set);
+
+/* the set of a pipeline's entries by name (shaderEntrySetInit's), NULL names and others the library hasn't
+ * skipped; INVALID_ARGUMENT when none is the library's, the set freed */
+GPU_HIDE
+GPUResult
+shaderEntrySetOf(const GPUShaderLibrary *library,
+                 const char *const      *names,
+                 uint32_t                count,
+                 GPUShaderEntrySet      *outSet);
+
+/* whether the sets share an entry; `entries` NULL is every entry: whether `set` holds one */
+GPU_HIDE
+bool
+shaderEntrySetMeets(const GPUShaderLibrary  *library,
+                    const GPUShaderEntrySet *set,
+                    const GPUShaderEntrySet *entries);
 
 /* an entry the library's target can't run (a fragment in raster order where the device can't order fragments):
  * the library holds the others, and a pipeline naming it is refused, GPU_ERROR_UNSUPPORTED */
 static inline bool
 shaderEntryRefused(const GPUShaderLibrary *library, const char *entryPoint) {
-  return library && library->_refused && entryPoint && (library->_refused & shaderEntryBit(library, entryPoint));
+  uint32_t index;
+
+  return library && entryPoint && shaderEntrySetAny(library, &library->_refused)
+         && (index = shaderEntryIndex(library, entryPoint)) != UINT32_MAX && shaderEntrySetHas(&library->_refused, index);
 }
 
 GPU_HIDE
 uint32_t
-shaderWGSLStaticGroups(const GPUShaderLibrary *library,
-                       uint64_t                entryMask);
+shaderWGSLStaticGroups(const GPUShaderLibrary  *library,
+                       const GPUShaderEntrySet *entries);
 
 GPU_HIDE
 GPUResult
@@ -395,9 +464,9 @@ compileShaderLibraryEntry(const GPUShaderLibrary     *library,
 
 GPU_HIDE
 GPUResult
-compileShaderLibraryEntryMask(const GPUShaderLibrary *library,
-                              uint64_t                entryMask,
-                              GPUShaderSourceBlob    *outSource);
+compileShaderLibraryEntrySet(const GPUShaderLibrary  *library,
+                             const GPUShaderEntrySet *entries,
+                             GPUShaderSourceBlob     *outSource);
 
 GPU_HIDE
 void

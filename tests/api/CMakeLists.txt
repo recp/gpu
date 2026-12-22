@@ -1054,6 +1054,77 @@ if(GPU_BUILD_DX12 AND WIN32)
     SKIP_RETURN_CODE 77 LABELS "library;dx12" TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 
+# a library past 64 entries: each entry's pipeline, its own static sampler and
+# its refusal past the first word of an entry set (src/api/library.c,
+# GPUShaderEntrySet); a library past the old table sizes, each pipeline made
+
+set(GPU_USL_FIXTURE_TARGET_CAPS imageblock,tile_shader)
+gpu_add_usl_fixtures(GPU_LIBRARY_ENTRIES_FIXTURE metal api-library-entries
+  "${CMAKE_CURRENT_SOURCE_DIR}/library_entries.usl")
+unset(GPU_USL_FIXTURE_TARGET_CAPS)
+
+# and one whose tables pass what a fixed table held: 130 kernels of a buffer, a
+# texture, a builtin and two static samplers each make 260 resources, 130
+# builtins, 260 static samplers and 260 sampled pairs
+set(gpu_library_tables_source "")
+foreach(i RANGE 129)
+  string(APPEND gpu_library_tables_source
+    "kern(64, 1, 1) tab_${i}(out: &mut [float] #buffer(0) #group(0), image: texture2d<float> #texture(0) #group(1), "
+    "gid: uint #global_id) {\n"
+    "  let a = image.sample(sampler(.nearest, .nearest, .nearest, .clampToEdge), float2(0.5), level(0.0))\n"
+    "  let b = image.sample(sampler(.linear, .linear, .nearest, .repeat), float2(0.25), level(0.0))\n"
+    "  out[gid as usize] = floor(a.x + b.x) + float(gid * 3u + ${i}u)\n"
+    "}\n")
+endforeach()
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/library_tables.usl" CONTENT "${gpu_library_tables_source}" @ONLY)
+gpu_add_usl_fixtures(GPU_LIBRARY_TABLES_FIXTURE metal api-library-entries
+  "${CMAKE_CURRENT_BINARY_DIR}/library_tables.usl")
+
+add_executable(gpu-library-entries-test library_entries.c runner.c ${GPU_LIBRARY_ENTRIES_FIXTURE}
+  ${GPU_LIBRARY_TABLES_FIXTURE})
+
+set_target_properties(gpu-library-entries-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-library-entries-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-library-entries-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-library-entries-test PRIVATE gpu)
+
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  foreach(mode classic metal4)
+    add_test(NAME library-entries-metal-${mode} COMMAND gpu-library-entries-test metal ${GPU_LIBRARY_ENTRIES_FIXTURE}
+      ${GPU_LIBRARY_TABLES_FIXTURE})
+    set_tests_properties(library-entries-metal-${mode} PROPERTIES
+      ENVIRONMENT "GPU_METAL_MODE=${mode};MTL_DEBUG_LAYER=1"
+      SKIP_RETURN_CODE 77 LABELS "library;metal" TIMEOUT 60 RUN_SERIAL TRUE)
+  endforeach()
+endif()
+
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  add_test(NAME library-entries-vulkan COMMAND gpu-library-entries-test vulkan ${GPU_LIBRARY_ENTRIES_FIXTURE}
+    ${GPU_LIBRARY_TABLES_FIXTURE})
+  set_tests_properties(library-entries-vulkan PROPERTIES
+    ENVIRONMENT "${gpu_tile_kernels_env}"
+    SKIP_RETURN_CODE 77 LABELS "library;vulkan" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  add_test(NAME library-entries-webgpu COMMAND gpu-library-entries-test webgpu ${GPU_LIBRARY_ENTRIES_FIXTURE}
+    ${GPU_LIBRARY_TABLES_FIXTURE})
+  set_tests_properties(library-entries-webgpu PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "library;webgpu" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+
+if(GPU_BUILD_DX12 AND WIN32)
+  add_test(NAME library-entries-dx12 COMMAND gpu-library-entries-test dx12 ${GPU_LIBRARY_ENTRIES_FIXTURE}
+    ${GPU_LIBRARY_TABLES_FIXTURE})
+  set_tests_properties(library-entries-dx12 PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "library;dx12" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+
 # entries that want two layouts at one slot: refused by name
 # (src/api/library.c, shaderLayoutsDiffer)
 

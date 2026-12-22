@@ -228,9 +228,8 @@ webgpu_createPipeline(GPUDevice                         *device,
   const GPUVertexBufferLayout *vertexSource;
   WGPUVertexAttribute         *attribute;
   const GPUDepthStencilState  *depthSource;
-  uint64_t                     entryMask;
-  uint64_t                     fragmentEntryMask;
-  uint64_t                     vertexEntryMask;
+  GPUShaderEntrySet            entries;
+  bool                         picked;
   uint32_t                     attributeCount;
   uint32_t                     attributeCursor;
   uint32_t                     automaticGroupMask;
@@ -335,13 +334,14 @@ webgpu_createPipeline(GPUDevice                         *device,
   automaticGroupMask = 0u;
 
   if (shaderLibraryHasEntryResourceInfo(info->library)) {
-    vertexEntryMask    = shaderEntryBit(info->library, info->vertexEntry);
-    fragmentEntryMask  = shaderEntryBit(info->library, info->fragmentEntry);
-    entryMask          = vertexEntryMask | fragmentEntryMask;
-    automaticGroupMask = shaderWGSLStaticGroups(info->library, entryMask);
+    /* both stages the library's */
+    picked = shaderEntrySetInit(info->library, &entries)
+             && shaderEntryPick(info->library, info->vertexEntry, &entries)
+             && shaderEntryPick(info->library, info->fragmentEntry, &entries);
+    automaticGroupMask = picked ? shaderWGSLStaticGroups(info->library, &entries) : UINT32_MAX;
+    shaderEntrySetFree(&entries);
 
-    if (vertexEntryMask == 0u || fragmentEntryMask == 0u
-        || automaticGroupMask == UINT32_MAX) {
+    if (automaticGroupMask == UINT32_MAX) {
       free(state);
       free(vertexBuffers);
       free(vertexAttributes);

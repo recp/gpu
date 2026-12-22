@@ -238,59 +238,21 @@ retainExecutionGraph(GPUExecutionGraphEXT *graph) {
 #endif
 }
 
-GPU_EXPORT
-GPUResult
-GPUCreateExecutionGraphEXT(GPUDevice                            *device,
-                           const GPUExecutionGraphCreateInfoEXT *info,
-                           GPUExecutionGraphEXT                **outGraph) {
-  GPUExecutionGraphCreateInfoEXT withCache;
+/* the graph of info's nodes, named in entryPoints as they are filled */
+static GPUResult
+createExecutionGraph(GPUDevice                            *device,
+                     const GPUExecutionGraphCreateInfoEXT *info,
+                     const char                          **entryPoints,
+                     uint32_t                              entryCount,
+                     GPUExecutionGraphEXT                **outGraph) {
   GPUPipelineCacheKey   cacheKey;
-  const char           *entryPoints[USL_RUNTIME_MAX_ENTRY_POINTS];
   GPUExecutionGraphEXT *graph;
   GPUExecutionGraphEXT *cachedGraph;
   GPUApi               *api;
-  uint32_t              entryCount;
   uint32_t              i;
   GPUResult             result;
 
-  /* the device's default cache when the info names none */
-  if (device && info && !info->cache && device->_defaultPipelineCache) {
-    withCache       = *info;
-    withCache.cache = device->_defaultPipelineCache;
-    info            = &withCache;
-  }
-
-  if (!outGraph) {
-    return GPU_ERROR_INVALID_ARGUMENT;
-  }
-
-  *outGraph = NULL;
   memset(&cacheKey, 0, sizeof(cacheKey));
-
-  if (!device || !info || !info->library || !info->layout
-      || (info->graphName && info->graphName[0] == '\0')
-      || !graphChainValid(&info->chain,
-                          GPU_STRUCTURE_TYPE_EXECUTION_GRAPH_CREATE_INFO_EXT,
-                          sizeof(*info))
-      || info->library->_device != device
-      || info->layout->_device != device
-      || (info->cache && info->cache->device != device)) {
-    return GPU_ERROR_INVALID_ARGUMENT;
-  }
-
-  if (info->chain.pNext) {
-    return GPU_ERROR_UNSUPPORTED;
-  }
-
-  if (!GPUIsFeatureEnabled(device, GPU_FEATURE_EXECUTION_GRAPH)) {
-    return GPU_ERROR_UNSUPPORTED;
-  }
-
-  entryCount = getShaderLibraryExecutionGraphEntryCount(info->library);
-
-  if (entryCount == 0u || entryCount > GPU_ARRAY_LEN(entryPoints)) {
-    return GPU_ERROR_INVALID_ARGUMENT;
-  }
 
   for (i = 0u; i < entryCount; i++) {
     GPUShaderExecutionGraphEntryInfo entry;
@@ -375,6 +337,69 @@ GPUCreateExecutionGraphEXT(GPUDevice                            *device,
   *outGraph = graph;
 
   return GPU_OK;
+}
+
+GPU_EXPORT
+GPUResult
+GPUCreateExecutionGraphEXT(GPUDevice                            *device,
+                           const GPUExecutionGraphCreateInfoEXT *info,
+                           GPUExecutionGraphEXT                **outGraph) {
+  GPUExecutionGraphCreateInfoEXT withCache;
+  const char           *localEntries[16];
+  const char          **entryPoints;
+  uint32_t              entryCount;
+  GPUResult             result;
+
+  /* the device's default cache when the info names none */
+  if (device && info && !info->cache && device->_defaultPipelineCache) {
+    withCache       = *info;
+    withCache.cache = device->_defaultPipelineCache;
+    info            = &withCache;
+  }
+
+  if (!outGraph) {
+    return GPU_ERROR_INVALID_ARGUMENT;
+  }
+
+  *outGraph = NULL;
+
+  if (!device || !info || !info->library || !info->layout
+      || (info->graphName && info->graphName[0] == '\0')
+      || !graphChainValid(&info->chain,
+                          GPU_STRUCTURE_TYPE_EXECUTION_GRAPH_CREATE_INFO_EXT,
+                          sizeof(*info))
+      || info->library->_device != device
+      || info->layout->_device != device
+      || (info->cache && info->cache->device != device)) {
+    return GPU_ERROR_INVALID_ARGUMENT;
+  }
+
+  if (info->chain.pNext) {
+    return GPU_ERROR_UNSUPPORTED;
+  }
+
+  if (!GPUIsFeatureEnabled(device, GPU_FEATURE_EXECUTION_GRAPH)) {
+    return GPU_ERROR_UNSUPPORTED;
+  }
+
+  entryCount = getShaderLibraryExecutionGraphEntryCount(info->library);
+
+  if (entryCount == 0u) {
+    return GPU_ERROR_INVALID_ARGUMENT;
+  }
+
+  /* the nodes' names: a few in place, more on the heap */
+  if (entryCount <= GPU_ARRAY_LEN(localEntries))
+    entryPoints = localEntries;
+  else if (!(entryPoints = (const char **)malloc((size_t)entryCount * sizeof(*entryPoints))))
+    return GPU_ERROR_OUT_OF_MEMORY;
+
+  result = createExecutionGraph(device, info, entryPoints, entryCount, outGraph);
+
+  if (entryPoints != localEntries)
+    free((void *)entryPoints);
+
+  return result;
 }
 
 GPU_EXPORT

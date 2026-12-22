@@ -113,7 +113,7 @@ webgpu_createComputePipeline(GPUDevice                          *device,
   GPUComputePipelineWebGPUAsync             *async;
   GPUInstanceWebGPU                         *instance;
 #endif
-  uint64_t                      entryMask;
+  GPUShaderEntrySet             entries;
   uint32_t                      automaticGroupMask;
   GPUResult                     result;
 
@@ -132,10 +132,12 @@ webgpu_createComputePipeline(GPUDevice                          *device,
   automaticGroupMask = 0u;
 
   if (shaderLibraryHasEntryResourceInfo(info->library)) {
-    entryMask          = shaderEntryBit(info->library, info->entryPoint);
-    automaticGroupMask = shaderWGSLStaticGroups(info->library, entryMask);
+    automaticGroupMask = shaderEntrySetOf(info->library, &info->entryPoint, 1u, &entries) == GPU_OK
+                           ? shaderWGSLStaticGroups(info->library, &entries)
+                           : UINT32_MAX;
+    shaderEntrySetFree(&entries);
 
-    if (entryMask == 0u || automaticGroupMask == UINT32_MAX) {
+    if (automaticGroupMask == UINT32_MAX) {
       free(state);
       return GPU_ERROR_INVALID_ARGUMENT;
     }

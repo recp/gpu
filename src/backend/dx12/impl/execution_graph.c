@@ -100,10 +100,12 @@ dx12_destroyExecutionGraphState(ExecutionGraphDX12    *native) {
   free(native);
 }
 
+/* the graph of the library's nodes, `entries` */
 static GPUResult
-dx12_createExecutionGraph(GPUDevice                            *device,
-                          const GPUExecutionGraphCreateInfoEXT *info,
-                          GPUExecutionGraphEXT                 *graph) {
+dx12_createExecutionGraphOf(GPUDevice                            *device,
+                            const GPUExecutionGraphCreateInfoEXT *info,
+                            GPUExecutionGraphEXT                 *graph,
+                            const GPUShaderEntrySet              *entries) {
   D3D12_STATE_SUBOBJECT                subobjects[3] = {0};
   D3D12_DXIL_LIBRARY_DESC              libraryDesc = {0};
   D3D12_SHADER_BYTECODE                bytecode = {0};
@@ -112,14 +114,11 @@ dx12_createExecutionGraph(GPUDevice                            *device,
   D3D12_STATE_OBJECT_DESC              stateDesc = {0};
   D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS requirements = {0};
   DX12ShaderCode                       libraryCode = {0};
-  GPUShaderExecutionGraphEntryInfo     entry;
   wchar_t                              graphName[256];
   uint64_t                             rootKey[2];
   GPUDeviceDX12                       *deviceDX12;
   GPUShaderLibraryDX12                *library;
   ExecutionGraphDX12                  *native;
-  uint64_t                             entryMask;
-  uint32_t                             entryCount;
   HRESULT                              result;
   uint32_t                             alignment;
 
@@ -132,25 +131,13 @@ dx12_createExecutionGraph(GPUDevice                            *device,
     return GPU_ERROR_UNSUPPORTED;
   }
 
-  entryMask  = 0u;
-  entryCount = getShaderLibraryExecutionGraphEntryCount(info->library);
-
-  for (uint32_t i = 0u; i < entryCount; i++) {
-    if (!getShaderLibraryExecutionGraphEntryAt(info->library, i, &entry)) {
-      entryMask = 0u;
-      break;
-    }
-
-    entryMask |= shaderEntryBit(info->library, entry.entryPoint);
-  }
-
-  if (entryMask == 0u) {
+  if (!shaderEntrySetAny(info->library, entries)) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
   if (!dx12_compileExecutionGraphLibrary(deviceDX12,
                                          info->library,
-                                         entryMask,
+                                         entries,
                                          &libraryCode)) {
     return GPU_ERROR_UNSUPPORTED;
   }
@@ -163,7 +150,7 @@ dx12_createExecutionGraph(GPUDevice                            *device,
   if (dx12_createShaderRootSignature(device,
                                      info->layout,
                                      info->library,
-                                     entryMask,
+                                     entries,
                                      &native->rootSignature,
                                      rootKey) != GPU_OK) {
     dx12_destroyExecutionGraphState(native);
@@ -258,6 +245,39 @@ dx12_createExecutionGraph(GPUDevice                            *device,
   graph->_priv                                   = native;
 
   return GPU_OK;
+}
+
+static GPUResult
+dx12_createExecutionGraph(GPUDevice                            *device,
+                          const GPUExecutionGraphCreateInfoEXT *info,
+                          GPUExecutionGraphEXT                 *graph) {
+  GPUShaderExecutionGraphEntryInfo entry;
+  GPUShaderEntrySet                entries = {0};
+  GPUResult                        result;
+  uint32_t                         entryCount;
+
+  /* every node, or none when one can't be read */
+  if (info && info->library) {
+    if (!shaderEntrySetInit(info->library, &entries)) {
+      return GPU_ERROR_OUT_OF_MEMORY;
+    }
+
+    entryCount = getShaderLibraryExecutionGraphEntryCount(info->library);
+
+    for (uint32_t i = 0u; i < entryCount; i++) {
+      if (!getShaderLibraryExecutionGraphEntryAt(info->library, i, &entry)) {
+        shaderEntrySetFree(&entries);
+        break;
+      }
+
+      shaderEntryPick(info->library, entry.entryPoint, &entries);
+    }
+  }
+
+  result = dx12_createExecutionGraphOf(device, info, graph, &entries);
+  shaderEntrySetFree(&entries);
+
+  return result;
 }
 
 static void

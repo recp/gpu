@@ -1,0 +1,329 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* a library of more entries than one 64-bit word has bits: 70 kernels, then a
+ * kernel with a sampler of its own, a tile kernel and a vertex and fragment,
+ * all past the 64th. each kernel's pipeline is made and some run; the tile
+ * kernel's is refused where tile shaders aren't enabled, and the sampled
+ * kernel's sampler is its alone (src/api/library.c, GPUShaderEntrySet) */
+
+struct ManyBlock {
+  value: float4 #raster_order(0)
+}
+
+kern(64, 1, 1) many_00(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 0u)
+}
+
+kern(64, 1, 1) many_01(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 1u)
+}
+
+kern(64, 1, 1) many_02(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 2u)
+}
+
+kern(64, 1, 1) many_03(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 3u)
+}
+
+kern(64, 1, 1) many_04(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 4u)
+}
+
+kern(64, 1, 1) many_05(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 5u)
+}
+
+kern(64, 1, 1) many_06(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 6u)
+}
+
+kern(64, 1, 1) many_07(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 7u)
+}
+
+kern(64, 1, 1) many_08(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 8u)
+}
+
+kern(64, 1, 1) many_09(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 9u)
+}
+
+kern(64, 1, 1) many_10(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 10u)
+}
+
+kern(64, 1, 1) many_11(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 11u)
+}
+
+kern(64, 1, 1) many_12(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 12u)
+}
+
+kern(64, 1, 1) many_13(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 13u)
+}
+
+kern(64, 1, 1) many_14(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 14u)
+}
+
+kern(64, 1, 1) many_15(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 15u)
+}
+
+kern(64, 1, 1) many_16(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 16u)
+}
+
+kern(64, 1, 1) many_17(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 17u)
+}
+
+kern(64, 1, 1) many_18(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 18u)
+}
+
+kern(64, 1, 1) many_19(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 19u)
+}
+
+kern(64, 1, 1) many_20(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 20u)
+}
+
+kern(64, 1, 1) many_21(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 21u)
+}
+
+kern(64, 1, 1) many_22(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 22u)
+}
+
+kern(64, 1, 1) many_23(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 23u)
+}
+
+kern(64, 1, 1) many_24(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 24u)
+}
+
+kern(64, 1, 1) many_25(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 25u)
+}
+
+kern(64, 1, 1) many_26(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 26u)
+}
+
+kern(64, 1, 1) many_27(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 27u)
+}
+
+kern(64, 1, 1) many_28(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 28u)
+}
+
+kern(64, 1, 1) many_29(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 29u)
+}
+
+kern(64, 1, 1) many_30(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 30u)
+}
+
+kern(64, 1, 1) many_31(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 31u)
+}
+
+kern(64, 1, 1) many_32(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 32u)
+}
+
+kern(64, 1, 1) many_33(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 33u)
+}
+
+kern(64, 1, 1) many_34(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 34u)
+}
+
+kern(64, 1, 1) many_35(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 35u)
+}
+
+kern(64, 1, 1) many_36(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 36u)
+}
+
+kern(64, 1, 1) many_37(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 37u)
+}
+
+kern(64, 1, 1) many_38(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 38u)
+}
+
+kern(64, 1, 1) many_39(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 39u)
+}
+
+kern(64, 1, 1) many_40(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 40u)
+}
+
+kern(64, 1, 1) many_41(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 41u)
+}
+
+kern(64, 1, 1) many_42(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 42u)
+}
+
+kern(64, 1, 1) many_43(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 43u)
+}
+
+kern(64, 1, 1) many_44(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 44u)
+}
+
+kern(64, 1, 1) many_45(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 45u)
+}
+
+kern(64, 1, 1) many_46(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 46u)
+}
+
+kern(64, 1, 1) many_47(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 47u)
+}
+
+kern(64, 1, 1) many_48(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 48u)
+}
+
+kern(64, 1, 1) many_49(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 49u)
+}
+
+kern(64, 1, 1) many_50(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 50u)
+}
+
+kern(64, 1, 1) many_51(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 51u)
+}
+
+kern(64, 1, 1) many_52(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 52u)
+}
+
+kern(64, 1, 1) many_53(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 53u)
+}
+
+kern(64, 1, 1) many_54(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 54u)
+}
+
+kern(64, 1, 1) many_55(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 55u)
+}
+
+kern(64, 1, 1) many_56(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 56u)
+}
+
+kern(64, 1, 1) many_57(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 57u)
+}
+
+kern(64, 1, 1) many_58(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 58u)
+}
+
+kern(64, 1, 1) many_59(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 59u)
+}
+
+kern(64, 1, 1) many_60(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 60u)
+}
+
+kern(64, 1, 1) many_61(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 61u)
+}
+
+kern(64, 1, 1) many_62(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 62u)
+}
+
+kern(64, 1, 1) many_63(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 63u)
+}
+
+kern(64, 1, 1) many_64(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 64u)
+}
+
+kern(64, 1, 1) many_65(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 65u)
+}
+
+kern(64, 1, 1) many_66(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 66u)
+}
+
+kern(64, 1, 1) many_67(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 67u)
+}
+
+kern(64, 1, 1) many_68(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 68u)
+}
+
+kern(64, 1, 1) many_69(out: &mut [float] #buffer(0) #group(0), gid: uint #global_id) {
+  out[gid as usize] = float(gid * 3u + 69u)
+}
+
+/* entry 70: a texel through a sampler of its own, on every lane */
+kern(64, 1, 1) many_sampled(out: &mut [float] #buffer(0) #group(0),
+                            image: texture2d<float> #texture(0) #group(1),
+                            gid: uint #global_id) {
+  let nearest = sampler(.nearest, .nearest, .nearest, .clampToEdge)
+  let texel   = image.sample(nearest, float2(0.5), level(0.0))
+  out[gid as usize] = texel.x * 255.0 + float(gid)
+}
+
+/* entry 71 */
+@tile
+kern many_tile(block: imageblock<ManyBlock>, local: uint3 #local_id) {
+  let value = block.read(ushort2(local.x, local.y))
+}
+
+/* entries 72 and 73 */
+vert many_vs(id: uint #vertex_id) -> float4 {
+  return float4(float(id & 1u), float(id >> 1u), 0.0, 1.0)
+}
+
+frag many_fs() -> float4 {
+  return float4(1.0)
+}

@@ -72,7 +72,8 @@ dx12_createComputePipeline(GPUDevice                          *device,
   GPUComputePipelineState          *state;
   GPUComputePipelineDX12           *native;
   ID3D12RootSignature              *rootSignature;
-  uint64_t                          entryMask;
+  GPUShaderEntrySet                 entries;
+  GPUResult                         rootResult;
   HRESULT                           result;
 
   deviceDX12  = device ? device->_priv : NULL;
@@ -92,14 +93,22 @@ dx12_createComputePipeline(GPUDevice                          *device,
 
   native        = (GPUComputePipelineDX12 *)(state + 1);
   rootSignature = NULL;
-  entryMask     = shaderEntryBit(info->library, info->entryPoint);
 
-  if (dx12_createShaderRootSignature(device,
-                                     info->layout,
-                                     info->library,
-                                     entryMask,
-                                     &rootSignature,
-                                     rootKey.value) != GPU_OK) {
+  if (!shaderEntrySetInit(info->library, &entries)) {
+    free(state);
+    return GPU_ERROR_OUT_OF_MEMORY;
+  }
+
+  shaderEntryPick(info->library, info->entryPoint, &entries);
+  rootResult = dx12_createShaderRootSignature(device,
+                                              info->layout,
+                                              info->library,
+                                              &entries,
+                                              &rootSignature,
+                                              rootKey.value);
+  shaderEntrySetFree(&entries);
+
+  if (rootResult != GPU_OK) {
     free(state);
     return GPU_ERROR_BACKEND_FAILURE;
   }

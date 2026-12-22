@@ -2224,9 +2224,9 @@ GPU_HIDE
 GPUResult
 vk_createShaderLayout(GPUDevice              *device,
                       GPUPipelineLayout      *layout,
-                      const GPUShaderLibrary *library,
-                      uint64_t                entryMask,
-                      GPUShaderLayoutVk      *outLayout) {
+                      const GPUShaderLibrary  *library,
+                      const GPUShaderEntrySet *entries,
+                      GPUShaderLayoutVk       *outLayout) {
   VkDescriptorSetLayout             setLayouts[GPU_ENCODER_MAX_BIND_GROUPS + 1u];
   VkDescriptorSetLayoutCreateInfo   setInfo        = {0};
   VkDescriptorSetAllocateInfo       allocationInfo = {0};
@@ -2252,8 +2252,7 @@ vk_createShaderLayout(GPUDevice              *device,
   uint32_t                      m;
   uint32_t                      n;
 
-  if (!device || !device->_priv || !layout || !library
-      || entryMask == 0u || !outLayout) {
+  if (!device || !device->_priv || !layout || !library || !outLayout) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
@@ -2275,7 +2274,7 @@ vk_createShaderLayout(GPUDevice              *device,
   samplerGroup          = UINT32_MAX;
 
   for (i = 0u; i < samplerCount; i++) {
-    if ((samplers[i].entryMask & entryMask) == 0u) {
+    if (!shaderEntrySetMeets(library, &samplers[i].entries, entries)) {
       continue;
     }
 
@@ -2301,7 +2300,7 @@ vk_createShaderLayout(GPUDevice              *device,
   }
 
   for (j = 0u; j < samplerCount; j++) {
-    if ((samplers[j].entryMask & entryMask) == 0u) {
+    if (!shaderEntrySetMeets(library, &samplers[j].entries, entries)) {
       continue;
     }
 
@@ -2329,7 +2328,7 @@ vk_createShaderLayout(GPUDevice              *device,
   for (k = 0u; k < samplerCount; k++) {
     VkSamplerCreateInfo samplerInfo;
 
-    if ((samplers[k].entryMask & entryMask) == 0u) {
+    if (!shaderEntrySetMeets(library, &samplers[k].entries, entries)) {
       continue;
     }
 

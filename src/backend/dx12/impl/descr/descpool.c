@@ -69,11 +69,13 @@ dx12__storageTextureReadOnly(GPUStorageTextureAccess access) {
 }
 
 static bool
-dx12__sourceSamplerSelected(const GPUShaderStaticSamplerInfo *sampler,
-                            uint64_t                          entryMask) {
+dx12__sourceSamplerSelected(const GPUShaderLibrary           *library,
+                            const GPUShaderStaticSamplerInfo *sampler,
+                            const GPUShaderEntrySet          *entries) {
   return sampler
          && sampler->hlslIndex != UINT32_MAX
-         && (sampler->entryMask & entryMask) != 0u;
+         && entries
+         && shaderEntrySetMeets(library, &sampler->entries, entries);
 }
 
 static GPUDescriptorHeapDX12*
@@ -1082,9 +1084,10 @@ static bool
 dx12__fillStaticSamplers(GPUPipelineLayout                *layout,
                          GPUBindGroupLayout        *const *groups,
                          uint32_t                          groupCount,
+                         const GPUShaderLibrary           *library,
                          const GPUShaderStaticSamplerInfo *sourceSamplers,
                          uint32_t                          sourceSamplerCount,
-                         uint64_t                          entryMask,
+                         const GPUShaderEntrySet          *selected,
                          D3D12_STATIC_SAMPLER_DESC        *samplers,
                          uint32_t                          samplerCount) {
   uint32_t cursor;
@@ -1126,7 +1129,7 @@ dx12__fillStaticSamplers(GPUPipelineLayout                *layout,
   }
 
   for (uint32_t sourceIndex = 0u; sourceIndex < sourceSamplerCount; sourceIndex++) {
-    if (!dx12__sourceSamplerSelected(&sourceSamplers[sourceIndex], entryMask)) {
+    if (!dx12__sourceSamplerSelected(library, &sourceSamplers[sourceIndex], selected)) {
       continue;
     }
 
@@ -1315,9 +1318,10 @@ dx12__fillRanges10(const GPUDeviceDX12         *device,
 static GPUResult
 dx12__createPipelineLayout(GPUDevice                        *device,
                            GPUPipelineLayout                *layout,
+                           const GPUShaderLibrary           *library,
                            const GPUShaderStaticSamplerInfo *sourceSamplers,
                            uint32_t                          sourceSamplerCount,
-                           uint64_t                          entryMask,
+                           const GPUShaderEntrySet          *entries,
                            GPUPipelineLayoutDX12           **outNative) {
   GPUPipelineLayoutDX12     *native;
   GPUBindGroupLayout *const *groups;
@@ -1362,8 +1366,7 @@ dx12__createPipelineLayout(GPUDevice                        *device,
   selectedSamplerCount = 0u;
 
   for (uint32_t i = 0u; i < sourceSamplerCount; i++) {
-    selectedSamplerCount += dx12__sourceSamplerSelected(&sourceSamplers[i],
-                                                        entryMask);
+    selectedSamplerCount += dx12__sourceSamplerSelected(library, &sourceSamplers[i], entries);
   }
 
   if (selectedSamplerCount > UINT32_MAX - plan.staticSamplerCount) {
@@ -1429,9 +1432,10 @@ dx12__createPipelineLayout(GPUDevice                        *device,
     if (!dx12__fillStaticSamplers(layout,
                                   groups,
                                   groupCount,
+                                  library,
                                   sourceSamplers,
                                   sourceSamplerCount,
-                                  entryMask,
+                                  entries,
                                   staticSamplers11,
                                   plan.staticSamplerCount)) {
       free(staticSamplers11);
@@ -1494,9 +1498,10 @@ dx12__createPipelineLayout(GPUDevice                        *device,
     if (!dx12__fillStaticSamplers(layout,
                                   groups,
                                   groupCount,
+                                  library,
                                   sourceSamplers,
                                   sourceSamplerCount,
-                                  entryMask,
+                                  entries,
                                   staticSamplers10,
                                   plan.staticSamplerCount)) {
       free(staticSamplers10);
@@ -3341,8 +3346,9 @@ dx12_createPipelineLayout(GPUDevice         *device,
   result = dx12__createPipelineLayout(device,
                                       layout,
                                       NULL,
+                                      NULL,
                                       0u,
-                                      0u,
+                                      NULL,
                                       &native);
 
   if (result == GPU_OK) {
@@ -3370,10 +3376,10 @@ GPU_HIDE
 GPUResult
 dx12_createShaderRootSignature(GPUDevice              *device,
                                GPUPipelineLayout      *layout,
-                               const GPUShaderLibrary *library,
-                               uint64_t                entryMask,
-                               ID3D12RootSignature   **outRootSignature,
-                               uint64_t                outKey[2]) {
+                               const GPUShaderLibrary  *library,
+                               const GPUShaderEntrySet *entries,
+                               ID3D12RootSignature    **outRootSignature,
+                               uint64_t                 outKey[2]) {
   const GPUShaderStaticSamplerInfo *sourceSamplers;
   GPUPipelineLayoutDX12            *base;
   GPUPipelineLayoutDX12            *derived;
@@ -3397,7 +3403,8 @@ dx12_createShaderRootSignature(GPUDevice              *device,
   sourceSamplers = getShaderLibraryStaticSamplers(library,
                                                   &sourceSamplerCount);
 
-  if (entryMask == 0u && sourceSamplerCount > 0u) {
+  /* a library's static samplers want the entries they serve named */
+  if ((!entries || !shaderEntrySetAny(library, entries)) && sourceSamplerCount > 0u) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
@@ -3407,8 +3414,7 @@ dx12_createShaderRootSignature(GPUDevice              *device,
     selectedSamplerCount = 0u;
 
     for (uint32_t i = 0u; i < sourceSamplerCount; i++) {
-      selectedSamplerCount += dx12__sourceSamplerSelected(&sourceSamplers[i],
-                                                          entryMask);
+      selectedSamplerCount += dx12__sourceSamplerSelected(library, &sourceSamplers[i], entries);
     }
 
     if (selectedSamplerCount == 0u) {
@@ -3424,9 +3430,10 @@ dx12_createShaderRootSignature(GPUDevice              *device,
   derived = NULL;
   result  = dx12__createPipelineLayout(device,
                                        layout,
+                                       library,
                                        sourceSamplers,
                                        sourceSamplerCount,
-                                       entryMask,
+                                       entries,
                                        &derived);
 
   if (result != GPU_OK) {

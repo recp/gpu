@@ -1259,15 +1259,58 @@ dx12_compileShader(GPUDeviceDX12              *device,
                                       outCode);
 }
 
-GPU_HIDE
-bool
-dx12_compileRayLibrary(GPUDeviceDX12    *device,
-                       GPUShaderLibrary *library,
-                       uint64_t          entryMask,
-                       DX12ShaderCode   *outCode) {
+/* a library compile's cache name: the prefix and the set's words in hex, its first word as a one-word set's
+   name always was, any others after it; in `local` when it fits, else allocated */
+static char *
+dx12__entrySetName(const GPUShaderLibrary  *library,
+                   const GPUShaderEntrySet *entries,
+                   const char              *prefix,
+                   char                    *local,
+                   size_t                   localSize) {
+  const uint64_t *words;
+  uint32_t        count;
+  size_t          size;
+  size_t          used;
+  char           *name;
+  int             n;
+
+  words = entries->words ? entries->words : &entries->word;
+  count = entries->words ? shaderEntryWords(library) : 1u;
+  size  = strlen(prefix) + 17u * (size_t)count + 1u;
+  name  = size <= localSize ? local : (char *)malloc(size);
+
+  if (!name)
+    return NULL;
+
+  used = 0u;
+
+  for (uint32_t i = 0u; i < count; i++) {
+    n = i ? snprintf(name + used, size - used, "-%016llx", (unsigned long long)words[i])
+          : snprintf(name, size, "%s%016llx", prefix, (unsigned long long)words[0]);
+
+    if (n <= 0 || (size_t)n >= size - used) {
+      if (name != local)
+        free(name);
+      return NULL;
+    }
+
+    used += (size_t)n;
+  }
+
+  return name;
+}
+
+/* a DXIL library of the set's entries (lib_6_<profileMinor>), cached by name under cacheStage */
+static bool
+dx12__compileLibraryEntries(GPUDeviceDX12           *device,
+                            GPUShaderLibrary        *library,
+                            const GPUShaderEntrySet *entries,
+                            const char              *cacheEntry,
+                            GPUShaderStageFlags      cacheStage,
+                            uint32_t                 profileMinor,
+                            DX12ShaderCode          *outCode) {
   GPUShaderSourceBlob   selectedSource;
   DX12ShaderCode        compiled;
-  char                  cacheEntry[64];
   wchar_t               profile[16];
   GPUShaderLibraryDX12 *native;
   const char           *source;
@@ -1275,24 +1318,13 @@ dx12_compileRayLibrary(GPUDeviceDX12    *device,
   GPUResult             sourceResult;
   bool                  success;
 
-  native = library ? library->_priv : NULL;
-
-  if (!device || !device->rayTracingPipeline
-      || !native || !native->source || native->sourceSize == 0u
-      || (!native->binary && !device->dxcAvailable)
-      || entryMask == 0u || !outCode
-      || snprintf(cacheEntry,
-                  sizeof(cacheEntry),
-                  "$ray-library-%016llx",
-                  (unsigned long long)entryMask) <= 0) {
-    return false;
-  }
+  native = library->_priv;
 
   memset(outCode, 0, sizeof(*outCode));
 
   if (dx12__getCachedShader(native,
                             cacheEntry,
-                            GPU_SHADER_STAGE_RAY_GENERATION_BIT,
+                            cacheStage,
                             NULL,
                             outCode)) {
     return true;
@@ -1301,7 +1333,7 @@ dx12_compileRayLibrary(GPUDeviceDX12    *device,
   if (!native->binary
       && !dx12__dxcProfileName(device->uslTargetProfile,
                                L"lib",
-                               5u,
+                               profileMinor,
                                profile)) {
     return false;
   }
@@ -1309,9 +1341,9 @@ dx12_compileRayLibrary(GPUDeviceDX12    *device,
   memset(&selectedSource, 0, sizeof(selectedSource));
   source       = native->source;
   sourceSize   = native->sourceSize;
-  sourceResult = compileShaderLibraryEntryMask(library,
-                                               entryMask,
-                                               &selectedSource);
+  sourceResult = compileShaderLibraryEntrySet(library,
+                                              entries,
+                                              &selectedSource);
 
   if (sourceResult == GPU_OK) {
     source     = selectedSource.data;
@@ -1339,7 +1371,7 @@ dx12_compileRayLibrary(GPUDeviceDX12    *device,
 
   return success && dx12__cacheShader(native,
                                       cacheEntry,
-                                      GPU_SHADER_STAGE_RAY_GENERATION_BIT,
+                                      cacheStage,
                                       NULL,
                                       &compiled,
                                       outCode);
@@ -1347,18 +1379,43 @@ dx12_compileRayLibrary(GPUDeviceDX12    *device,
 
 GPU_HIDE
 bool
-dx12_compileExecutionGraphLibrary(GPUDeviceDX12    *device,
-                                  GPUShaderLibrary *library,
-                                  uint64_t          entryMask,
-                                  DX12ShaderCode   *outCode) {
-  GPUShaderSourceBlob   selectedSource;
-  DX12ShaderCode        compiled;
-  char                  cacheEntry[64];
-  wchar_t               profile[16];
+dx12_compileRayLibrary(GPUDeviceDX12           *device,
+                       GPUShaderLibrary        *library,
+                       const GPUShaderEntrySet *entries,
+                       DX12ShaderCode          *outCode) {
   GPUShaderLibraryDX12 *native;
-  const char           *source;
-  uint64_t              sourceSize;
-  GPUResult             sourceResult;
+  char                  cacheLocal[64];
+  char                 *cacheEntry;
+  bool                  success;
+
+  native = library ? library->_priv : NULL;
+
+  if (!device || !device->rayTracingPipeline
+      || !native || !native->source || native->sourceSize == 0u
+      || (!native->binary && !device->dxcAvailable)
+      || !entries || !shaderEntrySetAny(library, entries) || !outCode
+      || !(cacheEntry = dx12__entrySetName(library, entries, "$ray-library-", cacheLocal, sizeof(cacheLocal)))) {
+    return false;
+  }
+
+  success = dx12__compileLibraryEntries(device, library, entries, cacheEntry, GPU_SHADER_STAGE_RAY_GENERATION_BIT,
+                                        5u, outCode);
+
+  if (cacheEntry != cacheLocal)
+    free(cacheEntry);
+
+  return success;
+}
+
+GPU_HIDE
+bool
+dx12_compileExecutionGraphLibrary(GPUDeviceDX12           *device,
+                                  GPUShaderLibrary        *library,
+                                  const GPUShaderEntrySet *entries,
+                                  DX12ShaderCode          *outCode) {
+  GPUShaderLibraryDX12 *native;
+  char                  cacheLocal[64];
+  char                 *cacheEntry;
   bool                  success;
 
   native = library ? library->_priv : NULL;
@@ -1367,69 +1424,19 @@ dx12_compileExecutionGraphLibrary(GPUDeviceDX12    *device,
       || device->shaderModel < (D3D_SHADER_MODEL)0x68 || !native
       || !native->source || native->sourceSize == 0u
       || (!native->binary && !device->dxcAvailable)
-      || entryMask == 0u || !outCode
-      || snprintf(cacheEntry,
-                  sizeof(cacheEntry),
-                  "$execution-graph-%016llx",
-                  (unsigned long long)entryMask) <= 0) {
+      || !entries || !shaderEntrySetAny(library, entries) || !outCode
+      || !(cacheEntry = dx12__entrySetName(library, entries, "$execution-graph-", cacheLocal,
+                                           sizeof(cacheLocal)))) {
     return false;
   }
 
-  memset(outCode, 0, sizeof(*outCode));
+  success = dx12__compileLibraryEntries(device, library, entries, cacheEntry, GPU_SHADER_STAGE_COMPUTE_BIT, 8u,
+                                        outCode);
 
-  if (dx12__getCachedShader(native,
-                            cacheEntry,
-                            GPU_SHADER_STAGE_COMPUTE_BIT,
-                            NULL,
-                            outCode)) {
-    return true;
-  }
+  if (cacheEntry != cacheLocal)
+    free(cacheEntry);
 
-  if (!native->binary
-      && !dx12__dxcProfileName(device->uslTargetProfile,
-                               L"lib",
-                               8u,
-                               profile)) {
-    return false;
-  }
-
-  memset(&selectedSource, 0, sizeof(selectedSource));
-  source       = native->source;
-  sourceSize   = native->sourceSize;
-  sourceResult = compileShaderLibraryEntryMask(library,
-                                               entryMask,
-                                               &selectedSource);
-
-  if (sourceResult == GPU_OK) {
-    source     = selectedSource.data;
-    sourceSize = selectedSource.size;
-  } else if (sourceResult != GPU_ERROR_UNSUPPORTED) {
-    return false;
-  }
-
-  memset(&compiled, 0, sizeof(compiled));
-  success = native->binary
-              ? dx12__useLibraryBinary(native,
-                                       &selectedSource,
-                                       source,
-                                       sourceSize,
-                                       &compiled)
-              : dx12__compileDXC(device,
-                                 source,
-                                 sourceSize,
-                                 NULL,
-                                 profile,
-                                 device->shaderF16Enabled || device->subgroupMatrixEnabled,
-                                 &compiled);
-
-  freeShaderSourceBlob(&selectedSource);
-
-  return success && dx12__cacheShader(native,
-                                      cacheEntry,
-                                      GPU_SHADER_STAGE_COMPUTE_BIT,
-                                      NULL,
-                                      &compiled,
-                                      outCode);
+  return success;
 }
 
 GPU_HIDE
@@ -1456,7 +1463,7 @@ dx12_createRenderPipeline(GPUDevice                         *__restrict device,
   const GPUDepthStencilState        *depthStencil;
   D3D12_INPUT_ELEMENT_DESC          *elements;
   const GPUBlendState               *blend;
-  uint64_t                           entryMask;
+  GPUShaderEntrySet                  entries;
   uint32_t                           elementCount;
   GPUResult                          rootResult;
   HRESULT                            result;
@@ -1498,23 +1505,29 @@ dx12_createRenderPipeline(GPUDevice                         *__restrict device,
     return GPU_ERROR_OUT_OF_MEMORY;
   }
 
-  entryMask = shaderEntryBit(info->library, info->fragmentEntry);
+  /* the stages' static samplers */
+  if (!shaderEntrySetInit(info->library, &entries)) {
+    free(elements);
+    free(native);
+    return GPU_ERROR_OUT_OF_MEMORY;
+  }
+
+  shaderEntryPick(info->library, info->fragmentEntry, &entries);
 
   if (mesh) {
-    if (mesh->taskEntry)
-      entryMask |= shaderEntryBit(info->library, mesh->taskEntry);
-
-    entryMask |= shaderEntryBit(info->library, mesh->meshEntry);
+    shaderEntryPick(info->library, mesh->taskEntry, &entries);
+    shaderEntryPick(info->library, mesh->meshEntry, &entries);
   } else {
-    entryMask |= shaderEntryBit(info->library, info->vertexEntry);
+    shaderEntryPick(info->library, info->vertexEntry, &entries);
   }
 
   rootResult = dx12_createShaderRootSignature(device,
                                               info->layout,
                                               info->library,
-                                              entryMask,
+                                              &entries,
                                               &rootSignature,
                                               rootKey.value);
+  shaderEntrySetFree(&entries);
 
   if (rootResult != GPU_OK) {
     fprintf(stderr,

@@ -396,7 +396,9 @@ vk_createRenderPipeline(GPUDevice                         *device,
   VkPipelineFragmentShadingRateStateCreateInfoKHR shadingRate  = {0};
 #endif
   VkGraphicsPipelineCreateInfo                    pipelineInfo = {0};
-  uint64_t                                        entryMask;
+  GPUShaderEntrySet                               entries      = {0};
+  const char                                     *entryNames[3];
+  GPUResult                                       layoutResult;
   VkResult                                        result;
   uint32_t                                        vertexAttributeCount;
   uint32_t                                        stageCount;
@@ -541,31 +543,27 @@ vk_createRenderPipeline(GPUDevice                         *device,
   GPU__UNUSED(requiredBindGroupMask);
   native->gpuDevice = deviceVk;
   native->device    = deviceVk->device;
-  entryMask      = UINT64_MAX;
+  /* the stages' static samplers; a library without entry reflection: all of them */
+  entryNames[0] = info->fragmentEntry;
+  entryNames[1] = mesh ? mesh->taskEntry : info->vertexEntry;
+  entryNames[2] = mesh ? mesh->meshEntry : NULL;
 
-  if (shaderLibraryHasEntryResourceInfo(info->library)) {
-    entryMask = shaderEntryBit(info->library, info->fragmentEntry);
-
-    if (mesh) {
-      entryMask |= shaderEntryBit(info->library, mesh->taskEntry);
-      entryMask |= shaderEntryBit(info->library, mesh->meshEntry);
-    } else {
-      entryMask |= shaderEntryBit(info->library, info->vertexEntry);
-    }
-
-    if (entryMask == 0u) {
-      free(vertexAttributes);
-      free(vertexBindings);
-      free(native);
-      return GPU_ERROR_INVALID_ARGUMENT;
-    }
+  if (shaderLibraryHasEntryResourceInfo(info->library)
+      && (layoutResult = shaderEntrySetOf(info->library, entryNames, 3u, &entries)) != GPU_OK) {
+    free(vertexAttributes);
+    free(vertexBindings);
+    free(native);
+    return layoutResult;
   }
 
-  if (vk_createShaderLayout(device,
-                            info->layout,
-                            info->library,
-                            entryMask,
-                            &native->shaderLayout) != GPU_OK) {
+  layoutResult = vk_createShaderLayout(device,
+                                       info->layout,
+                                       info->library,
+                                       shaderLibraryHasEntryResourceInfo(info->library) ? &entries : NULL,
+                                       &native->shaderLayout);
+  shaderEntrySetFree(&entries);
+
+  if (layoutResult != GPU_OK) {
     free(vertexAttributes);
     free(vertexBindings);
     free(native);

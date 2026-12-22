@@ -249,7 +249,7 @@ static bool
 intersectionFunctionsRefused(const GPUShaderLibrary *library, const GPUIntersectionFunctionPipelineEXT *info) {
   uint32_t i;
 
-  for (i = 0u; library && library->_refused && i < info->functionCount; i++) {
+  for (i = 0u; library && shaderEntrySetAny(library, &library->_refused) && i < info->functionCount; i++) {
     if (shaderEntryRefused(library, info->pFunctions[i].entryPoint))
       return true;
   }

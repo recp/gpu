@@ -537,10 +537,12 @@ dx12_rayDestroyPipelineState(GPURayTracingPipelineDX12 *native) {
   free(native);
 }
 
+/* the pipeline of the groups' entries, `entries` */
 static GPUResult
-dx12_createRayTracingPipeline(GPUDevice                                *device,
-                              const GPURayTracingPipelineCreateInfoEXT *info,
-                              GPURayTracingPipelineEXT                 *pipeline) {
+dx12_createRayTracingPipelineOf(GPUDevice                                *device,
+                                const GPURayTracingPipelineCreateInfoEXT *info,
+                                GPURayTracingPipelineEXT                 *pipeline,
+                                const GPUShaderEntrySet                  *entries) {
   D3D12_DXIL_LIBRARY_DESC            libraryDesc = {0};
   D3D12_SHADER_BYTECODE              bytecode = {0};
   D3D12_RAYTRACING_SHADER_CONFIG     shaderConfig = {0};
@@ -555,14 +557,11 @@ dx12_createRayTracingPipeline(GPUDevice                                *device,
   DX12RayHitGroupNames              *hitNames;
   D3D12_HIT_GROUP_DESC              *hitGroups;
   D3D12_STATE_SUBOBJECT             *subobjects;
-  const GPURayTracingShaderGroupEXT *group;
   D3D12_HIT_GROUP_DESC              *dst;
-  uint64_t                           entryMask;
   uint32_t                           hitCount;
   uint32_t                           subobjectCount;
   uint32_t                           cursor;
   HRESULT                            result;
-  uint32_t                           entryIndex;
   uint32_t                           groupIndex;
   uint32_t                           hitIndex;
 
@@ -576,21 +575,10 @@ dx12_createRayTracingPipeline(GPUDevice                                *device,
     return GPU_ERROR_UNSUPPORTED;
   }
 
-  entryMask = 0u;
-
-  for (entryIndex = 0u; entryIndex < info->groupCount; entryIndex++) {
-    group = &info->pGroups[entryIndex];
-
-    entryMask |= shaderEntryBit(info->library, group->generalEntry);
-    entryMask |= shaderEntryBit(info->library, group->closestHitEntry);
-    entryMask |= shaderEntryBit(info->library, group->anyHitEntry);
-    entryMask |= shaderEntryBit(info->library, group->intersectionEntry);
-  }
-
-  if (entryMask == 0u
+  if (!shaderEntrySetAny(info->library, entries)
       || !dx12_compileRayLibrary(deviceDX12,
                                  info->library,
-                                 entryMask,
+                                 entries,
                                  &libraryCode)) {
     return GPU_ERROR_UNSUPPORTED;
   }
@@ -667,7 +655,7 @@ dx12_createRayTracingPipeline(GPUDevice                                *device,
   if (dx12_createShaderRootSignature(device,
                                      info->layout,
                                      info->library,
-                                     entryMask,
+                                     entries,
                                      &native->rootSignature,
                                      rootKey) != GPU_OK) {
     goto backend_failure;
@@ -743,6 +731,34 @@ fail:
   dx12_rayDestroyPipelineState(native);
   dx12_freeShaderCode(&libraryCode);
   return result == E_OUTOFMEMORY ? GPU_ERROR_OUT_OF_MEMORY : GPU_ERROR_BACKEND_FAILURE;
+}
+
+static GPUResult
+dx12_createRayTracingPipeline(GPUDevice                                *device,
+                              const GPURayTracingPipelineCreateInfoEXT *info,
+                              GPURayTracingPipelineEXT                 *pipeline) {
+  const GPURayTracingShaderGroupEXT *group;
+  GPUShaderEntrySet                  entries = {0};
+  GPUResult                          result;
+
+  if (info && info->library) {
+    if (!shaderEntrySetInit(info->library, &entries)) {
+      return GPU_ERROR_OUT_OF_MEMORY;
+    }
+
+    for (uint32_t i = 0u; info->pGroups && i < info->groupCount; i++) {
+      group = &info->pGroups[i];
+      shaderEntryPick(info->library, group->generalEntry, &entries);
+      shaderEntryPick(info->library, group->closestHitEntry, &entries);
+      shaderEntryPick(info->library, group->anyHitEntry, &entries);
+      shaderEntryPick(info->library, group->intersectionEntry, &entries);
+    }
+  }
+
+  result = dx12_createRayTracingPipelineOf(device, info, pipeline, &entries);
+  shaderEntrySetFree(&entries);
+
+  return result;
 }
 
 static void

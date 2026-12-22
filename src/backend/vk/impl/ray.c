@@ -530,7 +530,9 @@ vk_createRayTracingPipeline(GPUDevice                                *device,
   const GPURayTracingShaderGroupEXT    *group;
   const GPURayTracingShaderGroupEXT    *src;
   VkRayTracingShaderGroupCreateInfoKHR *dst;
-  uint64_t                              entryMask;
+  GPUShaderEntrySet                     entries;
+  GPUResult                             layoutResult;
+  bool                                  picked;
   VkResult                              result;
   uint32_t                              stageCapacity;
   uint32_t                              stageCount;
@@ -565,32 +567,35 @@ vk_createRayTracingPipeline(GPUDevice                                *device,
   native->groupHandleSize      = deviceVk->rayTracingShaderGroupHandleSize;
   native->groupHandleAlignment = deviceVk->rayTracingShaderGroupHandleAlignment;
   native->groupBaseAlignment   = deviceVk->rayTracingShaderGroupBaseAlignment;
-  entryMask                    = 0u;
 
-  for (entryIndex = 0u; entryIndex < info->groupCount; entryIndex++) {
-    group = &info->pGroups[entryIndex];
-    entryMask |= shaderEntryBit(info->library, group->generalEntry);
-    entryMask |= shaderEntryBit(info->library, group->closestHitEntry);
-    entryMask |= shaderEntryBit(info->library, group->anyHitEntry);
-    entryMask |= shaderEntryBit(info->library, group->intersectionEntry);
-  }
-
-  if (entryMask == 0u) {
+  if (!shaderEntrySetInit(info->library, &entries)) {
     free(groups);
     free(stages);
     vk_rayDestroyPipelineState(native);
-    return GPU_ERROR_INVALID_ARGUMENT;
+    return GPU_ERROR_OUT_OF_MEMORY;
   }
 
-  if (vk_createShaderLayout(device,
-                            info->layout,
-                            info->library,
-                            entryMask,
-                            &native->shaderLayout) != GPU_OK) {
+  for (entryIndex = 0u, picked = false; entryIndex < info->groupCount; entryIndex++) {
+    group   = &info->pGroups[entryIndex];
+    picked |= shaderEntryPick(info->library, group->generalEntry, &entries);
+    picked |= shaderEntryPick(info->library, group->closestHitEntry, &entries);
+    picked |= shaderEntryPick(info->library, group->anyHitEntry, &entries);
+    picked |= shaderEntryPick(info->library, group->intersectionEntry, &entries);
+  }
+
+  layoutResult = picked ? vk_createShaderLayout(device,
+                                                info->layout,
+                                                info->library,
+                                                &entries,
+                                                &native->shaderLayout)
+                        : GPU_ERROR_INVALID_ARGUMENT;
+  shaderEntrySetFree(&entries);
+
+  if (layoutResult != GPU_OK) {
     free(groups);
     free(stages);
     vk_rayDestroyPipelineState(native);
-    return GPU_ERROR_BACKEND_FAILURE;
+    return picked ? GPU_ERROR_BACKEND_FAILURE : GPU_ERROR_INVALID_ARGUMENT;
   }
 
   stageCount = 0u;
