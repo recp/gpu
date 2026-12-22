@@ -15,8 +15,9 @@
  */
 
 /* 8x8 subgroup matrices on any device: its own where it has them, held in
- * the subgroup's registers where not. each workgroup multiplies its own
- * blocks; layouts row- and column-major. one binding per buffer type, as a
+ * the subgroup's registers where not; 16x16 ones in 8x8 tiles where it has
+ * none of their shape. each workgroup multiplies its own blocks; layouts row-
+ * and column-major. one binding per buffer type, as a
  * library's entries share their bindings; all read-write, so one bind group
  * serves every kernel */
 
@@ -57,4 +58,15 @@ kern(32, 1, 1) m8_char(inout a: [char] #buffer(5) #group(0),
   let d = subgroup_matrix_fill<int, 8, 8, accumulator>(7)
   subgroup_matrix_store<row_major>(subgroup_matrix_mad(x, y, c), out, group.x * 128u, 8)
   subgroup_matrix_store<column_major>(subgroup_matrix_mad(u, v, d), out, group.x * 128u + 64u, 8)
+}
+
+kern(32, 1, 1) m16_half_float(inout a: [half] #buffer(3) #group(0),
+                              inout b: [half] #buffer(4) #group(0),
+                              inout out: [float] #buffer(2) #group(0),
+                              group: uint3 #workgroup_id) {
+  let at = group.x * 256u
+  let x = subgroup_matrix_load<half, 16, 16, a, row_major>(a, at, 16)
+  let y = subgroup_matrix_load<half, 16, 16, b, column_major>(b, at, 16)
+  let c = subgroup_matrix_fill<float, 16, 16, accumulator>(float(group.x) * 0.5)
+  subgroup_matrix_store<row_major>(subgroup_matrix_mad(x, y, c), out, at, 16)
 }

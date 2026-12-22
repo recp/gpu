@@ -574,6 +574,25 @@ subgroupMatrixComponentFromUSL(uint32_t                           elementKind,
   }
 }
 
+/* the most 8x8 tiles USL cuts one matrix into */
+#define GPU_SUBGROUP_MATRIX_TILES_MAX 16u
+
+/* a rows x cols matrix the property's: its own shape, or for an 8x8x8 one
+ * whole 8x8 tiles (USL cuts it into those, the device's or held in
+ * registers) */
+static int
+subgroupMatrixShapeMatches(uint32_t rows,
+                           uint32_t cols,
+                           uint32_t propertyRows,
+                           uint32_t propertyCols,
+                           int      tiles) {
+  if (rows == propertyRows && cols == propertyCols)
+    return 1;
+
+  return tiles && rows != 0u && cols != 0u && rows % 8u == 0u && cols % 8u == 0u
+         && (rows / 8u) * (cols / 8u) <= GPU_SUBGROUP_MATRIX_TILES_MAX;
+}
+
 static int
 subgroupMatrixPropertyMatches(const GPUSubgroupMatrixPropertiesEXT      *property,
                               const USLRuntimeSubgroupMatrixRequirement *requirement) {
@@ -583,6 +602,7 @@ subgroupMatrixPropertyMatches(const GPUSubgroupMatrixPropertiesEXT      *propert
   GPUSubgroupMatrixComponentTypeEXT bType;
   GPUSubgroupMatrixComponentTypeEXT cType;
   GPUSubgroupMatrixComponentTypeEXT resultType;
+  int                               tiles;
 
   if (!property || !requirement || requirement->flags != 0u
       || requirement->scope != USL_RUNTIME_SUBGROUP_MATRIX_SCOPE_SUBGROUP
@@ -593,6 +613,8 @@ subgroupMatrixPropertyMatches(const GPUSubgroupMatrixPropertiesEXT      *propert
     return 0;
   }
 
+  tiles = property->m == 8u && property->n == 8u && property->k == 8u;
+
   if (requirement->operation == USL_RUNTIME_SUBGROUP_MATRIX_OPERATION_MAD) {
     return subgroupMatrixComponentFromUSL(requirement->a_element_kind,
                                           &aType)
@@ -602,9 +624,9 @@ subgroupMatrixPropertyMatches(const GPUSubgroupMatrixPropertiesEXT      *propert
                                              &cType)
            && subgroupMatrixComponentFromUSL(requirement->result_element_kind,
                                              &resultType)
-           && property->m == requirement->m
-           && property->n == requirement->n
-           && property->k == requirement->k
+           && subgroupMatrixShapeMatches(requirement->m, requirement->k, property->m, property->k, tiles)
+           && subgroupMatrixShapeMatches(requirement->k, requirement->n, property->k, property->n, tiles)
+           && subgroupMatrixShapeMatches(requirement->m, requirement->n, property->m, property->n, tiles)
            && property->aType == aType && property->bType == bType
            && property->cType == cType && property->resultType == resultType;
   }
@@ -621,14 +643,13 @@ subgroupMatrixPropertyMatches(const GPUSubgroupMatrixPropertiesEXT      *propert
 
   switch (requirement->use) {
     case USL_RUNTIME_SUBGROUP_MATRIX_USE_A:
-      return requirement->rows == property->m
-             && requirement->cols == property->k && type == property->aType;
+      return subgroupMatrixShapeMatches(requirement->rows, requirement->cols, property->m, property->k, tiles)
+             && type == property->aType;
     case USL_RUNTIME_SUBGROUP_MATRIX_USE_B:
-      return requirement->rows == property->k
-             && requirement->cols == property->n && type == property->bType;
+      return subgroupMatrixShapeMatches(requirement->rows, requirement->cols, property->k, property->n, tiles)
+             && type == property->bType;
     case USL_RUNTIME_SUBGROUP_MATRIX_USE_ACCUMULATOR:
-      return requirement->rows == property->m
-             && requirement->cols == property->n
+      return subgroupMatrixShapeMatches(requirement->rows, requirement->cols, property->m, property->n, tiles)
              && type == (requirement->operation ==
                         USL_RUNTIME_SUBGROUP_MATRIX_OPERATION_STORE
                        ? property->resultType

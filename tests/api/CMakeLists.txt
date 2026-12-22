@@ -850,7 +850,7 @@ endif()
 
 # 8x8 subgroup matrices on any device that runs kernels: its own, or held in
 # the subgroup's registers by USL (src/api/subgroup.c, device.c's
-# initSubgroupMatrixDevice)
+# initSubgroupMatrixDevice); 16x16 ones in 8x8 tiles
 
 set(GPU_USL_FIXTURE_TARGET_CAPS subgroup,subgroup_matrix,shader_f16)
 gpu_add_usl_fixtures(GPU_MATRIX8_FIXTURE metal api-matrix8

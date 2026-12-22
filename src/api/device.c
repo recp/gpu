@@ -345,8 +345,9 @@ adapterSupportsFeature(const GPUAdapter *adapter, GPUFeature feature) {
     return shaderTargetSupportsFeature(adapter, NULL, feature);
   }
 
-  /* 8x8 subgroup matrices wherever kernels run: the device's own, or USL's
-   * held in the subgroup's registers (gpuSubgroupMatrixOwnForms) */
+  /* 8x8 subgroup matrices wherever kernels run, and larger ones in 8x8
+   * tiles: the device's own, or USL's held in the subgroup's registers
+   * (gpuSubgroupMatrixOwnForms) */
   if (feature == GPU_FEATURE_SUBGROUP_MATRIX && adapterSupportsFeature(adapter, GPU_FEATURE_COMPUTE)) {
     return true;
   }

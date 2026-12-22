@@ -17,14 +17,15 @@
 
 /* 8x8 subgroup matrices on any device that runs kernels: GPU_FEATURE_SUBGROUP_MATRIX is there, the 8x8x8 forms are
  * listed, and float, half-to-float and 8-bit-to-int multiply-adds match the CPU's exactly (every value is exact),
- * whether the device has matrices of its own or USL holds them in the subgroup's registers */
+ * whether the device has matrices of its own or USL holds them in the subgroup's registers; a 16x16 one too, in 8x8
+ * tiles where the device has none of its shape */
 
 #include "test.h"
 #include <gpu/subgroup.h>
 
 enum {
   M8_GROUPS   = 4,
-  M8_BYTES    = 2048,
+  M8_BYTES    = 4096,
   M8_BINDINGS = 8
 };
 
@@ -294,6 +295,47 @@ m8_char(M8Test *t) {
   }
 }
 
+/* out = g / 2 + A B over 16x16 (8x8 tiles where the device has no 16x16 of its own): A row-major, B column-major */
+static void
+m16_half_float(M8Test *t) {
+  static uint16_t a[M8_BYTES / 2u], b[M8_BYTES / 2u];
+  static float    out[M8_BYTES / 4u];
+  uint32_t        g, i, j, k, bad = 0u;
+  float           want;
+
+  memset(out, 0, sizeof(out));
+
+  for (g = 0u; g < M8_GROUPS; g++) {
+    for (i = 0u; i < 16u; i++) {
+      for (j = 0u; j < 16u; j++) {
+        a[g * 256u + i * 16u + j] = m8_half(m8_a(g, i, j));
+        b[g * 256u + j * 16u + i] = m8_half(m8_b(g, i, j));
+      }
+    }
+  }
+
+  if (!m8_run(t, "m16_half_float", 3u, a, b, 2u, out)) {
+    t->failures++;
+    return;
+  }
+
+  for (g = 0u; g < M8_GROUPS; g++) {
+    for (i = 0u; i < 16u; i++) {
+      for (j = 0u; j < 16u; j++) {
+        for (want = (float)g * 0.5f, k = 0u; k < 16u; k++)
+          want += m8_a(g, i, k) * m8_b(g, k, j);
+
+        bad += out[g * 256u + i * 16u + j] != want;
+      }
+    }
+  }
+
+  if (bad) {
+    fprintf(stderr, "matrix8 on %s: m16_half_float: %u of %u wrong\n", t->backend, bad, M8_GROUPS * 256u);
+    t->failures++;
+  }
+}
+
 /* the eight 8x8x8 forms, listed for compute kernels */
 static bool
 m8_listed(const GPUAdapter *adapter) {
@@ -400,6 +442,7 @@ main(int argc, char **argv) {
     m8_float(&t);
     m8_half_float(&t);
     m8_char(&t);
+    m16_half_float(&t);
   }
 
   printf("matrix8 on %s, subgroups=%u f16=%u: %s\n", t.backend,

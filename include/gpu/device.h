@@ -121,8 +121,9 @@ typedef enum GPUFeature {
   GPU_FEATURE_MULTI_DRAW          = 4,
 
   /* every device: its own subgroups, or one lane wide in the stages without
-   * them (GPULimits.subgroupStages); 8x8 subgroup matrices with them (one
-   * lane holds a whole one) */
+   * them (GPULimits.subgroupStages); subgroup matrices with them, 8x8 ones
+   * and larger ones whose sides are multiples of 8, 16 tiles at most (in 8x8
+   * tiles; one lane holds a whole one) */
   GPU_FEATURE_SUBGROUPS           = 5,
   GPU_FEATURE_SHADER_F16          = 6,
 

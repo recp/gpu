@@ -58,7 +58,9 @@ typedef struct GPUSubgroupMatrixPropertiesEXT {
   bool                              saturatingAccumulation;
 } GPUSubgroupMatrixPropertiesEXT;
 
-/* enumerates exact supported profiles; pass NULL to query the count. */
+/* enumerates exact supported profiles; pass NULL to query the count. an
+ * 8x8x8 profile also takes matrices whose sides are multiples of 8, 16 tiles
+ * at most (USL cuts them into 8x8 tiles). */
 GPU_EXPORT
 GPUResult
 GPUGetSubgroupMatrixPropertiesEXT(const GPUAdapter               *adapter,
