@@ -375,11 +375,12 @@ GPUCreateTexture(GPUDevice                  *__restrict device,
   }
 
   /* a texture whose read-write bindings are a buffer is copied to and from
-   * it; with no storage of its format at all, the buffer is its storage */
+   * it; with no storage of its format at all, the buffer is its storage. one
+   * whose read-only bindings sample is a texture that samples too */
 
   buffered = 0u;
 
-  if (device->imageBufferFormats) {
+  if (device->imageBufferFormats || device->imageSampledReads) {
     usage          = imageBufferTextureUsage(device, info);
     emulated       = *info;
     emulated.usage = imageBufferNativeUsage(device, info->format, usage);

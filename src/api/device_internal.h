@@ -193,6 +193,7 @@ struct GPUDevice {
   GPUFeature                  enabledFeatureStorage[GPU_FEATURE_DEVICE_FENCE + 1u];
   uint64_t                    imageBufferFormats; /* USL texel formats whose read-write images are buffers */
   uint64_t                    imageBufferWriteFormats; /* of those, no storage at all: write-only images too */
+  uint64_t                    imageSampledReads; /* USL texel formats whose read-only images the shaders read as textures that sample */
   struct GPUImageBuffer      *_imageBuffers;
   void                       *_imageBufferLock;
   uint32_t                    _imageBufferGeneration; /* buffers made so far; 0: none */

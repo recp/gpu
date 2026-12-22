@@ -16,6 +16,7 @@
 
 #include "../common.h"
 #include "../impl.h"
+#include "../../../api/format_internal.h"
 #include "../../../api/image_buffer_internal.h"
 
 typedef struct WebGPUBindGroupWrite {
@@ -187,6 +188,19 @@ webgpu_initLayoutEntry(const GPUDevice               *device,
         return true;
       }
 
+      /* a read-only one the shader samples (no read-only storage of its
+       * format here): loads alone, so any float format binds unfilterable */
+      if (deviceSamplesStorageReads(device, source->storageTexture.format, source->storageTexture.access)) {
+        entry->texture               = (WGPUTextureBindingLayout) WGPU_TEXTURE_BINDING_LAYOUT_INIT;
+        entry->texture.sampleType    = formatNumericType(source->storageTexture.format) == GPU_FORMAT_NUMERIC_UINT
+                                         ? WGPUTextureSampleType_Uint
+                                       : formatNumericType(source->storageTexture.format) == GPU_FORMAT_NUMERIC_SINT
+                                         ? WGPUTextureSampleType_Sint
+                                         : WGPUTextureSampleType_UnfilterableFloat;
+        entry->texture.viewDimension = webgpu_bindingViewDimension(source->storageTexture.viewType);
+        return entry->texture.viewDimension != WGPUTextureViewDimension_Undefined;
+      }
+
       entry->storageTexture               = (WGPUStorageTextureBindingLayout) WGPU_STORAGE_TEXTURE_BINDING_LAYOUT_INIT;
       entry->storageTexture.access        = webgpu_storageTextureAccess(source->storageTexture.access);
       entry->storageTexture.format        = webgpuFormat(source->storageTexture.format);
@@ -261,6 +275,8 @@ webgpu_createBindGroupLayout(GPUDevice          *device,
     if (entries[countIndex].bindingType == GPU_BINDING_STORAGE_TEXTURE
         && entries[countIndex].storageTexture.access != GPU_STORAGE_TEXTURE_ACCESS_WRITE_ONLY
         && !deviceEmulatesReadWrite(device, entries[countIndex].storageTexture.format)
+        && !deviceSamplesStorageReads(device, entries[countIndex].storageTexture.format,
+                                      entries[countIndex].storageTexture.access)
         && !wgpuDeviceHasFeature(native->device,
                                   (WGPUFeatureName)WGPUNativeFeature_TextureAdapterSpecificFormatFeatures)) {
       return GPU_ERROR_UNSUPPORTED;

@@ -1,0 +1,33 @@
+/* floats written to write-only images of every unorm and snorm width a
+ * buffer stands in for (8, 16, 10 and 2 bits): values on both sides of each
+ * code's rounding edge, the codes themselves, signed zeros, infinities, nans
+ * and values out of range; each channel its own value */
+
+kern(16, 16) image_buffer_conversions_cs(
+  values:  [float]                      #buffer(0),
+  bytes:   image2d<r8unorm, write>      #texture(1),
+  sbytes:  image2d<r8snorm, write>      #texture(2),
+  quads:   image2d<rgba8unorm, write>   #texture(3),
+  shorts:  image2d<r16unorm, write>     #texture(4),
+  sshorts: image2d<r16snorm, write>     #texture(5),
+  squads:  image2d<rgba16snorm, write>  #texture(6),
+  tens:    image2d<rgb10a2unorm, write> #texture(7),
+  pixel:   uint2                        #global_id
+) {
+  let w = bytes.get_width()
+  let h = bytes.get_height()
+
+  if (pixel.x >= w || pixel.y >= h) { return }
+
+  let n = w * h
+  let i = pixel.y * w + pixel.x
+  let v = float4(values[i], values[(i + 977u) % n], values[(i + 1954u) % n], values[(i + 2931u) % n])
+
+  bytes.write(v, pixel)
+  sbytes.write(v, pixel)
+  quads.write(v, pixel)
+  shorts.write(v, pixel)
+  sshorts.write(v, pixel)
+  squads.write(v, pixel)
+  tens.write(v, pixel)
+}

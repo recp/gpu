@@ -142,7 +142,8 @@ vk__descriptorType(GPUBindingType    type,
 }
 
 /* a layout entry's binding type: a storage texture the device emulates
- * binds its buffer (image_buffer_internal.h) */
+ * binds its buffer, a read-only one of a format with no storage a sampled
+ * image (image_buffer_internal.h) */
 
 static GPUBindingType
 vk__layoutBindingType(const GPUDevice *device, const GPUBindGroupLayoutEntry *entry) {
@@ -153,7 +154,29 @@ vk__layoutBindingType(const GPUDevice *device, const GPUBindGroupLayoutEntry *en
       && deviceEmulatesStorage(device, entry->storageTexture.format, entry->storageTexture.access))
     return GPU_BINDING_STORAGE_BUFFER;
 
+  if (entry->bindingType == GPU_BINDING_STORAGE_TEXTURE
+      && deviceSamplesStorageReads(device, entry->storageTexture.format, entry->storageTexture.access))
+    return GPU_BINDING_SAMPLED_TEXTURE;
+
   return entry->bindingType;
+}
+
+/* a binding's: the same for its view */
+
+static GPUBindingType
+vk__viewBindingType(const GPUBindGroupBindingView *binding) {
+  if (binding->bindingType == GPU_BINDING_READ_ONLY_STORAGE_BUFFER
+      && binding->bufferLayout.texelView != GPU_FORMAT_UNDEFINED)
+    return GPU_BINDING_TEXEL_BUFFER; /* texel reads */
+
+  if (binding->bindingType == GPU_BINDING_STORAGE_TEXTURE && binding->kind == GPUBindKindTexture
+      && binding->textureView && binding->textureView->_texture
+      && deviceSamplesStorageReads(binding->textureView->_texture->device,
+                                   binding->textureView->format,
+                                   binding->storageTextureAccess))
+    return GPU_BINDING_SAMPLED_TEXTURE;
+
+  return binding->bindingType;
 }
 
 #ifdef VK_EXT_descriptor_buffer
@@ -880,14 +903,12 @@ vk__writeDescriptor(void                          *context,
   writeContext = context;
 
   /* texel reads: a read-only storage binding whose layout names a view is that view */
-  GPUBindingType bindingType = binding ? binding->bindingType : GPU_BINDING_UNIFORM_BUFFER;
+  GPUBindingType bindingType = binding ? vk__viewBindingType(binding) : GPU_BINDING_UNIFORM_BUFFER;
   GPUFormat      texelFormat = binding ? binding->texelFormat : GPU_FORMAT_UNDEFINED;
 
-  if (binding && bindingType == GPU_BINDING_READ_ONLY_STORAGE_BUFFER
-      && binding->bufferLayout.texelView != GPU_FORMAT_UNDEFINED) {
-    bindingType = GPU_BINDING_TEXEL_BUFFER;
+  if (binding && binding->bindingType == GPU_BINDING_READ_ONLY_STORAGE_BUFFER
+      && binding->bufferLayout.texelView != GPU_FORMAT_UNDEFINED)
     texelFormat = binding->bufferLayout.texelView;
-  }
 
   if (!writeContext || !writeContext->valid || !binding
       || !vk__descriptorType(bindingType,
@@ -1011,7 +1032,7 @@ vk__writeDescriptor(void                          *context,
       }
 
       imageInfo->imageView   = view->view;
-      imageInfo->imageLayout = binding->bindingType == GPU_BINDING_STORAGE_TEXTURE
+      imageInfo->imageLayout = bindingType == GPU_BINDING_STORAGE_TEXTURE
                                || (gpuTexture->usage & GPU_TEXTURE_USAGE_STORAGE) != 0u
           ? VK_IMAGE_LAYOUT_GENERAL
           : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1095,14 +1116,12 @@ vk__writeDescriptorBuffer(void                          *context,
   layout       = group ? group->layout : NULL;
 
   /* texel reads: a read-only storage binding whose layout names a view is that view */
-  GPUBindingType bindingType = binding ? binding->bindingType : GPU_BINDING_UNIFORM_BUFFER;
+  GPUBindingType bindingType = binding ? vk__viewBindingType(binding) : GPU_BINDING_UNIFORM_BUFFER;
   GPUFormat      texelFormat = binding ? binding->texelFormat : GPU_FORMAT_UNDEFINED;
 
-  if (binding && bindingType == GPU_BINDING_READ_ONLY_STORAGE_BUFFER
-      && binding->bufferLayout.texelView != GPU_FORMAT_UNDEFINED) {
-    bindingType = GPU_BINDING_TEXEL_BUFFER;
+  if (binding && binding->bindingType == GPU_BINDING_READ_ONLY_STORAGE_BUFFER
+      && binding->bufferLayout.texelView != GPU_FORMAT_UNDEFINED)
     texelFormat = binding->bufferLayout.texelView;
-  }
 
   if (!writeContext || !writeContext->valid || !binding || !layout
       || !layout->gpuDevice || !layout->gpuDevice->getDescriptor
@@ -1197,7 +1216,7 @@ vk__writeDescriptorBuffer(void                          *context,
       }
 
       imageInfo.imageView   = view->view;
-      imageInfo.imageLayout = binding->bindingType == GPU_BINDING_STORAGE_TEXTURE
+      imageInfo.imageLayout = bindingType == GPU_BINDING_STORAGE_TEXTURE
                               || (gpuTexture->usage & GPU_TEXTURE_USAGE_STORAGE) != 0u
           ? VK_IMAGE_LAYOUT_GENERAL
           : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

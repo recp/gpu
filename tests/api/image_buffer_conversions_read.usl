@@ -1,0 +1,30 @@
+/* every code of each unorm and snorm width read back as floats by the
+ * device's own conversion: read-only images are textures */
+
+kern(16, 16) image_buffer_conversions_read_cs(
+  bytes:     image2d<r8unorm, read>      #texture(0),
+  sbytes:    image2d<r8snorm, read>      #texture(1),
+  quads:     image2d<rgba8unorm, read>   #texture(2),
+  shorts:    image2d<r16unorm, read>     #texture(3),
+  sshorts:   image2d<r16snorm, read>     #texture(4),
+  squads:    image2d<rgba16snorm, read>  #texture(5),
+  tens:      image2d<rgb10a2unorm, read> #texture(6),
+  inout out: [float4]                    #buffer(7),
+  pixel:     uint2                       #global_id
+) {
+  let w = bytes.get_width()
+  let h = bytes.get_height()
+
+  if (pixel.x >= w || pixel.y >= h) { return }
+
+  let n = w * h
+  let i = pixel.y * w + pixel.x
+
+  out[i]          = bytes.read(pixel)
+  out[n + i]      = sbytes.read(pixel)
+  out[2u * n + i] = quads.read(pixel)
+  out[3u * n + i] = shorts.read(pixel)
+  out[4u * n + i] = sshorts.read(pixel)
+  out[5u * n + i] = squads.read(pixel)
+  out[6u * n + i] = tens.read(pixel)
+}

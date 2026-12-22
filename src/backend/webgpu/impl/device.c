@@ -1058,6 +1058,10 @@ webgpu_requestDevice(GPUAdapter                     *adapter,
     webgpu_hasWGSLLanguageFeature(adapter,
                                   WGPUWGSLLanguageFeatureName_ReadonlyAndReadwriteStorageTextures);
   request->device->uslStorageExtFormats = webgpu_tier1Storage(adapter);
+#elif GPU_WEBGPU_PROVIDER_WGPU_NATIVE
+  /* the extended formats' storage as the caps report it (naga reads their
+   * WGSL names): without, emulated in the shaders too */
+  request->device->uslStorageExtFormats = webgpu_tier1Storage(adapter);
 #endif
 
   descriptor.label = webgpuString("gpu-webgpu-device");

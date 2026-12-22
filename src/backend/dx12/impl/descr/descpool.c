@@ -1600,6 +1600,12 @@ dx12__bindGroupDescriptorOffset(const GPUBindGroupDX12        *group,
   return true;
 }
 
+static bool
+dx12__tableBinding(const GPUBindGroupDX12 *group, const GPUBindGroupBindingView *binding) {
+  return binding->layoutEntryIndex < group->entryCount
+         && group->descriptorOffsets[binding->layoutEntryIndex] != UINT32_MAX;
+}
+
 static void
 dx12__bufferAlignments(GPUBindingType                type,
                        const GPUBufferBindingLayout *layout,
@@ -1787,9 +1793,10 @@ dx12__writeBindGroup(void                          *context,
         return;
       }
 
-      if (dx12__resourceTableBindingType(writeContext->group->device,
-                                         binding->bindingType,
-                                         binding->arrayCount)) {
+      /* where the layout put it: a storage texture the device emulates
+       * binds its buffer in the texture's slot of the table */
+
+      if (dx12__tableBinding(writeContext->group, binding)) {
         if (!dx12__bindGroupDescriptorOffset(writeContext->group,
                                              binding,
                                              false,
@@ -2715,12 +2722,14 @@ dx12__bindRoot(void *context, const GPUBindGroupBindingView *binding) {
       break;
     }
     case GPU_BINDING_STORAGE_BUFFER: {
-      writeRoot = binding->arrayCount == 1u
-                      ? dx12__findRootBinding(bindContext->layout,
-                                              bindContext->groupIndex,
-                                              binding->binding,
-                                              binding->bindingType)
-                      : NULL;
+      /* in the table: arrays, and the buffers of storage textures the device emulates */
+      tableBinding = dx12__tableBinding(bindContext->group, binding);
+      writeRoot    = !tableBinding
+                       ? dx12__findRootBinding(bindContext->layout,
+                                               bindContext->groupIndex,
+                                               binding->binding,
+                                               binding->bindingType)
+                       : NULL;
       writeBuffer = binding->buffer ? binding->buffer->_priv : NULL;
 
       if (binding->kind != GPUBindKindBuffer) {
@@ -2734,7 +2743,7 @@ dx12__bindRoot(void *context, const GPUBindGroupBindingView *binding) {
       }
 
       if (binding->buffer->device != bindContext->device
-          || (binding->arrayCount == 1u && !writeRoot)
+          || (!tableBinding && !writeRoot)
           || !bufferHasUsage(binding->buffer, GPU_BUFFER_USAGE_STORAGE)
           || !dx12__transitionStorageBuffer(bindContext->commandList, writeBuffer)
           || binding->offset > UINT64_MAX - writeBuffer->gpuAddress) {
@@ -2742,7 +2751,7 @@ dx12__bindRoot(void *context, const GPUBindGroupBindingView *binding) {
         return;
       }
 
-      if (binding->arrayCount > 1u) {
+      if (tableBinding) {
         uint32_t writeOffset;
 
         if (binding->hasDynamicOffset

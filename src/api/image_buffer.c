@@ -180,11 +180,70 @@ deviceEmulatesStorage(const GPUDevice *device, GPUFormat format, GPUStorageTextu
          != 0u;
 }
 
+GPU_HIDE
+bool
+deviceSamplesStorageReads(const GPUDevice *device, GPUFormat format, GPUStorageTextureAccess access) {
+  uint32_t texel;
+
+  return device && access == GPU_STORAGE_TEXTURE_ACCESS_READ_ONLY && (texel = imageBufferTexelFormat(format))
+         && ((device->imageBufferWriteFormats | device->imageSampledReads) & (UINT64_C(1) << texel)) != 0u;
+}
+
+/* WGSL's read-only storage textures: none without the language feature,
+ * bgra8unorm's write-only, the extended formats' only with their feature.
+ * the others sample (as USL's WGSL declares them) */
+
+static bool
+ib_wgslExtendedStorage(uint32_t texel) {
+  switch (texel) {
+    case USL_RUNTIME_TEXEL_FORMAT_RGBA8_UNORM:
+    case USL_RUNTIME_TEXEL_FORMAT_RGBA8_SNORM:
+    case USL_RUNTIME_TEXEL_FORMAT_RGBA8_UINT:
+    case USL_RUNTIME_TEXEL_FORMAT_RGBA8_SINT:
+    case USL_RUNTIME_TEXEL_FORMAT_RGBA16_UINT:
+    case USL_RUNTIME_TEXEL_FORMAT_RGBA16_SINT:
+    case USL_RUNTIME_TEXEL_FORMAT_RGBA16_FLOAT:
+    case USL_RUNTIME_TEXEL_FORMAT_R32_UINT:
+    case USL_RUNTIME_TEXEL_FORMAT_R32_SINT:
+    case USL_RUNTIME_TEXEL_FORMAT_R32_FLOAT:
+    case USL_RUNTIME_TEXEL_FORMAT_RG32_UINT:
+    case USL_RUNTIME_TEXEL_FORMAT_RG32_SINT:
+    case USL_RUNTIME_TEXEL_FORMAT_RG32_FLOAT:
+    case USL_RUNTIME_TEXEL_FORMAT_RGBA32_UINT:
+    case USL_RUNTIME_TEXEL_FORMAT_RGBA32_SINT:
+    case USL_RUNTIME_TEXEL_FORMAT_RGBA32_FLOAT:
+    case USL_RUNTIME_TEXEL_FORMAT_BGRA8_UNORM:
+      return false;
+    default:
+      return true;
+  }
+}
+
+static uint64_t
+ib_wgslSampledReads(const GPUDevice *device, const GPUApi *api) {
+  uint64_t reads;
+  uint32_t i, texel;
+
+  if (!api || api->backend != GPU_BACKEND_WEBGPU)
+    return 0u;
+
+  reads = 0u;
+
+  for (i = 0u; i < GPU_ARRAY_LEN(gpu_imageBufferFormats); i++) {
+    texel = gpu_imageBufferFormats[i].texel;
+
+    if (!device->uslStorageExtAccess || texel == USL_RUNTIME_TEXEL_FORMAT_BGRA8_UNORM
+        || (!device->uslStorageExtFormats && ib_wgslExtendedStorage(texel)))
+      reads |= UINT64_C(1) << texel;
+  }
+
+  return reads;
+}
+
 /* GPU_IMAGE_BUFFERS=1 emulates every format's read-write images it can, as a
  * device without read-write textures would; =2 their write-only images too,
- * as one without storage textures would (where read-only ones can read a
- * texture that samples: not on backends binding every storage image
- * read-write); =0 none. -1: not set */
+ * as one without storage textures would (its read-only ones reading a texture
+ * that samples); =0 none. -1: not set */
 
 static int
 ib_forced(void) {
@@ -196,13 +255,13 @@ ib_forced(void) {
 }
 
 /* a format the backend samples but has no storage texture of: its storage
- * images are buffers on backends whose read-only storage images read a
- * texture that samples (a backend binding every storage image read-write
- * reads them as storage images: none of this there) */
+ * images are buffers, its read-only ones textures that sample. not on CUDA,
+ * whose kernel parameters follow the reflection's plan, where a read-only
+ * image is a surface */
 
 static bool
 ib_samplesReads(const GPUApi *api) {
-  return api && !api->storageAlwaysReadWrite;
+  return api && api->backend != GPU_BACKEND_CUDA;
 }
 
 GPU_HIDE
@@ -224,6 +283,7 @@ initImageBufferDevice(GPUDevice *device) {
 
   device->imageBufferFormats      = 0u;
   device->imageBufferWriteFormats = 0u;
+  device->imageSampledReads       = 0u;
   device->_imageBuffers           = NULL;
   device->_imageBufferLock        = NULL;
   device->_imageBufferGeneration  = 0u;
@@ -234,11 +294,14 @@ initImageBufferDevice(GPUDevice *device) {
   writes = 0u;
   api    = deviceApi(device);
 
+  device->imageSampledReads = ib_wgslSampledReads(device, api);
+
   if (forced == 0)
     return;
 
-  /* nothing to find, and each format's query can be a driver round trip */
-  if (forced < 0 && api && api->storageAlwaysReadWrite)
+  /* nothing to find: storage images there read and write, and the formats
+   * it has no storage of aren't emulated */
+  if (forced < 0 && api && api->storageAlwaysReadWrite && !ib_samplesReads(api))
     return;
 
   for (i = 0u; i < GPU_ARRAY_LEN(gpu_imageBufferFormats); i++) {
@@ -310,16 +373,20 @@ imageBufferTextureUsage(const GPUDevice *device, const GPUTextureCreateInfo *inf
   return info->usage | GPU_TEXTURE_USAGE_COPY_SRC | GPU_TEXTURE_USAGE_COPY_DST;
 }
 
-/* its read-only storage bindings read it as a texture that samples */
+/* its read-only storage bindings read it as a texture that samples; with no
+ * storage of its format at all, the buffer is its storage */
 
 GPU_HIDE
 GPUTextureUsageFlags
 imageBufferNativeUsage(const GPUDevice *device, GPUFormat format, GPUTextureUsageFlags usage) {
   if (!(usage & GPU_TEXTURE_USAGE_STORAGE)
-      || !deviceEmulatesStorage(device, format, GPU_STORAGE_TEXTURE_ACCESS_WRITE_ONLY))
+      || !deviceSamplesStorageReads(device, format, GPU_STORAGE_TEXTURE_ACCESS_READ_ONLY))
     return usage;
 
-  return (usage & ~(GPUTextureUsageFlags)GPU_TEXTURE_USAGE_STORAGE) | GPU_TEXTURE_USAGE_SAMPLED;
+  if (deviceEmulatesStorage(device, format, GPU_STORAGE_TEXTURE_ACCESS_WRITE_ONLY))
+    usage &= ~(GPUTextureUsageFlags)GPU_TEXTURE_USAGE_STORAGE;
+
+  return usage | GPU_TEXTURE_USAGE_SAMPLED;
 }
 
 /* a header row's first texels: width, height, pitch in texels, layers (or
@@ -969,10 +1036,12 @@ ib_copyRuns(GPUTransferPassEncoder *pass, GPUApi *api, GPUImageBuffer *ib, bool 
 }
 
 /* outside a pass: the layers in range of levels in 'mips' newer on one side
- * copied to the other, between barriers over both */
+ * copied to the other, between barriers over both. 'next': the texture's use
+ * after, for one with no storage of its own (one layout for that use) */
 
 static void
-ib_copy(GPUCommandBuffer *cmdb, GPUImageBuffer *ib, bool toTexture, uint32_t mips, uint32_t layer, uint32_t count) {
+ib_copy(GPUCommandBuffer *cmdb, GPUImageBuffer *ib, bool toTexture, uint32_t mips, uint32_t layer, uint32_t count,
+        GPUAccessMask next) {
   GPUTransferPassEncoder *pass;
   GPUTextureBarrier       texture;
   GPUBufferBarrier        buffer;
@@ -1018,7 +1087,9 @@ ib_copy(GPUCommandBuffer *cmdb, GPUImageBuffer *ib, bool toTexture, uint32_t mip
   buffer.srcAccess  = buffer.dstAccess;
   buffer.dstAccess  = GPU_ACCESS_SHADER_READ | GPU_ACCESS_SHADER_WRITE;
   texture.srcAccess = texture.dstAccess;
-  texture.dstAccess = ib_textureAccess(t, GPU_ACCESS_SHADER_READ | GPU_ACCESS_SHADER_WRITE | GPU_ACCESS_TRANSFER_READ);
+  texture.dstAccess = ib_textureAccess(t, (t->usage & GPU_TEXTURE_USAGE_STORAGE)
+                                            ? GPU_ACCESS_SHADER_READ | GPU_ACCESS_SHADER_WRITE | GPU_ACCESS_TRANSFER_READ
+                                            : next);
   batch.srcStages   = GPU_STAGE_TRANSFER;
   batch.dstStages   = GPU_STAGE_COMPUTE | GPU_STAGE_FRAGMENT | GPU_STAGE_TRANSFER;
   GPUEncodeBarriers(cmdb, &batch);
@@ -1233,7 +1304,7 @@ static bool
 ib_sync(void *ctx, GPUImageBuffer *ib, const GPUImageBufferUse *use) {
   GPUImageBufferSync *sync = ctx;
 
-  ib_copy(sync->cmdb, ib, !use->readWrite, use->mips, use->layer, use->layerCount);
+  ib_copy(sync->cmdb, ib, !use->readWrite, use->mips, use->layer, use->layerCount, GPU_ACCESS_SHADER_READ);
   ib_writeViewCount(sync->cmdb, ib, use);
 
   return true;
@@ -1299,7 +1370,7 @@ imageBufferFlushTexture(GPUCommandBuffer *cmdb, GPUTexture *texture, uint32_t mi
   GPUImageBuffer *ib;
 
   if (cmdb && texture && (ib = texture->_imageBuffer))
-    ib_copy(cmdb, ib, true, ib_mipMask(ib, mipLevel, 1u), 0u, UINT32_MAX);
+    ib_copy(cmdb, ib, true, ib_mipMask(ib, mipLevel, 1u), 0u, UINT32_MAX, GPU_ACCESS_TRANSFER_READ);
 }
 
 static bool
@@ -1328,9 +1399,9 @@ imageBufferRenderSync(GPUCommandBuffer *cmdb, const GPURenderPassCreateInfo *inf
 
   for (ib = device->_imageBuffers; ib; ib = ib->next) {
     if (ib->bufferNewer && (ib->texture->_imageBufferRenderRead || ib_attachment(info, ib->texture)))
-      ib_copy(cmdb, ib, true, ib->bufferNewer, 0u, UINT32_MAX);
+      ib_copy(cmdb, ib, true, ib->bufferNewer, 0u, UINT32_MAX, GPU_ACCESS_SHADER_READ);
 
-    ib_copy(cmdb, ib, false, ib->textureNewer & ib->renderMips, 0u, UINT32_MAX);
+    ib_copy(cmdb, ib, false, ib->textureNewer & ib->renderMips, 0u, UINT32_MAX, GPU_ACCESS_SHADER_READ);
     ib_renderCounts(cmdb, ib);
   }
 

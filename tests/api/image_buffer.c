@@ -393,14 +393,16 @@ main(int argc, char **argv) {
   } else {
     ok = ib_run(&t);
 
-    /* the emulated path when asked for (a buffer each, made by its read-write binding), the native one otherwise */
+    /* the emulated path when asked for (a buffer each, made by its read-write binding; =2 write-only ones too),
+     * the native one otherwise */
 
     forced = getenv("GPU_IMAGE_BUFFERS");
+    forced = forced && (forced[0] == '1' || forced[0] == '2') ? forced : NULL;
 
-    if (forced && forced[0] == '1' && (!t.color->_imageBuffer || !t.array->_imageBuffer)) {
+    if (forced && (!t.color->_imageBuffer || !t.array->_imageBuffer)) {
       fprintf(stderr, "image buffer: textures not emulated\n");
       ok = 0;
-    } else if ((!forced || forced[0] != '1') && t.color->_imageBuffer) {
+    } else if (!forced && t.color->_imageBuffer) {
       fprintf(stderr, "image buffer: native rgba32float got a buffer\n");
       ok = 0;
     }

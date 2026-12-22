@@ -964,55 +964,6 @@ executionGraphEntryInfo(const ShaderEntryInfo            *entry,
 }
 
 static int
-webgpuStorageTier1(uint32_t format) {
-  switch (format) {
-    case USL_RUNTIME_TEXEL_FORMAT_RGBA8_UNORM:
-    case USL_RUNTIME_TEXEL_FORMAT_RGBA8_SNORM:
-    case USL_RUNTIME_TEXEL_FORMAT_RGBA8_UINT:
-    case USL_RUNTIME_TEXEL_FORMAT_RGBA8_SINT:
-    case USL_RUNTIME_TEXEL_FORMAT_RGBA16_UINT:
-    case USL_RUNTIME_TEXEL_FORMAT_RGBA16_SINT:
-    case USL_RUNTIME_TEXEL_FORMAT_RGBA16_FLOAT:
-    case USL_RUNTIME_TEXEL_FORMAT_R32_UINT:
-    case USL_RUNTIME_TEXEL_FORMAT_R32_SINT:
-    case USL_RUNTIME_TEXEL_FORMAT_R32_FLOAT:
-    case USL_RUNTIME_TEXEL_FORMAT_RG32_UINT:
-    case USL_RUNTIME_TEXEL_FORMAT_RG32_SINT:
-    case USL_RUNTIME_TEXEL_FORMAT_RG32_FLOAT:
-    case USL_RUNTIME_TEXEL_FORMAT_RGBA32_UINT:
-    case USL_RUNTIME_TEXEL_FORMAT_RGBA32_SINT:
-    case USL_RUNTIME_TEXEL_FORMAT_RGBA32_FLOAT:
-    case USL_RUNTIME_TEXEL_FORMAT_BGRA8_UNORM:
-      return 0;
-    default:
-      return format > USL_RUNTIME_TEXEL_FORMAT_UNKNOWN
-             && format < USL_RUNTIME_TEXEL_FORMAT_COUNT;
-  }
-}
-
-static int
-webgpuSampledReadImage(const GPUShaderLibrary   *library,
-                       const USLRuntimeResource *resource) {
-  const GPUDevice *device;
-
-  if (!library || !library->_api
-      || library->_api->backend != GPU_BACKEND_WEBGPU
-      || !(device = library->_device) || !resource
-      || resource->access != USL_RUNTIME_IMAGE_ACCESS_READ) {
-    return 0;
-  }
-
-  /* as the WGSL reads it: no read-only storage of the format here (bgra8unorm's
-   * is write-only; the write atom's formats have none) samples */
-  return !device->uslStorageExtAccess
-         || resource->type.texel_format == USL_RUNTIME_TEXEL_FORMAT_BGRA8_UNORM
-         || (webgpuStorageTier1(resource->type.texel_format)
-             && !device->uslStorageExtFormats)
-         || (resource->type.texel_format < 64u
-             && ((device->imageBufferWriteFormats >> resource->type.texel_format) & 1u));
-}
-
-static int
 bindingTypeFromUSLResource(const GPUShaderLibrary   *library,
                            const USLRuntimeResource *resource,
                            GPUBindingType           *outType) {
@@ -1042,9 +993,10 @@ bindingTypeFromUSLResource(const GPUShaderLibrary   *library,
                    : GPU_BINDING_SAMPLED_TEXTURE;
       return 1;
     case USL_RUNTIME_RESOURCE_IMAGE:
-      *outType = resource->access == USL_RUNTIME_IMAGE_ACCESS_READ
-                 && (typeKind == USL_RUNTIME_TYPE_TEXTURE
-                     || webgpuSampledReadImage(library, resource))
+      /* as declared: a read-only image a backend reads as a texture that
+       * samples (no storage of its format, WebGPU's sampled reads) binds as
+       * one there, its layout's storage texture standing for it */
+      *outType = resource->access == USL_RUNTIME_IMAGE_ACCESS_READ && typeKind == USL_RUNTIME_TYPE_TEXTURE
                    ? GPU_BINDING_SAMPLED_TEXTURE
                    : GPU_BINDING_STORAGE_TEXTURE;
       return 1;

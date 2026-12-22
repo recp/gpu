@@ -108,6 +108,13 @@ GPU_HIDE
 bool
 deviceEmulatesStorage(const GPUDevice *device, GPUFormat format, GPUStorageTextureAccess access);
 
+/* a read-only storage binding the shader reads as a texture that samples (a
+ * format with no storage, WGSL's sampled reads), so it binds as one. */
+
+GPU_HIDE
+bool
+deviceSamplesStorageReads(const GPUDevice *device, GPUFormat format, GPUStorageTextureAccess access);
+
 /* a format with no storage texture the adapter's devices emulate storage
  * for, as its native caps say: GPUGetFormatCapabilities reports it storage. */
 

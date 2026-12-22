@@ -532,7 +532,7 @@ if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
   endforeach()
 endif()
 
-if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+if((GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS") OR (GPU_BUILD_VULKAN AND NOT EMSCRIPTEN))
   gpu_add_usl_fixtures(GPU_IMAGE_BUFFER_FIXTURES metal api-image-buffer
     "${CMAKE_CURRENT_SOURCE_DIR}/image_buffer.usl"
     "${CMAKE_CURRENT_SOURCE_DIR}/image_buffer_sample.usl")
@@ -541,25 +541,11 @@ if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
 
   set_target_properties(gpu-image-buffer-test PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
-  target_compile_options(gpu-image-buffer-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+  if(NOT MSVC)
+    target_compile_options(gpu-image-buffer-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+  endif()
 
   target_link_libraries(gpu-image-buffer-test PRIVATE gpu)
-
-  foreach(mode classic metal4)
-    foreach(path native emulated)
-      if(path STREQUAL "emulated")
-        set(imageBuffers 1)
-      else()
-        set(imageBuffers 0)
-      endif()
-
-      add_test(NAME image-buffer-${path}-${mode}
-        COMMAND gpu-image-buffer-test ${GPU_IMAGE_BUFFER_FIXTURES})
-      set_tests_properties(image-buffer-${path}-${mode} PROPERTIES
-        ENVIRONMENT "GPU_METAL_MODE=${mode};GPU_IMAGE_BUFFERS=${imageBuffers};MTL_DEBUG_LAYER=1"
-        SKIP_RETURN_CODE 77 LABELS "storage;image-buffer" TIMEOUT 30 RUN_SERIAL TRUE)
-    endforeach()
-  endforeach()
 
   # every shape and format a buffer stands in for: as the device has them
   # (formats without read-write textures emulated) and all emulated
@@ -577,9 +563,29 @@ if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
 
   set_target_properties(gpu-image-buffer-formats-test PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
-  target_compile_options(gpu-image-buffer-formats-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+  if(NOT MSVC)
+    target_compile_options(gpu-image-buffer-formats-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+  endif()
 
   target_link_libraries(gpu-image-buffer-formats-test PRIVATE gpu)
+endif()
+
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  foreach(mode classic metal4)
+    foreach(path native emulated)
+      if(path STREQUAL "emulated")
+        set(imageBuffers 1)
+      else()
+        set(imageBuffers 0)
+      endif()
+
+      add_test(NAME image-buffer-${path}-${mode}
+        COMMAND gpu-image-buffer-test ${GPU_IMAGE_BUFFER_FIXTURES})
+      set_tests_properties(image-buffer-${path}-${mode} PROPERTIES
+        ENVIRONMENT "GPU_METAL_MODE=${mode};GPU_IMAGE_BUFFERS=${imageBuffers};MTL_DEBUG_LAYER=1"
+        SKIP_RETURN_CODE 77 LABELS "storage;image-buffer" TIMEOUT 30 RUN_SERIAL TRUE)
+    endforeach()
+  endforeach()
 
   foreach(mode classic metal4)
     foreach(path device emulated)
@@ -595,6 +601,34 @@ if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
         ENVIRONMENT "GPU_METAL_MODE=${mode};GPU_IMAGE_BUFFERS=${imageBuffers};MTL_DEBUG_LAYER=1"
         SKIP_RETURN_CODE 77 LABELS "storage;image-buffer" TIMEOUT 30 RUN_SERIAL TRUE)
     endforeach()
+  endforeach()
+endif()
+
+# the same on Vulkan: as the device has them, every read-write image a
+# buffer (=1), and every write-only one too, its read-only ones sampled (=2)
+
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  set(gpu_image_buffer_vulkan_env "")
+  if(DEFINED GPU_VULKAN_ICD AND EXISTS "${GPU_VULKAN_ICD}")
+    set(gpu_image_buffer_vulkan_env "VK_ICD_FILENAMES=${GPU_VULKAN_ICD};")
+  endif()
+
+  foreach(path device emulated writes)
+    if(path STREQUAL "emulated")
+      set(imageBuffers 1)
+    elseif(path STREQUAL "writes")
+      set(imageBuffers 2)
+    else()
+      set(imageBuffers "")
+    endif()
+
+    add_test(NAME image-buffer-vulkan-${path}
+      COMMAND gpu-image-buffer-test ${GPU_IMAGE_BUFFER_FIXTURES})
+    add_test(NAME image-buffer-formats-vulkan-${path}
+      COMMAND gpu-image-buffer-formats-test ${GPU_IMAGE_BUFFER_FORMAT_FIXTURES})
+    set_tests_properties(image-buffer-vulkan-${path} image-buffer-formats-vulkan-${path} PROPERTIES
+      ENVIRONMENT "${gpu_image_buffer_vulkan_env}GPU_IMAGE_BUFFERS=${imageBuffers}"
+      SKIP_RETURN_CODE 77 LABELS "storage;image-buffer;vulkan" TIMEOUT 60 RUN_SERIAL TRUE)
   endforeach()
 endif()
 
@@ -727,14 +761,20 @@ if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
 endif()
 
 if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
-  add_test(NAME image-buffer-writes-vulkan
-    COMMAND gpu-image-buffer-writes-test vulkan any ${GPU_IMAGE_BUFFER_WRITES_FIXTURES})
   set(gpu_image_buffer_writes_env "")
   if(DEFINED GPU_VULKAN_ICD AND EXISTS "${GPU_VULKAN_ICD}")
-    set(gpu_image_buffer_writes_env "VK_ICD_FILENAMES=${GPU_VULKAN_ICD}")
+    set(gpu_image_buffer_writes_env "VK_ICD_FILENAMES=${GPU_VULKAN_ICD};")
   endif()
+
+  add_test(NAME image-buffer-writes-vulkan
+    COMMAND gpu-image-buffer-writes-test vulkan any ${GPU_IMAGE_BUFFER_WRITES_FIXTURES})
+  add_test(NAME image-buffer-writes-vulkan-emulated
+    COMMAND gpu-image-buffer-writes-test vulkan emulated ${GPU_IMAGE_BUFFER_WRITES_FIXTURES})
   set_tests_properties(image-buffer-writes-vulkan PROPERTIES
     ENVIRONMENT "${gpu_image_buffer_writes_env}"
+    SKIP_RETURN_CODE 77 LABELS "storage;image-buffer;vulkan" TIMEOUT 60 RUN_SERIAL TRUE)
+  set_tests_properties(image-buffer-writes-vulkan-emulated PROPERTIES
+    ENVIRONMENT "${gpu_image_buffer_writes_env}GPU_IMAGE_BUFFERS=2"
     SKIP_RETURN_CODE 77 LABELS "storage;image-buffer;vulkan" TIMEOUT 60 RUN_SERIAL TRUE)
 endif()
 
@@ -753,6 +793,85 @@ if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
     set_tests_properties(image-buffer-writes-webgpu-${tiers} PROPERTIES
       ENVIRONMENT "${writesEnv}"
       SKIP_RETURN_CODE 77 LABELS "storage;image-buffer;webgpu" TIMEOUT 60 RUN_SERIAL TRUE)
+  endforeach()
+endif()
+
+# unorm and snorm conversions bit for bit against exact rounding, through the
+# device's textures and through buffers standing in for them (GPU_IMAGE_BUFFERS=2
+# makes buffers of every format's write-only and read-write images)
+
+gpu_add_usl_fixtures(GPU_IMAGE_BUFFER_CONVERSIONS_FIXTURES metal api-image-buffer-conversions
+  "${CMAKE_CURRENT_SOURCE_DIR}/image_buffer_conversions.usl"
+  "${CMAKE_CURRENT_SOURCE_DIR}/image_buffer_conversions_read.usl"
+  "${CMAKE_CURRENT_SOURCE_DIR}/image_buffer_conversions_rw.usl")
+
+add_executable(gpu-image-buffer-conversions-test image_buffer_conversions.c runner.c
+  ${GPU_IMAGE_BUFFER_CONVERSIONS_FIXTURES})
+
+set_target_properties(gpu-image-buffer-conversions-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-image-buffer-conversions-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-image-buffer-conversions-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-image-buffer-conversions-test PRIVATE gpu)
+
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  foreach(mode classic metal4)
+    foreach(path device emulated)
+      if(path STREQUAL "emulated")
+        set(imageBuffers 2)
+      else()
+        set(imageBuffers "")
+      endif()
+
+      add_test(NAME image-buffer-conversions-${path}-${mode}
+        COMMAND gpu-image-buffer-conversions-test metal ${path} ${GPU_IMAGE_BUFFER_CONVERSIONS_FIXTURES})
+      set_tests_properties(image-buffer-conversions-${path}-${mode} PROPERTIES
+        ENVIRONMENT "GPU_METAL_MODE=${mode};GPU_IMAGE_BUFFERS=${imageBuffers};MTL_DEBUG_LAYER=1"
+        SKIP_RETURN_CODE 77 LABELS "storage;image-buffer" TIMEOUT 60 RUN_SERIAL TRUE)
+    endforeach()
+  endforeach()
+endif()
+
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  set(gpu_image_buffer_conversions_icd "")
+  if(DEFINED GPU_VULKAN_ICD AND EXISTS "${GPU_VULKAN_ICD}")
+    set(gpu_image_buffer_conversions_icd "VK_ICD_FILENAMES=${GPU_VULKAN_ICD}")
+  endif()
+
+  foreach(path device emulated)
+    if(path STREQUAL "emulated")
+      set(imageBuffers 2)
+    else()
+      set(imageBuffers "")
+    endif()
+
+    add_test(NAME image-buffer-conversions-vulkan-${path}
+      COMMAND gpu-image-buffer-conversions-test vulkan ${path} ${GPU_IMAGE_BUFFER_CONVERSIONS_FIXTURES})
+    set_tests_properties(image-buffer-conversions-vulkan-${path} PROPERTIES
+      ENVIRONMENT "${gpu_image_buffer_conversions_icd};GPU_IMAGE_BUFFERS=${imageBuffers}"
+      SKIP_RETURN_CODE 77 LABELS "storage;image-buffer;vulkan" TIMEOUT 120 RUN_SERIAL TRUE)
+  endforeach()
+endif()
+
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  foreach(path device emulated)
+    if(path STREQUAL "emulated")
+      set(conversionsEnv "GPU_IMAGE_BUFFERS=2")
+      set(conversionsPath emulated)
+    else()
+      set(conversionsEnv "")
+      set(conversionsPath device)
+    endif()
+
+    add_test(NAME image-buffer-conversions-webgpu-${path}
+      COMMAND gpu-image-buffer-conversions-test webgpu ${conversionsPath} ${GPU_IMAGE_BUFFER_CONVERSIONS_FIXTURES})
+    set_tests_properties(image-buffer-conversions-webgpu-${path} PROPERTIES
+      ENVIRONMENT "${conversionsEnv}"
+      SKIP_RETURN_CODE 77 LABELS "storage;image-buffer;webgpu" TIMEOUT 120 RUN_SERIAL TRUE)
   endforeach()
 endif()
 

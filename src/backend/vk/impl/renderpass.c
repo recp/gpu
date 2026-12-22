@@ -1770,6 +1770,11 @@ vk_textureBarrierLayout(const GPUTexture *texture, GPUAccessMask access, bool so
     return source ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
   }
 
+  /* no storage of its own (its storage is a buffer): shaders only sample it */
+  if ((access & GPU_ACCESS_SHADER_WRITE) != 0u && (texture->usage & GPU_TEXTURE_USAGE_STORAGE) == 0u) {
+    access = (access & ~(GPUAccessMask)GPU_ACCESS_SHADER_WRITE) | GPU_ACCESS_SHADER_READ;
+  }
+
   categoryCount = (access & (GPU_ACCESS_SHADER_READ | GPU_ACCESS_SHADER_WRITE)) != 0u;
   categoryCount += (access & (GPU_ACCESS_COLOR_READ | GPU_ACCESS_COLOR_WRITE)) != 0u;
   categoryCount += (access & (GPU_ACCESS_DEPTH_READ | GPU_ACCESS_DEPTH_WRITE)) != 0u;

@@ -202,6 +202,8 @@ dx12__encodeTextureBarrier(GPUCommandBufferDX12    *command,
   D3D12_RESOURCE_BARRIER nativeBarrier;
   GPUTextureDX12        *texture;
   D3D12_RESOURCE_STATES  nextState;
+  GPUAccessMask          dstAccess;
+  bool                   storage;
 
   if (!command || !command->commandList || !barrier || !barrier->texture) {
     return;
@@ -221,9 +223,17 @@ dx12__encodeTextureBarrier(GPUCommandBufferDX12    *command,
     return;
   }
 
-  nextState = dx12__textureBarrierState(barrier->dstAccess, dstStages);
+  /* no storage of its own (its storage is a buffer): shaders only sample it */
+  storage   = (barrier->texture->usage & GPU_TEXTURE_USAGE_STORAGE) != 0u;
+  dstAccess = barrier->dstAccess;
 
-  if ((barrier->srcAccess & GPU_ACCESS_SHADER_WRITE) != 0u
+  if (!storage && (dstAccess & GPU_ACCESS_SHADER_WRITE) != 0u) {
+    dstAccess = (dstAccess & ~(GPUAccessMask)GPU_ACCESS_SHADER_WRITE) | GPU_ACCESS_SHADER_READ;
+  }
+
+  nextState = dx12__textureBarrierState(dstAccess, dstStages);
+
+  if (storage && (barrier->srcAccess & GPU_ACCESS_SHADER_WRITE) != 0u
       && (barrier->dstAccess & GPU_ACCESS_SHADER_WRITE) != 0u) {
     nativeBarrier = (D3D12_RESOURCE_BARRIER){0};
 
