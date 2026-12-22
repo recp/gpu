@@ -1,0 +1,15 @@
+/* writes the lane's value where the reductions of its subgroup agree, however wide it is */
+kern(64, 1, 1) subgroup_reduce_cs(
+    values: &[uint] #buffer(0) #group(0),
+    agreed: &mut [uint] #buffer(1) #group(0),
+    gid: uint #global_id) {
+  let value = values[gid as usize]
+  let low   = simd_min(value)
+  let high  = simd_max(value)
+  let first = simd_broadcast_first(value)
+  let lanes = simd_sum(1u)
+  let sound = lanes == simd_count(true) && simd_all(value >= low && value <= high)
+              && simd_any(value == low) && simd_any(value == high) && simd_any(value == first)
+              && simd_count(value == first) == 1u && simd_sum(value) >= low * lanes && simd_sum(value) <= high * lanes
+  agreed[gid as usize] = sound ? value : 0u
+}

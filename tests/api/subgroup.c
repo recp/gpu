@@ -27,6 +27,13 @@ typedef enum GPUSubgroupRunResult {
   GPU_SUBGROUP_RUN_UNSUPPORTED = 2
 } GPUSubgroupRunResult;
 
+/* devices may lack the last two */
+typedef enum GPUSubgroupRunKind {
+  GPU_SUBGROUP_RUN_SHUFFLE  = 0,
+  GPU_SUBGROUP_RUN_RELATIVE = 1,
+  GPU_SUBGROUP_RUN_REDUCE   = 2
+} GPUSubgroupRunKind;
+
 static int
 gpu_subgroupCreateBuffer(GPUDevice          *device,
                          GPUBufferUsageFlags usage,
@@ -97,12 +104,12 @@ gpu_subgroupValidateRelative(const GPULimits *limits,
 }
 
 static GPUSubgroupRunResult
-gpu_subgroupRun(GPUDevice       *device,
-                GPUQueue        *queue,
-                const GPULimits *limits,
-                const char      *bytecodePath,
-                const char      *entryPoint,
-                bool             relative) {
+gpu_subgroupRun(GPUDevice         *device,
+                GPUQueue          *queue,
+                const GPULimits   *limits,
+                const char        *bytecodePath,
+                const char        *entryPoint,
+                GPUSubgroupRunKind kind) {
   GPUComputePipelineCreateInfo pipelineInfo  = {0};
   GPUBindGroupCreateInfo       groupInfo     = {0};
   GPUQueueSubmitInfo           submitInfo    = {0};
@@ -140,7 +147,7 @@ gpu_subgroupRun(GPUDevice       *device,
                                                 bytecodeSize,
                                                 &library);
 
-  if (relative && libraryResult == GPU_ERROR_UNSUPPORTED && !library) {
+  if (kind != GPU_SUBGROUP_RUN_SHUFFLE && libraryResult == GPU_ERROR_UNSUPPORTED && !library) {
     result = GPU_SUBGROUP_RUN_UNSUPPORTED;
     goto cleanup;
   }
@@ -248,9 +255,16 @@ gpu_subgroupRun(GPUDevice       *device,
     goto cleanup;
   }
 
-  if (relative) {
+  if (kind == GPU_SUBGROUP_RUN_RELATIVE) {
     if (!gpu_subgroupValidateRelative(limits, input, output)) {
       goto cleanup;
+    }
+  } else if (kind == GPU_SUBGROUP_RUN_REDUCE) {
+    for (uint32_t readbackIndex = 0u; readbackIndex < GPU_SUBGROUP_TEST_VALUE_COUNT; readbackIndex++) {
+      if (output[readbackIndex] != input[readbackIndex]) {
+        fprintf(stderr, "subgroup reductions disagree at %u: %u\n", readbackIndex, output[readbackIndex]);
+        goto cleanup;
+      }
     }
   } else {
     for (uint32_t readbackIndex = 0u; readbackIndex < GPU_SUBGROUP_TEST_VALUE_COUNT; readbackIndex++) {
@@ -285,7 +299,8 @@ cleanup:
 int
 gpu_test_subgroup(GPUAdapter *adapter,
                   const char *bytecodePath,
-                  const char *relativeBytecodePath) {
+                  const char *relativeBytecodePath,
+                  const char *reduceBytecodePath) {
   GPUFeature             feature    = GPU_FEATURE_SUBGROUPS;
   GPUDeviceCreateInfo    deviceInfo = {0};
   GPUAdapterCapabilities adapterCaps;
@@ -299,7 +314,7 @@ gpu_test_subgroup(GPUAdapter *adapter,
     return 1;
   }
 
-  if (!bytecodePath || !relativeBytecodePath
+  if (!bytecodePath || !relativeBytecodePath || !reduceBytecodePath
       || GPUGetAdapterCapabilities(adapter, &adapterCaps) != GPU_OK
       || adapterCaps.limits.minSubgroupSize == 0u
       || adapterCaps.limits.maxSubgroupSize < adapterCaps.limits.minSubgroupSize) {
@@ -329,7 +344,7 @@ gpu_test_subgroup(GPUAdapter *adapter,
                           &deviceCaps.limits,
                           bytecodePath,
                           "subgroup_cs",
-                          false) == GPU_SUBGROUP_RUN_PASSED;
+                          GPU_SUBGROUP_RUN_SHUFFLE) == GPU_SUBGROUP_RUN_PASSED;
 
   if (ok) {
     result = gpu_subgroupRun(device,
@@ -337,10 +352,25 @@ gpu_test_subgroup(GPUAdapter *adapter,
                              &deviceCaps.limits,
                              relativeBytecodePath,
                              "subgroup_relative_cs",
-                             true);
+                             GPU_SUBGROUP_RUN_RELATIVE);
 
     if (result == GPU_SUBGROUP_RUN_UNSUPPORTED) {
       puts("subgroup relative shuffle skipped: unsupported adapter");
+    } else {
+      ok = result == GPU_SUBGROUP_RUN_PASSED;
+    }
+  }
+
+  if (ok) {
+    result = gpu_subgroupRun(device,
+                             queue,
+                             &deviceCaps.limits,
+                             reduceBytecodePath,
+                             "subgroup_reduce_cs",
+                             GPU_SUBGROUP_RUN_REDUCE);
+
+    if (result == GPU_SUBGROUP_RUN_UNSUPPORTED) {
+      puts("subgroup reductions skipped: unsupported adapter");
     } else {
       ok = result == GPU_SUBGROUP_RUN_PASSED;
     }

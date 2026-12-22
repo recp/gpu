@@ -48,6 +48,7 @@ typedef struct GPUApiTestContext {
   const char  *bufferDescriptorArrayDynamicBytecodePath;
   const char  *subgroupBytecodePath;
   const char  *subgroupRelativeBytecodePath;
+  const char  *subgroupReduceBytecodePath;
   const char  *subgroupMatrixBytecodePath;
   const char  *shaderF16BytecodePath;
   const char  *atomic64BytecodePath;
@@ -257,7 +258,8 @@ gpu_test_volume_texture_view(GPUDevice *device, const char *bytecodePath);
 int
 gpu_test_subgroup(GPUAdapter *adapter,
                   const char *bytecodePath,
-                  const char *relativeBytecodePath);
+                  const char *relativeBytecodePath,
+                  const char *reduceBytecodePath);
 
 int
 gpu_test_subgroup_matrix(GPUAdapter *adapter, const char *bytecodePath);

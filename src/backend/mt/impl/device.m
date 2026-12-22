@@ -307,8 +307,10 @@ mt_supportsSubgroupOperations(const GPUAdapter     *__restrict adapter,
   mt_probeSubgroups(adapterMT);
 
   if (adapterMT && adapterMT->subgroupReductions) {
-    supportedOperations |=
-      GPU_BACKEND_SUBGROUP_OPERATION_SHUFFLE_RELATIVE_BIT;
+    supportedOperations |= GPU_BACKEND_SUBGROUP_OPERATION_SHUFFLE_RELATIVE_BIT |
+                           GPU_BACKEND_SUBGROUP_OPERATION_ARITHMETIC_BIT |
+                           GPU_BACKEND_SUBGROUP_OPERATION_BALLOT_BIT |
+                           GPU_BACKEND_SUBGROUP_OPERATION_VOTE_BIT;
   }
 
   if (adapterMT && adapterMT->subgroupRelative) {

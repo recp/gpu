@@ -164,7 +164,10 @@ vk_subgroupOperationsFromGPU(GPUBackendSubgroupOperationFlags operations,
                              VkSubgroupFeatureFlags          *outOperations) {
   const GPUBackendSubgroupOperationFlags knownOperations = GPU_BACKEND_SUBGROUP_OPERATION_BASIC_BIT |
                                                            GPU_BACKEND_SUBGROUP_OPERATION_SHUFFLE_BIT |
-                                                           GPU_BACKEND_SUBGROUP_OPERATION_SHUFFLE_RELATIVE_BIT;
+                                                           GPU_BACKEND_SUBGROUP_OPERATION_SHUFFLE_RELATIVE_BIT |
+                                                           GPU_BACKEND_SUBGROUP_OPERATION_ARITHMETIC_BIT |
+                                                           GPU_BACKEND_SUBGROUP_OPERATION_BALLOT_BIT |
+                                                           GPU_BACKEND_SUBGROUP_OPERATION_VOTE_BIT;
   VkSubgroupFeatureFlags native;
 
   if (!outOperations || (operations & ~knownOperations) != 0u) {
@@ -184,6 +187,18 @@ vk_subgroupOperationsFromGPU(GPUBackendSubgroupOperationFlags operations,
   if ((operations &
        GPU_BACKEND_SUBGROUP_OPERATION_SHUFFLE_RELATIVE_BIT) != 0u) {
     native |= VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+  }
+
+  if ((operations & GPU_BACKEND_SUBGROUP_OPERATION_ARITHMETIC_BIT) != 0u) {
+    native |= VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  }
+
+  if ((operations & GPU_BACKEND_SUBGROUP_OPERATION_BALLOT_BIT) != 0u) {
+    native |= VK_SUBGROUP_FEATURE_BALLOT_BIT;
+  }
+
+  if ((operations & GPU_BACKEND_SUBGROUP_OPERATION_VOTE_BIT) != 0u) {
+    native |= VK_SUBGROUP_FEATURE_VOTE_BIT;
   }
 
   *outOperations = native;

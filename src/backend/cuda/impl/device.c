@@ -504,7 +504,10 @@ cuda_supportsSubgroupOperations(const GPUAdapter     *__restrict adapter,
   GPUAdapterCuda                        *native;
   const GPUBackendSubgroupOperationFlags supported = GPU_BACKEND_SUBGROUP_OPERATION_BASIC_BIT
                                                      | GPU_BACKEND_SUBGROUP_OPERATION_SHUFFLE_BIT
-                                                     | GPU_BACKEND_SUBGROUP_OPERATION_SHUFFLE_RELATIVE_BIT;
+                                                     | GPU_BACKEND_SUBGROUP_OPERATION_SHUFFLE_RELATIVE_BIT
+                                                     | GPU_BACKEND_SUBGROUP_OPERATION_ARITHMETIC_BIT
+                                                     | GPU_BACKEND_SUBGROUP_OPERATION_BALLOT_BIT
+                                                     | GPU_BACKEND_SUBGROUP_OPERATION_VOTE_BIT;
 
   native = cuda_adapter(adapter);
 

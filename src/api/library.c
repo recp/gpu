@@ -546,7 +546,10 @@ subgroupOperationsFromUSL(uint32_t                          uslOperations,
                           GPUBackendSubgroupOperationFlags *outOperations) {
   const uint32_t                   knownOperations = USL_RUNTIME_SUBGROUP_OPERATION_BASIC
                                                      | USL_RUNTIME_SUBGROUP_OPERATION_SHUFFLE
-                                                     | USL_RUNTIME_SUBGROUP_OPERATION_SHUFFLE_RELATIVE;
+                                                     | USL_RUNTIME_SUBGROUP_OPERATION_SHUFFLE_RELATIVE
+                                                     | USL_RUNTIME_SUBGROUP_OPERATION_ARITHMETIC
+                                                     | USL_RUNTIME_SUBGROUP_OPERATION_BALLOT
+                                                     | USL_RUNTIME_SUBGROUP_OPERATION_VOTE;
   GPUBackendSubgroupOperationFlags operations;
 
   if (!outOperations || (uslOperations & ~knownOperations) != 0u) {
@@ -565,6 +568,18 @@ subgroupOperationsFromUSL(uint32_t                          uslOperations,
 
   if ((uslOperations & USL_RUNTIME_SUBGROUP_OPERATION_SHUFFLE_RELATIVE) != 0u) {
     operations |= GPU_BACKEND_SUBGROUP_OPERATION_SHUFFLE_RELATIVE_BIT;
+  }
+
+  if ((uslOperations & USL_RUNTIME_SUBGROUP_OPERATION_ARITHMETIC) != 0u) {
+    operations |= GPU_BACKEND_SUBGROUP_OPERATION_ARITHMETIC_BIT;
+  }
+
+  if ((uslOperations & USL_RUNTIME_SUBGROUP_OPERATION_BALLOT) != 0u) {
+    operations |= GPU_BACKEND_SUBGROUP_OPERATION_BALLOT_BIT;
+  }
+
+  if ((uslOperations & USL_RUNTIME_SUBGROUP_OPERATION_VOTE) != 0u) {
+    operations |= GPU_BACKEND_SUBGROUP_OPERATION_VOTE_BIT;
   }
 
   *outOperations = operations;
