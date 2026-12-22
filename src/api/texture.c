@@ -354,6 +354,7 @@ GPUCreateTexture(GPUDevice                  *__restrict device,
                  const GPUTextureCreateInfo *__restrict info,
                  GPUTexture                **__restrict outTexture) {
   GPUTextureCreateInfo emulated;
+  GPUTextureUsageFlags usage, buffered;
   GPUApi              *api;
   GPUResult            result;
 
@@ -373,12 +374,20 @@ GPUCreateTexture(GPUDevice                  *__restrict device,
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
-  /* a texture whose read-write bindings are a buffer is copied to and from it */
+  /* a texture whose read-write bindings are a buffer is copied to and from
+   * it; with no storage of its format at all, the buffer is its storage */
 
-  if (device->imageBufferFormats && imageBufferTextureUsage(device, info) != info->usage) {
+  buffered = 0u;
+
+  if (device->imageBufferFormats) {
+    usage          = imageBufferTextureUsage(device, info);
     emulated       = *info;
-    emulated.usage = imageBufferTextureUsage(device, info);
-    info           = &emulated;
+    emulated.usage = imageBufferNativeUsage(device, info->format, usage);
+
+    if (emulated.usage != info->usage) {
+      buffered = usage & ~emulated.usage;
+      info     = &emulated;
+    }
   }
 
   result = api->texture.create(device, info, outTexture);
@@ -391,7 +400,8 @@ GPUCreateTexture(GPUDevice                  *__restrict device,
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
-  (*outTexture)->device = device;
+  (*outTexture)->device            = device;
+  (*outTexture)->_imageBufferUsage = buffered;
 
   return GPU_OK;
 }
@@ -492,7 +502,7 @@ GPUGetTextureInfo(GPUTexture     *__restrict texture,
   outInfo->depthOrLayers = texture->depthOrLayers;
   outInfo->mipLevelCount = texture->mipLevelCount;
   outInfo->sampleCount   = texture->sampleCount;
-  outInfo->usage         = texture->usage;
+  outInfo->usage         = texture->usage | texture->_imageBufferUsage;
 
   return GPU_OK;
 }

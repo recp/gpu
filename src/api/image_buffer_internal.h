@@ -23,11 +23,16 @@
  * atom), and every storage texture of such a format keeps a buffer beside
  * it, laid out as USL reads it: per mip level and layer (or 3d slice) a
  * header row, then the rows; a view binds at its level's and layer's header.
+ * a format the device samples but has no storage texture for at all (on
+ * webgpu a tier-one format without texture-formats-tier1) has its write-only
+ * bindings emulated too (USL's image_buffer_write atom): its textures are
+ * made sampled instead of storage, read-only bindings read them as textures.
  *
- * a read-write binding binds the buffer instead of the texture (made at the
- * texture's first read-write binding, so a texture never bound so costs
- * nothing). every other use (sampled, read-only or write-only storage,
- * copies, attachments) sees the texture. a mip level is copied from one to
+ * a read-write binding (and a write-only one of a format with no storage)
+ * binds the buffer instead of the texture (made at the texture's first such
+ * binding, so a texture never bound so costs nothing). every other use
+ * (sampled, read-only or write-only storage, copies, attachments) sees the
+ * texture. a mip level is copied from one to
  * the other only when it was written there and is used here next, in
  * command order: before a compute dispatch (its pass is split around the
  * copy), before a render pass (also into the buffer for read-write render
@@ -75,7 +80,9 @@ typedef struct GPUImageBuffer {
   GPUImageBufferMip      mips[];
 } GPUImageBuffer;
 
-/* the read-write formats this device emulates, as USL texel format bits (0: none). */
+/* the formats this device emulates, as USL texel format bits (0: none):
+ * imageBufferFormats those whose read-write bindings are buffers, and
+ * imageBufferWriteFormats (some of them) those whose write-only ones are too. */
 
 GPU_HIDE
 void
@@ -95,6 +102,19 @@ GPU_HIDE
 bool
 deviceEmulatesReadWrite(const GPUDevice *device, GPUFormat format);
 
+/* a storage binding of this access the device binds the buffer for. */
+
+GPU_HIDE
+bool
+deviceEmulatesStorage(const GPUDevice *device, GPUFormat format, GPUStorageTextureAccess access);
+
+/* a format with no storage texture the adapter's devices emulate storage
+ * for, as its native caps say: GPUGetFormatCapabilities reports it storage. */
+
+GPU_HIDE
+bool
+imageBufferEmulatesStorage(const GPUAdapter *adapter, GPUFormat format, const GPUFormatCapabilities *native);
+
 /* a texture's usage with what its buffer copies need, before it is created;
  * the buffer itself comes with the texture's first read-write binding. */
 
@@ -102,11 +122,19 @@ GPU_HIDE
 GPUTextureUsageFlags
 imageBufferTextureUsage(const GPUDevice *device, const GPUTextureCreateInfo *info);
 
+/* the usage the backend makes such a texture with: sampled instead of
+ * storage where the device has no storage texture of its format. */
+
+GPU_HIDE
+GPUTextureUsageFlags
+imageBufferNativeUsage(const GPUDevice *device, GPUFormat format, GPUTextureUsageFlags usage);
+
 GPU_HIDE
 void
 destroyImageBuffer(GPUTexture *texture);
 
-/* a read-write binding of an emulated texture becomes its buffer (false: it can't be bound). */
+/* a read-write binding of an emulated texture, or a write-only one where the
+ * device has no storage of its format, becomes its buffer (false: it can't be bound). */
 
 GPU_HIDE
 bool

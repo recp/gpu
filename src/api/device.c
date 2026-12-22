@@ -2017,6 +2017,24 @@ GPUResult
 GPUGetFormatCapabilities(const GPUAdapter      *adapter,
                          GPUFormat              format,
                          GPUFormatCapabilities *outCaps) {
+  GPUResult result;
+
+  /* storage of a format the backend has none of, as buffers
+   * (api/image_buffer.c): read-write still emulated (storageReadWrite false) */
+
+  if ((result = adapterNativeFormatCapabilities(adapter, format, outCaps)) == GPU_OK && !outCaps->storage
+      && imageBufferEmulatesStorage(adapter, format, outCaps)) {
+    outCaps->storage = true;
+  }
+
+  return result;
+}
+
+GPU_HIDE
+GPUResult
+adapterNativeFormatCapabilities(const GPUAdapter      *adapter,
+                                GPUFormat              format,
+                                GPUFormatCapabilities *outCaps) {
   GPUApi                   *api;
   const GPUSampleCountFlags knownSampleCounts = GPU_SAMPLE_COUNT_1_BIT |
                                                 GPU_SAMPLE_COUNT_2_BIT |

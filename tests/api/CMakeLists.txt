@@ -688,6 +688,74 @@ else()
     SKIP_RETURN_CODE 77 LABELS "barrier;ordering" TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 
+# write-only storage textures of formats a device may have no storage texture
+# of at all: native, and as buffers (GPU_IMAGE_BUFFERS=2 on Metal, WebGPU
+# without its texture format tiers)
+
+gpu_add_usl_fixtures(GPU_IMAGE_BUFFER_WRITES_FIXTURES metal api-image-buffer-writes
+  "${CMAKE_CURRENT_SOURCE_DIR}/image_buffer_writes.usl"
+  "${CMAKE_CURRENT_SOURCE_DIR}/image_buffer_writes_read.usl")
+
+add_executable(gpu-image-buffer-writes-test image_buffer_writes.c runner.c ${GPU_IMAGE_BUFFER_WRITES_FIXTURES})
+
+set_target_properties(gpu-image-buffer-writes-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-image-buffer-writes-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-image-buffer-writes-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-image-buffer-writes-test PRIVATE gpu)
+
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  foreach(mode classic metal4)
+    foreach(path native emulated)
+      if(path STREQUAL "emulated")
+        set(imageBuffers 2)
+      else()
+        set(imageBuffers "")
+      endif()
+
+      add_test(NAME image-buffer-writes-${path}-${mode}
+        COMMAND gpu-image-buffer-writes-test metal ${path} ${GPU_IMAGE_BUFFER_WRITES_FIXTURES})
+      set_tests_properties(image-buffer-writes-${path}-${mode} PROPERTIES
+        ENVIRONMENT "GPU_METAL_MODE=${mode};GPU_IMAGE_BUFFERS=${imageBuffers};MTL_DEBUG_LAYER=1"
+        SKIP_RETURN_CODE 77 LABELS "storage;image-buffer" TIMEOUT 30 RUN_SERIAL TRUE)
+    endforeach()
+  endforeach()
+endif()
+
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  add_test(NAME image-buffer-writes-vulkan
+    COMMAND gpu-image-buffer-writes-test vulkan any ${GPU_IMAGE_BUFFER_WRITES_FIXTURES})
+  set(gpu_image_buffer_writes_env "")
+  if(DEFINED GPU_VULKAN_ICD AND EXISTS "${GPU_VULKAN_ICD}")
+    set(gpu_image_buffer_writes_env "VK_ICD_FILENAMES=${GPU_VULKAN_ICD}")
+  endif()
+  set_tests_properties(image-buffer-writes-vulkan PROPERTIES
+    ENVIRONMENT "${gpu_image_buffer_writes_env}"
+    SKIP_RETURN_CODE 77 LABELS "storage;image-buffer;vulkan" TIMEOUT 60 RUN_SERIAL TRUE)
+endif()
+
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  foreach(tiers device none)
+    if(tiers STREQUAL "none")
+      set(writesEnv "GPU_WEBGPU_TEXTURE_TIERS=0")
+      set(writesPath emulated)
+    else()
+      set(writesEnv "")
+      set(writesPath any)
+    endif()
+
+    add_test(NAME image-buffer-writes-webgpu-${tiers}
+      COMMAND gpu-image-buffer-writes-test webgpu ${writesPath} ${GPU_IMAGE_BUFFER_WRITES_FIXTURES})
+    set_tests_properties(image-buffer-writes-webgpu-${tiers} PROPERTIES
+      ENVIRONMENT "${writesEnv}"
+      SKIP_RETURN_CODE 77 LABELS "storage;image-buffer;webgpu" TIMEOUT 60 RUN_SERIAL TRUE)
+  endforeach()
+endif()
+
 # tile kernels on every backend: Metal's tile memory, compute dispatches between
 # render segments where tile shading is emulated (src/api/tile.c)
 

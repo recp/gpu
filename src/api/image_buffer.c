@@ -162,39 +162,97 @@ deviceEmulatesReadWrite(const GPUDevice *device, GPUFormat format) {
          && (device->imageBufferFormats & (UINT64_C(1) << texel));
 }
 
+/* a storage binding of this access that binds the buffer: read-write ones of
+ * the emulated formats, write-only ones of those with no storage at all */
+
+GPU_HIDE
+bool
+deviceEmulatesStorage(const GPUDevice *device, GPUFormat format, GPUStorageTextureAccess access) {
+  uint32_t texel;
+
+  if (!device || !device->imageBufferFormats || access == GPU_STORAGE_TEXTURE_ACCESS_READ_ONLY
+      || !(texel = imageBufferTexelFormat(format)))
+    return false;
+
+  return ((access == GPU_STORAGE_TEXTURE_ACCESS_READ_WRITE ? device->imageBufferFormats
+                                                           : device->imageBufferWriteFormats)
+          & (UINT64_C(1) << texel))
+         != 0u;
+}
+
+/* GPU_IMAGE_BUFFERS=1 emulates every format's read-write images it can, as a
+ * device without read-write textures would; =2 their write-only images too,
+ * as one without storage textures would (where read-only ones can read a
+ * texture that samples: not on backends binding every storage image
+ * read-write); =0 none. -1: not set */
+
+static int
+ib_forced(void) {
+  const char *force;
+
+  force = getenv("GPU_IMAGE_BUFFERS");
+
+  return force && force[0] >= '0' && force[0] <= '2' ? force[0] - '0' : -1;
+}
+
+/* a format the backend samples but has no storage texture of: its storage
+ * images are buffers on backends whose read-only storage images read a
+ * texture that samples (a backend binding every storage image read-write
+ * reads them as storage images: none of this there) */
+
+static bool
+ib_samplesReads(const GPUApi *api) {
+  return api && !api->storageAlwaysReadWrite;
+}
+
+GPU_HIDE
+bool
+imageBufferEmulatesStorage(const GPUAdapter *adapter, GPUFormat format, const GPUFormatCapabilities *native) {
+  return native && !native->storage && native->sampled && ib_forced() != 0 && ib_format(format)
+         && ib_samplesReads(adapterApi(adapter));
+}
+
 GPU_HIDE
 void
 initImageBufferDevice(GPUDevice *device) {
   GPUFormatCapabilities caps;
   const GPUApi         *api;
-  const char           *force;
-  uint64_t              mask;
+  uint64_t              mask, writes, bit;
   void                 *lock;
   uint32_t              i;
+  int                   forced;
 
-  device->imageBufferFormats     = 0u;
-  device->_imageBuffers          = NULL;
-  device->_imageBufferLock       = NULL;
-  device->_imageBufferGeneration = 0u;
-  device->_imageBufferCounts     = NULL;
+  device->imageBufferFormats      = 0u;
+  device->imageBufferWriteFormats = 0u;
+  device->_imageBuffers           = NULL;
+  device->_imageBufferLock        = NULL;
+  device->_imageBufferGeneration  = 0u;
+  device->_imageBufferCounts      = NULL;
 
-  /* GPU_IMAGE_BUFFERS=1 emulates every format it can, as a device without read-write textures would; =0 none */
+  forced = ib_forced();
+  mask   = 0u;
+  writes = 0u;
+  api    = deviceApi(device);
 
-  force = getenv("GPU_IMAGE_BUFFERS");
-  mask  = 0u;
-
-  if (force && force[0] == '0')
+  if (forced == 0)
     return;
 
   /* nothing to find, and each format's query can be a driver round trip */
-  if (!(force && force[0] == '1') && (api = deviceApi(device)) && api->storageAlwaysReadWrite)
+  if (forced < 0 && api && api->storageAlwaysReadWrite)
     return;
 
   for (i = 0u; i < GPU_ARRAY_LEN(gpu_imageBufferFormats); i++) {
-    if (GPUGetFormatCapabilities(device->adapter, gpu_imageBufferFormats[i].format, &caps) == GPU_OK && caps.storage
-        && (!caps.storageReadWrite || (force && force[0] == '1'))) {
-      mask |= UINT64_C(1) << gpu_imageBufferFormats[i].texel;
-    }
+    if (adapterNativeFormatCapabilities(device->adapter, gpu_imageBufferFormats[i].format, &caps) != GPU_OK)
+      continue;
+
+    bit = UINT64_C(1) << gpu_imageBufferFormats[i].texel;
+
+    if (caps.storage ? forced == 2 && ib_samplesReads(api)
+                     : imageBufferEmulatesStorage(device->adapter, gpu_imageBufferFormats[i].format, &caps))
+      writes |= bit;
+
+    if ((writes & bit) || (caps.storage && (!caps.storageReadWrite || forced > 0)))
+      mask |= bit;
   }
 
   if (!mask)
@@ -213,8 +271,9 @@ initImageBufferDevice(GPUDevice *device) {
     return;
   }
 #endif
-  device->_imageBufferLock   = lock;
-  device->imageBufferFormats = mask;
+  device->_imageBufferLock        = lock;
+  device->imageBufferFormats      = mask;
+  device->imageBufferWriteFormats = writes;
 }
 
 GPU_HIDE
@@ -231,8 +290,9 @@ destroyImageBufferDevice(GPUDevice *device) {
   pthread_mutex_destroy(device->_imageBufferLock);
 #endif
   free(device->_imageBufferLock);
-  device->_imageBufferLock   = NULL;
-  device->imageBufferFormats = 0u;
+  device->_imageBufferLock        = NULL;
+  device->imageBufferFormats      = 0u;
+  device->imageBufferWriteFormats = 0u;
 }
 
 static bool
@@ -248,6 +308,18 @@ imageBufferTextureUsage(const GPUDevice *device, const GPUTextureCreateInfo *inf
     return info ? info->usage : 0u;
 
   return info->usage | GPU_TEXTURE_USAGE_COPY_SRC | GPU_TEXTURE_USAGE_COPY_DST;
+}
+
+/* its read-only storage bindings read it as a texture that samples */
+
+GPU_HIDE
+GPUTextureUsageFlags
+imageBufferNativeUsage(const GPUDevice *device, GPUFormat format, GPUTextureUsageFlags usage) {
+  if (!(usage & GPU_TEXTURE_USAGE_STORAGE)
+      || !deviceEmulatesStorage(device, format, GPU_STORAGE_TEXTURE_ACCESS_WRITE_ONLY))
+    return usage;
+
+  return (usage & ~(GPUTextureUsageFlags)GPU_TEXTURE_USAGE_STORAGE) | GPU_TEXTURE_USAGE_SAMPLED;
 }
 
 /* a header row's first texels: width, height, pitch in texels, layers (or
@@ -406,7 +478,7 @@ ib_create(GPUTexture *texture) {
   device = texture->device;
   mips   = texture->mipLevelCount ? texture->mipLevelCount : 1u;
 
-  if (!ib_eligible(device, texture->format, texture->usage, mips, texture->sampleCount)
+  if (!ib_eligible(device, texture->format, texture->usage | texture->_imageBufferUsage, mips, texture->sampleCount)
       || !(texture->usage & GPU_TEXTURE_USAGE_COPY_SRC) || !(texture->usage & GPU_TEXTURE_USAGE_COPY_DST))
     return NULL;
 
@@ -501,17 +573,13 @@ imageBufferBindingView(GPUBindGroupBindingView *view) {
   uint32_t                 bytes;
 
   if (!view || view->kind != GPUBindKindTexture || view->bindingType != GPU_BINDING_STORAGE_TEXTURE
-      || view->storageTextureAccess != GPU_STORAGE_TEXTURE_ACCESS_READ_WRITE || !(textureView = view->textureView)
-      || !textureView->_texture)
+      || view->storageTextureAccess == GPU_STORAGE_TEXTURE_ACCESS_READ_ONLY || !(textureView = view->textureView)
+      || !textureView->_texture
+      || !deviceEmulatesStorage(textureView->_texture->device, textureView->format, view->storageTextureAccess))
     return true;
 
-  if (!(ib = textureView->_texture->_imageBuffer)) {
-    if (!deviceEmulatesReadWrite(textureView->_texture->device, textureView->format))
-      return true;
-
-    if (!(ib = ib_create(textureView->_texture)))
-      return false;
-  }
+  if (!(ib = textureView->_texture->_imageBuffer) && !(ib = ib_create(textureView->_texture)))
+    return false;
 
   /* the view's level, from its layer on (a 3d view holds every slice) */
 
@@ -662,7 +730,7 @@ typedef struct GPUImageBufferUse {
   uint32_t mips;       /* the levels it sees */
   uint32_t layer;      /* its first layer */
   uint32_t layerCount; /* and how many */
-  bool     readWrite;  /* the buffer, at its base level */
+  bool     readWrite;  /* the buffer, at its base level: read-write, or write-only of a format with no storage */
   bool     writes;     /* write-only storage: the texture */
   bool     render;     /* visible to render stages */
   bool     layered;    /* an array view: its shader may ask its layer count */
@@ -697,7 +765,8 @@ ib_visitGroup(GPUBindGroup *group, GPUImageBufferVisitFn fn, void *ctx) {
     ib             = view->_texture->_imageBuffer;
     entry          = &layout->entries[binding->layoutEntryIndex];
     storage        = entry->bindingType == GPU_BINDING_STORAGE_TEXTURE;
-    use.readWrite  = storage && entry->storageTexture.access == GPU_STORAGE_TEXTURE_ACCESS_READ_WRITE;
+    use.readWrite  = storage
+                     && deviceEmulatesStorage(view->_texture->device, view->format, entry->storageTexture.access);
     use.writes     = storage && entry->storageTexture.access != GPU_STORAGE_TEXTURE_ACCESS_READ_ONLY;
     use.render     = (entry->visibility & GPU_IMAGE_BUFFER_RENDER_STAGES) != 0u;
     use.mips       = ib_mipMask(ib, view->baseMipLevel, use.readWrite ? 1u : view->mipLevelCount);
@@ -766,7 +835,7 @@ imageBufferGroupCreated(GPUBindGroup *group) {
       continue;
 
     if (entry->bindingType != GPU_BINDING_STORAGE_TEXTURE
-        || entry->storageTexture.access != GPU_STORAGE_TEXTURE_ACCESS_READ_WRITE) {
+        || !deviceEmulatesStorage(view->_texture->device, view->format, entry->storageTexture.access)) {
       view->_texture->_imageBufferRenderRead = true;
       continue;
     }

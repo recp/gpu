@@ -1,0 +1,40 @@
+/* write-only images of formats a buffer stands in for where the device has
+ * no storage texture of them (webgpu's tier-one formats without
+ * texture-formats-tier1, bgra8unorm without bgra8unorm-storage): texels
+ * under 4 bytes written beside neighbours written by other threads, some
+ * texels left as uploaded, an array's layers, packed and float16 channels,
+ * swapped ones */
+
+kern(8, 8) image_buffer_writes_cs(
+  bytes:   image2d<r8unorm, write>       #texture(0),
+  sheets:  image2d_array<r8unorm, write> #texture(1),
+  shorts:  image2d<rg8snorm, write>      #texture(2),
+  halves:  image2d<r16float, write>      #texture(3),
+  tens:    image2d<rgb10a2unorm, write>  #texture(4),
+  packed:  image2d<rg11b10ufloat, write> #texture(5),
+  swapped: image2d<bgra8unorm, write>    #texture(6),
+  pixel:   uint2                         #global_id
+) {
+  if (pixel.x >= bytes.get_width() || pixel.y >= bytes.get_height()) { return }
+
+  if ((pixel.x + pixel.y) % 3u == 0u) { return }
+
+  bytes.write(float4(float((pixel.x * 19u + pixel.y * 7u) % 256u) / 255.0, 0.0, 0.0, 0.0), pixel)
+
+  for (var layer: uint = 0u; layer < sheets.get_array_size(); layer += 1u) {
+    let v = float((pixel.x * 5u + pixel.y * 11u + layer * 40u) % 256u) / 255.0
+    sheets.write(float4(v, 0.0, 0.0, 0.0), uint3(pixel, layer))
+  }
+
+  let sx = float(int(pixel.x) * 9 - 50) / 127.0
+  let sy = float(int(pixel.y) * 20 - 40) / 127.0
+  shorts.write(float4(sx, sy, 0.0, 0.0), pixel)
+  halves.write(float4((float(pixel.x) - 6.0) * 0.125 * float(pixel.y + 1u), 0.0, 0.0, 0.0), pixel)
+  tens.write(float4(float(pixel.x * 70u) / 1023.0, float(pixel.y * 200u) / 1023.0,
+                    float((pixel.x + pixel.y) * 30u) / 1023.0, float(pixel.x % 4u) / 3.0), pixel)
+  packed.write(float4(0.125 * float(pixel.x + pixel.y), 0.25 * float(pixel.x + 2u * pixel.y),
+                      0.5 * float(pixel.y), 1.0), pixel)
+  swapped.write(float4(float((pixel.x * 23u) % 256u), float((pixel.y * 41u + 3u) % 256u),
+                       float(((pixel.x + pixel.y) * 17u) % 256u), float((pixel.x * pixel.y * 13u) % 256u)) / 255.0,
+                pixel)
+}

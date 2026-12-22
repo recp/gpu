@@ -1,0 +1,18 @@
+/* written images read by a later kernel: on a device with no storage
+ * texture of their formats, textures that sample brought up to date from
+ * their buffers */
+
+kern(8, 8) image_buffer_writes_read_cs(
+  bytes:     image2d<r8unorm, read>    #texture(0),
+  swapped:   image2d<bgra8unorm, read> #texture(1),
+  inout out: [uint]                    #buffer(2),
+  pixel:     uint2                     #global_id
+) {
+  if (pixel.x >= bytes.get_width() || pixel.y >= bytes.get_height()) { return }
+
+  let i = pixel.y * bytes.get_width() + pixel.x
+  let c = uint4(round(swapped.read(pixel) * 255.0))
+
+  out[i] = uint(round(bytes.read(pixel).x * 255.0))
+  out[bytes.get_width() * bytes.get_height() + i] = c.x | (c.y << 8u) | (c.z << 16u) | (c.w << 24u)
+}

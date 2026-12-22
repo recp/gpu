@@ -506,6 +506,28 @@ webgpu_hasTier1Storage(GPUFormat format) {
   }
 }
 
+/* GPU_WEBGPU_TEXTURE_TIERS=0: core storage formats alone, as on an adapter
+ * without texture-formats-tier1, tier2 and bgra8unorm-storage, none of them
+ * asked for nor used; =1: tier2 hidden alone (tests) */
+
+static bool
+webgpu_tierHidden(WGPUFeatureName feature) {
+  const char *tiers;
+
+  if (feature != WGPUFeatureName_TextureFormatsTier1 && feature != WGPUFeatureName_TextureFormatsTier2
+      && feature != WGPUFeatureName_BGRA8UnormStorage)
+    return false;
+
+  tiers = getenv("GPU_WEBGPU_TEXTURE_TIERS");
+
+  return tiers && (tiers[0] == '0' || (tiers[0] == '1' && feature == WGPUFeatureName_TextureFormatsTier2));
+}
+
+static bool
+webgpu_adapterHas(WGPUAdapter adapter, WGPUFeatureName feature) {
+  return !webgpu_tierHidden(feature) && wgpuAdapterHasFeature(adapter, feature);
+}
+
 static bool
 webgpu_hasAdapterFeature(const GPUAdapter *adapter, WGPUFeatureName feature) {
   GPUAdapterWebGPU *native;
@@ -513,7 +535,7 @@ webgpu_hasAdapterFeature(const GPUAdapter *adapter, WGPUFeatureName feature) {
   native = webgpuAdapter(adapter);
 
   return native && native->adapter
-         && wgpuAdapterHasFeature(native->adapter, feature);
+         && webgpu_adapterHas(native->adapter, feature);
 }
 
 static bool
@@ -543,6 +565,19 @@ webgpu_hasWGSLLanguageFeature(const GPUAdapter           *adapter,
          && wgpuInstanceHasWGSLLanguageFeature(native->instance, feature);
 }
 #endif
+
+/* texture-formats-tier1's storage formats, where WGSL names them too (USL's
+ * extended formats): without, GPU-C emulates their storage */
+
+static bool
+webgpu_tier1Storage(const GPUAdapter *adapter) {
+#if GPU_WEBGPU_PROVIDER_DAWN && defined(WGPU_SUPPORTED_WGSL_LANGUAGE_FEATURES_INIT)
+  return webgpu_hasAdapterFeature(adapter, WGPUFeatureName_TextureFormatsTier1)
+         && webgpu_hasWGSLLanguageFeature(adapter, WGPUWGSLLanguageFeatureName_TextureFormatsTier1);
+#else
+  return webgpu_hasAdapterFeature(adapter, WGPUFeatureName_TextureFormatsTier1);
+#endif
+}
 
 /* the texel formats USL's WGSL decodes from a storage array */
 static bool
@@ -690,7 +725,7 @@ webgpu_getFormatCapabilities(const GPUAdapter      *__restrict adapter,
     !webgpu_isSRGBFormat(format)
     && (webgpu_hasCoreStorage(format)
         || (coreFeatures && webgpu_hasCoreFeaturesStorage(format))
-        || (tier1 && webgpu_hasTier1Storage(format)));
+        || (webgpu_tier1Storage(adapter) && webgpu_hasTier1Storage(format)));
 
   if (format == GPU_FORMAT_BGRA8_UNORM) {
     outCaps->storage = webgpu_hasAdapterFeature(adapter,
@@ -732,19 +767,19 @@ webgpu_supportsFeature(const GPUAdapter *adapter, GPUFeature feature) {
     case GPU_FEATURE_IMAGEBLOCKS:
       return true;
     case GPU_FEATURE_TIMESTAMPS:
-      return wgpuAdapterHasFeature(native->adapter,
-                                   WGPUFeatureName_TimestampQuery);
+      return webgpu_adapterHas(native->adapter,
+                               WGPUFeatureName_TimestampQuery);
     case GPU_FEATURE_SHADER_F16:
-      return wgpuAdapterHasFeature(native->adapter,
-                                   WGPUFeatureName_ShaderF16);
+      return webgpu_adapterHas(native->adapter,
+                               WGPUFeatureName_ShaderF16);
     case GPU_FEATURE_SUBGROUPS:
-      return wgpuAdapterHasFeature(native->adapter,
-                                   WGPUFeatureName_Subgroups);
+      return webgpu_adapterHas(native->adapter,
+                               WGPUFeatureName_Subgroups);
     case GPU_FEATURE_INDIRECT_DRAW:
       return true;
     case GPU_FEATURE_MULTI_DRAW:
-      return wgpuAdapterHasFeature(native->adapter,
-                                   GPU_WEBGPU_FEATURE_MULTI_DRAW);
+      return webgpu_adapterHas(native->adapter,
+                               GPU_WEBGPU_FEATURE_MULTI_DRAW);
     case GPU_FEATURE_DESCRIPTOR_INDEXING:
       return true;
     default:
@@ -980,16 +1015,16 @@ webgpu_requestDevice(GPUAdapter                     *adapter,
     supportedMask |= 1ull << GPU_FEATURE_TIMESTAMPS;
   }
 
-  if (wgpuAdapterHasFeature(native->adapter, WGPUFeatureName_ShaderF16)) {
+  if (webgpu_adapterHas(native->adapter, WGPUFeatureName_ShaderF16)) {
     supportedMask |= 1ull << GPU_FEATURE_SHADER_F16;
   }
 
-  if (wgpuAdapterHasFeature(native->adapter, WGPUFeatureName_Subgroups)) {
+  if (webgpu_adapterHas(native->adapter, WGPUFeatureName_Subgroups)) {
     supportedMask |= 1ull << GPU_FEATURE_SUBGROUPS;
   }
 
-  if (wgpuAdapterHasFeature(native->adapter,
-                            GPU_WEBGPU_FEATURE_MULTI_DRAW)) {
+  if (webgpu_adapterHas(native->adapter,
+                        GPU_WEBGPU_FEATURE_MULTI_DRAW)) {
     supportedMask |= 1ull << GPU_FEATURE_MULTI_DRAW;
   }
 
@@ -1017,16 +1052,12 @@ webgpu_requestDevice(GPUAdapter                     *adapter,
     request->native->completionInstance = instance->instance;
 #endif
 #if GPU_WEBGPU_PROVIDER_DAWN && defined(WGPU_SUPPORTED_WGSL_LANGUAGE_FEATURES_INIT)
+  /* read-only and read-write storage textures: a format whose read-write
+   * storage texture-formats-tier2 would add is an image buffer without it */
   request->device->uslStorageExtAccess  =
-    wgpuAdapterHasFeature(native->adapter,
-                          WGPUFeatureName_TextureFormatsTier2)
-    && webgpu_hasWGSLLanguageFeature(adapter,
-                                     WGPUWGSLLanguageFeatureName_ReadonlyAndReadwriteStorageTextures);
-  request->device->uslStorageExtFormats =
-    wgpuAdapterHasFeature(native->adapter,
-                          WGPUFeatureName_TextureFormatsTier1)
-    && webgpu_hasWGSLLanguageFeature(adapter,
-                                     WGPUWGSLLanguageFeatureName_TextureFormatsTier1);
+    webgpu_hasWGSLLanguageFeature(adapter,
+                                  WGPUWGSLLanguageFeatureName_ReadonlyAndReadwriteStorageTextures);
+  request->device->uslStorageExtFormats = webgpu_tier1Storage(adapter);
 #endif
 
   descriptor.label = webgpuString("gpu-webgpu-device");
@@ -1048,7 +1079,7 @@ webgpu_requestDevice(GPUAdapter                     *adapter,
   }
 
   for (featureIndex = 0u; featureIndex < GPU_ARRAY_LEN(webgpu_optionalFeatures); featureIndex++) {
-    if (wgpuAdapterHasFeature(native->adapter, webgpu_optionalFeatures[featureIndex])) {
+    if (webgpu_adapterHas(native->adapter, webgpu_optionalFeatures[featureIndex])) {
       requiredFeatures[descriptor.requiredFeatureCount++] = webgpu_optionalFeatures[featureIndex];
     }
   }

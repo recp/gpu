@@ -192,6 +192,7 @@ struct GPUDevice {
   bool                        uslUntypedPointers;
   GPUFeature                  enabledFeatureStorage[GPU_FEATURE_DEVICE_FENCE + 1u];
   uint64_t                    imageBufferFormats; /* USL texel formats whose read-write images are buffers */
+  uint64_t                    imageBufferWriteFormats; /* of those, no storage at all: write-only images too */
   struct GPUImageBuffer      *_imageBuffers;
   void                       *_imageBufferLock;
   uint32_t                    _imageBufferGeneration; /* buffers made so far; 0: none */
@@ -472,6 +473,12 @@ deviceValidationEnabled(const GPUDevice *device) {
          && device->runtimeConfig.validationMode != GPU_VALIDATION_OFF;
 }
 #endif
+
+/* a format's capabilities as the backend has them, before GPU-C's
+ * emulation (GPUGetFormatCapabilities adds what that holds) */
+GPU_HIDE
+GPUResult
+adapterNativeFormatCapabilities(const GPUAdapter *adapter, GPUFormat format, GPUFormatCapabilities *outCaps);
 
 /* the device's own subgroups (GPU_SUBGROUPS=0: none, for tests) and the
  * stages they are in; elsewhere GPU_FEATURE_SUBGROUPS is one lane wide */

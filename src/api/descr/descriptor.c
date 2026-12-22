@@ -40,7 +40,7 @@
 
 #define GPU_PUSH_CONSTANT_MAX_SIZE_BYTES 4096u
 
-/* a read-write storage texture the device emulates binds its buffer (image_buffer_internal.h) */
+/* a storage texture the device emulates binds its buffer (image_buffer_internal.h) */
 
 static inline bool
 bindingViewResolve(GPUBindGroupBindingView *view) {
@@ -1126,7 +1126,7 @@ bindGroupTextureViewValid(const GPUBindGroupLayoutEntry *layoutEntry,
 
   texture = entry->textureView ? entry->textureView->_texture : NULL;
 
-  if (!texture || (texture->usage & usage) != usage) {
+  if (!texture || ((texture->usage | texture->_imageBufferUsage) & usage) != usage) {
     return 0;
   }
 
@@ -3797,8 +3797,8 @@ mapImageBufferSlots(GPUPipelineLayoutPriv *priv, const GPUDevice *device) {
       slot  = &priv->backendBindings[group][i];
 
       if (entry->bindingType == GPU_BINDING_STORAGE_TEXTURE
-          && entry->storageTexture.access == GPU_STORAGE_TEXTURE_ACCESS_READ_WRITE
-          && deviceEmulatesReadWrite(device, entry->storageTexture.format) && *slot <= USL_IMAGE_BUFFER_METAL_SLOT)
+          && deviceEmulatesStorage(device, entry->storageTexture.format, entry->storageTexture.access)
+          && *slot <= USL_IMAGE_BUFFER_METAL_SLOT)
         *slot = USL_IMAGE_BUFFER_METAL_SLOT - *slot;
     }
   }

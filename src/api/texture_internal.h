@@ -43,6 +43,7 @@ struct GPUTexture {
   bool                         _memoryless;
   struct GPUImageBuffer       *_imageBuffer; /* read-write bindings, when the device emulates them */
   bool                         _imageBufferRenderRead; /* read by vertex or fragment shaders (not read-write) */
+  GPUTextureUsageFlags         _imageBufferUsage; /* usage its buffer stands in for (storage the format has none of) */
 };
 
 struct GPUTextureView {

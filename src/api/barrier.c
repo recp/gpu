@@ -60,7 +60,7 @@ validTextureAccess(const GPUTexture *texture, GPUAccessMask access) {
     return false;
   }
 
-  usage = texture->usage;
+  usage = texture->usage | texture->_imageBufferUsage;
 
   if ((access & GPU_ACCESS_SHADER_READ) != 0u
       && (usage & (GPU_TEXTURE_USAGE_SAMPLED | GPU_TEXTURE_USAGE_STORAGE)) == 0u) {

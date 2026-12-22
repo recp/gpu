@@ -141,8 +141,8 @@ vk__descriptorType(GPUBindingType    type,
   return false;
 }
 
-/* a layout entry's binding type: a read-write storage texture the device
- * emulates binds its buffer (image_buffer_internal.h) */
+/* a layout entry's binding type: a storage texture the device emulates
+ * binds its buffer (image_buffer_internal.h) */
 
 static GPUBindingType
 vk__layoutBindingType(const GPUDevice *device, const GPUBindGroupLayoutEntry *entry) {
@@ -150,8 +150,7 @@ vk__layoutBindingType(const GPUDevice *device, const GPUBindGroupLayoutEntry *en
     return GPU_BINDING_TEXEL_BUFFER; /* texel reads */
 
   if (entry->bindingType == GPU_BINDING_STORAGE_TEXTURE
-      && entry->storageTexture.access == GPU_STORAGE_TEXTURE_ACCESS_READ_WRITE
-      && deviceEmulatesReadWrite(device, entry->storageTexture.format))
+      && deviceEmulatesStorage(device, entry->storageTexture.format, entry->storageTexture.access))
     return GPU_BINDING_STORAGE_BUFFER;
 
   return entry->bindingType;

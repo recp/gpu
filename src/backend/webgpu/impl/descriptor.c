@@ -180,9 +180,8 @@ webgpu_initLayoutEntry(const GPUDevice               *device,
       return entry->texture.sampleType != WGPUTextureSampleType_Undefined
              && entry->texture.viewDimension != WGPUTextureViewDimension_Undefined;
     case GPU_BINDING_STORAGE_TEXTURE:
-      /* a read-write texture the device emulates binds its buffer (image_buffer_internal.h) */
-      if (source->storageTexture.access == GPU_STORAGE_TEXTURE_ACCESS_READ_WRITE
-          && deviceEmulatesReadWrite(device, source->storageTexture.format)) {
+      /* a storage texture the device emulates binds its buffer (image_buffer_internal.h) */
+      if (deviceEmulatesStorage(device, source->storageTexture.format, source->storageTexture.access)) {
         entry->buffer      = (WGPUBufferBindingLayout) WGPU_BUFFER_BINDING_LAYOUT_INIT;
         entry->buffer.type = WGPUBufferBindingType_Storage;
         return true;

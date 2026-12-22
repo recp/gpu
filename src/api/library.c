@@ -1002,9 +1002,14 @@ webgpuSampledReadImage(const GPUShaderLibrary   *library,
     return 0;
   }
 
+  /* as the WGSL reads it: no read-only storage of the format here (bgra8unorm's
+   * is write-only; the write atom's formats have none) samples */
   return !device->uslStorageExtAccess
+         || resource->type.texel_format == USL_RUNTIME_TEXEL_FORMAT_BGRA8_UNORM
          || (webgpuStorageTier1(resource->type.texel_format)
-             && !device->uslStorageExtFormats);
+             && !device->uslStorageExtFormats)
+         || (resource->type.texel_format < 64u
+             && ((device->imageBufferWriteFormats >> resource->type.texel_format) & 1u));
 }
 
 static int
@@ -3597,15 +3602,29 @@ deviceUSLTarget(const GPUDevice       *device,
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
-  /* read-write images of formats the device has no read-write texture for: storage buffers */
+  /* read-write images of formats the device has no read-write texture for:
+   * storage buffers; write-only ones too where it has no storage texture */
 
-  if (device->imageBufferFormats) {
+  if (device->imageBufferFormats & ~device->imageBufferWriteFormats) {
     char imageBuffers[USL_CAPABILITY_ATOM_TEXT_MAX];
 
     snprintf(imageBuffers,
              sizeof(imageBuffers),
              USL_IMAGE_BUFFER_ATOM_PREFIX "%llx",
-             (unsigned long long)device->imageBufferFormats);
+             (unsigned long long)(device->imageBufferFormats & ~device->imageBufferWriteFormats));
+
+    if (us_cap_atom_text(&targetAtoms[targetAtomCount++], imageBuffers) != USLOk) {
+      return GPU_ERROR_BACKEND_FAILURE;
+    }
+  }
+
+  if (device->imageBufferWriteFormats) {
+    char imageBuffers[USL_CAPABILITY_ATOM_TEXT_MAX];
+
+    snprintf(imageBuffers,
+             sizeof(imageBuffers),
+             USL_IMAGE_BUFFER_WRITE_ATOM_PREFIX "%llx",
+             (unsigned long long)device->imageBufferWriteFormats);
 
     if (us_cap_atom_text(&targetAtoms[targetAtomCount++], imageBuffers) != USLOk) {
       return GPU_ERROR_BACKEND_FAILURE;
