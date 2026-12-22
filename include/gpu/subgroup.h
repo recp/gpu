@@ -56,11 +56,16 @@ typedef struct GPUSubgroupMatrixPropertiesEXT {
   GPUShaderStageFlags               stages;
   GPUSubgroupMatrixScopeEXT         scope;
   bool                              saturatingAccumulation;
+
+  /* held in registers by USL, no matrix of the device's own: none of this
+   * form, or kernels one lane wide (GPULimits.subgroupStages without compute) */
+  bool                              emulated;
 } GPUSubgroupMatrixPropertiesEXT;
 
 /* enumerates exact supported profiles; pass NULL to query the count. an
  * 8x8x8 profile also takes matrices whose sides are multiples of 8, 16 tiles
- * at most (USL cuts them into 8x8 tiles). */
+ * at most (USL cuts them into 8x8 tiles). the device's own first, then the
+ * ones held in registers (emulated). */
 GPU_EXPORT
 GPUResult
 GPUGetSubgroupMatrixPropertiesEXT(const GPUAdapter               *adapter,

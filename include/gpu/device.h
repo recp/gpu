@@ -221,6 +221,43 @@ typedef struct GPUDeviceCreateInfo {
   GPUDeviceQueueCreateInfo queues;
 } GPUDeviceCreateInfo;
 
+/* what GPU-C emulates on a device, for callers that would pick another
+ * algorithm on an emulated path (GPULimits.emulated, a device's: its adapter's
+ * capabilities leave it 0). a bit set: the feature runs through USL's and
+ * GPU-C's emulation, at the cost it names; clear: the device's own, or the
+ * feature is off (GPUIsFeatureEnabled). elsewhere: subgroups one lane wide
+ * by stage (GPULimits.subgroupStages), read-write storage textures by format
+ * (GPUFormatCapabilities.storageReadWrite), subgroup matrices by shape
+ * (GPUSubgroupMatrixPropertiesEXT.emulated) */
+typedef uint32_t GPUEmulationFlags;
+enum {
+  /* GPU_FEATURE_DESCRIPTOR_INDEXING: an array read by a computed index
+   * branches over its elements, each read by a constant there (a sample's
+   * level from the quad's derivatives, taken before the branches); about N
+   * tests and the elements the invocations take, for an array of N */
+  GPU_EMULATION_DESCRIPTOR_INDEXING_BIT = 1u << 0,
+
+  /* with the bit above: a depth compare by a computed index compares every
+   * element where the sample was and picks one (no compare at a level here;
+   * WebGPU's depth textures, every sample), N for an array of N */
+  GPU_EMULATION_COMPARE_LEVEL_BIT       = 1u << 1,
+
+  /* GPU_FEATURE_SUBGROUP_MATRIX: no matrix of the device's own (none, or
+   * kernels one lane wide): each is held in registers, its multiply-adds
+   * over the subgroup's lanes or in one */
+  GPU_EMULATION_SUBGROUP_MATRIX_BIT     = 1u << 2,
+
+  /* GPU_FEATURE_IMAGEBLOCKS: imageblocks in device memory, tile kernels as
+   * compute dispatches, fragments ordered by the device's interlock
+   * (GPULimits.imageblockFragments) */
+  GPU_EMULATION_IMAGEBLOCKS_BIT         = 1u << 3,
+
+  /* an integer texture sampled through a runtime sampler: the sampler's
+   * address modes and level range read from a word the bind group holds, the
+   * texel loaded */
+  GPU_EMULATION_INTEGER_SAMPLES_BIT     = 1u << 4
+};
+
 typedef struct GPULimits {
   uint32_t maxBindGroups;
   uint32_t maxBindingsPerGroup;
@@ -244,6 +281,15 @@ typedef struct GPULimits {
    * of one invocation, its size 1, its lane 0, a shuffle reading its own
    * value. none: every stage's, and the sizes 1 */
   GPUShaderStageFlags subgroupStages;
+
+  /* GPU-C's emulations on the device (GPU_EMULATION_*); a device's alone */
+  GPUEmulationFlags   emulated;
+
+  /* GPU_FEATURE_IMAGEBLOCKS: fragments may read and write imageblocks, in
+   * raster order (tile memory, or device memory and the device's interlock:
+   * GPU_EMULATION_IMAGEBLOCKS_BIT); false: tile kernels alone, the
+   * fragments' pipelines refused. a device's alone */
+  bool                imageblockFragments;
 } GPULimits;
 
 typedef struct GPUAdapterCapabilities {

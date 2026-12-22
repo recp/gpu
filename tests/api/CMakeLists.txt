@@ -1134,6 +1134,50 @@ foreach(run IN LISTS gpu_integer_sampler_array_runs)
     SKIP_RETURN_CODE 77 LABELS "texture;${backend}" TIMEOUT 120 RUN_SERIAL TRUE)
 endforeach()
 
+# what each device says GPU-C emulates, and the test switches turning it on
+add_executable(gpu-emulation-flags-test emulation_flags.c runner.c)
+
+set_target_properties(gpu-emulation-flags-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-emulation-flags-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-emulation-flags-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-emulation-flags-test PRIVATE gpu)
+
+set(gpu_emulation_flag_runs)
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  list(APPEND gpu_emulation_flag_runs metal:own)
+endif()
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  list(APPEND gpu_emulation_flag_runs vulkan:own vulkan:unordered)
+endif()
+if(GPU_BUILD_DX12 AND WIN32)
+  list(APPEND gpu_emulation_flag_runs dx12:own dx12:unordered)
+endif()
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  list(APPEND gpu_emulation_flag_runs webgpu:own)
+endif()
+
+foreach(run IN LISTS gpu_emulation_flag_runs)
+  string(REPLACE ":" ";" parts "${run}")
+  list(GET parts 0 backend)
+  list(GET parts 1 mode)
+  add_test(NAME emulation-flags-${backend}-${mode} COMMAND gpu-emulation-flags-test ${backend})
+  set(env)
+  if(mode STREQUAL "unordered")
+    list(APPEND env GPU_RASTER_ORDER=0)
+  endif()
+  if(backend STREQUAL "vulkan")
+    list(APPEND env ${gpu_tile_kernels_env})
+  endif()
+  set_tests_properties(emulation-flags-${backend}-${mode} PROPERTIES
+    ENVIRONMENT "${env}"
+    SKIP_RETURN_CODE 77 LABELS "device;${backend}" TIMEOUT 60 RUN_SERIAL TRUE)
+endforeach()
+
 # integer textures by runtime samplers, per pixel: sampled where the device
 # can, fetched by the sampler's state the bind group binds where it can't
 # (WebGPU, D3D's cubes and pre-6.7 ones)

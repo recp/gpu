@@ -26,6 +26,7 @@
 #include "pipeline_cache_internal.h"
 #include "pacer_internal.h"
 #include "tile_internal.h"
+#include "usl_target.h"
 #include <stddef.h>
 
 #if !defined(_WIN32) && !defined(WIN32)
@@ -1985,6 +1986,61 @@ GPUGetAdapterCapabilities(const GPUAdapter       *adapter,
   return GPU_OK;
 }
 
+/* what GPU-C emulates on the device (GPULimits.emulated), and whether its
+ * fragments may hold imageblocks (GPULimits.imageblockFragments) */
+static GPUEmulationFlags
+deviceEmulations(const GPUDevice *device, bool *outImageblockFragments) {
+  GPUEmulationFlags flags = 0u;
+  GPUApi           *api;
+  bool              levels;
+
+  *outImageblockFragments = false;
+
+  if (!(api = deviceApi(device)))
+    return 0u;
+
+  /* compares at an explicit level (USL's bounded cases): D3D12's with its
+   * advanced texture ops, Metal's from MSL 2.3, none on WebGPU (whose depth
+   * textures go to each element) */
+  switch (api->backend) {
+    case GPU_BACKEND_DX12:   levels = device->uslAdvancedTextureOps; break;
+    case GPU_BACKEND_WEBGPU: levels = false; break;
+#if defined(__APPLE__)
+    case GPU_BACKEND_METAL:
+      levels = uslAppleMetalProfile(uslAppleTargetPlatform(), uslAppleRuntimePlatformMajor()) >= USL_TARGET_PROFILE_MSL_2_3;
+      break;
+#endif
+    default: levels = true; break;
+  }
+
+  /* WGSL has no descriptor arrays to index: its arrays are its cases */
+  if (GPUIsFeatureEnabled(device, GPU_FEATURE_DESCRIPTOR_INDEXING)
+      && (device->uslBoundedDescriptorIndexing || api->backend == GPU_BACKEND_WEBGPU)) {
+    flags |= GPU_EMULATION_DESCRIPTOR_INDEXING_BIT | (levels ? 0u : GPU_EMULATION_COMPARE_LEVEL_BIT);
+  }
+
+  if (GPUIsFeatureEnabled(device, GPU_FEATURE_SUBGROUP_MATRIX)
+      && (!(device->uslMatrix & GPU_USL_MATRIX_OWN) || !(device->subgroupStages & GPU_SHADER_STAGE_COMPUTE_BIT))) {
+    flags |= GPU_EMULATION_SUBGROUP_MATRIX_BIT;
+  }
+
+  if (GPUIsFeatureEnabled(device, GPU_FEATURE_IMAGEBLOCKS)) {
+    if (api->tile.emulated) {
+      flags                   |= GPU_EMULATION_IMAGEBLOCKS_BIT;
+      *outImageblockFragments  = (device->uslRasterOrder & GPU_USL_RASTER_ORDER_PIXEL) != 0u;
+    } else {
+      *outImageblockFragments = true;
+    }
+  }
+
+  /* integer textures by runtime samplers: fetched by the samplers' states
+   * where the device samples none (WebGPU) or lacks D3D12's advanced ops */
+  if (api->backend == GPU_BACKEND_WEBGPU || (api->backend == GPU_BACKEND_DX12 && !device->uslAdvancedTextureOps))
+    flags |= GPU_EMULATION_INTEGER_SAMPLES_BIT;
+
+  return flags;
+}
+
 GPU_EXPORT
 GPUResult
 GPUGetDeviceCapabilities(const GPUDevice       *device,
@@ -2002,6 +2058,8 @@ GPUGetDeviceCapabilities(const GPUDevice       *device,
     outCaps->limits.minSubgroupSize = 1u;
     outCaps->limits.maxSubgroupSize = 1u;
   }
+
+  outCaps->limits.emulated = deviceEmulations(device, &outCaps->limits.imageblockFragments);
 
   return GPU_OK;
 }

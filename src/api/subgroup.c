@@ -172,6 +172,14 @@ GPUGetSubgroupMatrixPropertiesEXT(const GPUAdapter               *adapter,
 
   free(owned);
 
+  /* the device's own, but in registers where kernels are one lane wide (USL holds each in its lane) */
+  if (outProperties && count) {
+    bool oneLane = !(adapterSubgroupStages(adapter) & GPU_SHADER_STAGE_COMPUTE_BIT);
+
+    for (i = 0u; i < count && i < capacity; i++)
+      outProperties[i].emulated = oneLane;
+  }
+
   if (!(api = adapterApi(adapter)) || !GPUIsFeatureSupported((GPUAdapter *)adapter, GPU_FEATURE_COMPUTE))
     forms = (1u << GPU_ARRAY_LEN(gpu_emulatedMatrixForms)) - 1u;
 
@@ -192,6 +200,7 @@ GPUGetSubgroupMatrixPropertiesEXT(const GPUAdapter               *adapter,
       property.resultType = gpu_emulatedMatrixForms[i][1];
       property.stages     = GPU_SHADER_STAGE_COMPUTE_BIT;
       property.scope      = GPU_SUBGROUP_MATRIX_SCOPE_SUBGROUP_EXT;
+      property.emulated   = true;
 
       outProperties[total] = property;
     }
