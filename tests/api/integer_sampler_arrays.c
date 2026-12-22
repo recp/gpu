@@ -16,8 +16,10 @@
 
 /* an integer texture sampled through an array of samplers whose elements
  * differ and a sampler past it, per pixel (integer_sampler_arrays.usl): with
- * the layout the shaders give and one by hand. each texel names its level
- * and place, so a pixel shows the element's address mode and level range */
+ * the layout the shaders give, one by hand, and one by hand holding the
+ * array immutable (each element the first's sampler, from the layout). each
+ * texel names its level and place, so a pixel shows the element's address
+ * mode and level range */
 
 #include "test.h"
 
@@ -42,6 +44,7 @@ typedef struct SATest {
   GPUTextureView     *gridView;
   GPUSampler         *samplers[SA_SAMPLERS];
   uint32_t            failures;
+  bool                immutable; /* the round's layout holds the array's samplers: sa_modes[0], no range */
 } SATest;
 
 /* the first element repeats, the second clamps to edge within levels of detail 1 to 2, the one past them mirrors */
@@ -204,7 +207,8 @@ sa_resources(SATest *t) {
   return GPU_OK;
 }
 
-/* the group's layout by hand: the texture, the array, the sampler past it, the samplers marked integerSamples */
+/* the group's layout by hand: the texture, the array, the sampler past it, the samplers marked integerSamples;
+   immutable, the array holds the first element's sampler in each element */
 static GPUResult
 sa_user_layout(SATest *t, GPUBindGroupLayout **outGroup, GPUPipelineLayout **outPipeline) {
   const GPUBindGroupLayoutEntry *reflected;
@@ -234,6 +238,16 @@ sa_user_layout(SATest *t, GPUBindGroupLayout **outGroup, GPUPipelineLayout **out
 
     entries[i].bindingType            = GPU_BINDING_SAMPLER;
     entries[i].sampler.integerSamples = true;
+    entries[i].immutableSampler       = t->immutable && i == 1u;
+
+    if (entries[i].immutableSampler) {
+      entries[i].immutableSamplerDesc.minFilter = GPU_FILTER_NEAREST;
+      entries[i].immutableSamplerDesc.magFilter = GPU_FILTER_NEAREST;
+      entries[i].immutableSamplerDesc.mipFilter = GPU_MIP_FILTER_NEAREST;
+      entries[i].immutableSamplerDesc.addressU  = sa_modes[0];
+      entries[i].immutableSamplerDesc.addressV  = sa_modes[0];
+      entries[i].immutableSamplerDesc.addressW  = sa_modes[0];
+    }
 
     for (j = 0u; reflected && j < count; j++) {
       if (reflected[j].bindingType == GPU_BINDING_SAMPLER && reflected[j].binding == i)
@@ -281,7 +295,7 @@ sa_render(SATest *t, GPUBindGroupLayout *groupLayout, GPUPipelineLayout *pipelin
   GPURenderPassEncoder        *pass;
   GPUTransferPassEncoder      *transfer;
   uint32_t                     pixels[SA_ROW_BYTES / 4u * SA_TARGET];
-  uint32_t                     x, y, k, s, got, wanted, wrong;
+  uint32_t                     x, y, k, n, s, got, wanted, wrong;
   GPUResult                    result;
 
   memset(entries, 0, sizeof(entries));
@@ -289,18 +303,23 @@ sa_render(SATest *t, GPUBindGroupLayout *groupLayout, GPUPipelineLayout *pipelin
   entries[0].bindingType = GPU_BINDING_SAMPLED_TEXTURE;
   entries[0].textureView = t->gridView;
 
-  for (k = 1u; k < 4u; k++) {
-    entries[k].binding     = k < 3u ? 1u : 2u;
-    entries[k].arrayIndex  = k == 2u ? 1u : 0u;
-    entries[k].bindingType = GPU_BINDING_SAMPLER;
-    entries[k].sampler     = t->samplers[k - 1u];
+  /* the array's two, the one past it; an immutable array's none */
+  for (k = 1u, n = 1u; k < 4u; k++) {
+    if (t->immutable && k < 3u)
+      continue;
+
+    entries[n].binding     = k < 3u ? 1u : 2u;
+    entries[n].arrayIndex  = k == 2u ? 1u : 0u;
+    entries[n].bindingType = GPU_BINDING_SAMPLER;
+    entries[n].sampler     = t->samplers[k - 1u];
+    n++;
   }
 
   groupInfo.chain.sType        = GPU_STRUCTURE_TYPE_BIND_GROUP_CREATE_INFO;
   groupInfo.chain.structSize   = sizeof(groupInfo);
   groupInfo.layout             = groupLayout;
   groupInfo.pEntries           = entries;
-  groupInfo.entryCount         = GPU_ARRAY_LEN(entries);
+  groupInfo.entryCount         = n;
   target.format                = GPU_FORMAT_RGBA32_UINT;
   target.blend.writeMask       = GPU_COLOR_WRITE_ALL;
   info.chain.sType             = GPU_STRUCTURE_TYPE_RENDER_PIPELINE_CREATE_INFO;
@@ -404,7 +423,7 @@ sa_render(SATest *t, GPUBindGroupLayout *groupLayout, GPUPipelineLayout *pipelin
   for (y = 0u, wrong = 0u; y < SA_TARGET; y++) {
     for (x = 0u; x < SA_TARGET; x++) {
       for (k = 0u; k < 4u; k++) {
-        s      = k < 3u ? k : x & 1u;
+        s      = t->immutable && k != 2u ? 0u : k < 3u ? k : x & 1u;
         got    = pixels[y * (SA_ROW_BYTES / 4u) + x * 4u + k];
         wanted = sa_want(x, y, s);
 
@@ -433,8 +452,8 @@ main(int argc, char **argv) {
   SATest                  t            = {0};
   GPUInstance            *instance     = NULL;
   GPUAdapter             *adapter      = NULL;
-  GPUBindGroupLayout     *userGroup    = NULL;
-  GPUPipelineLayout      *userPipeline = NULL;
+  GPUBindGroupLayout     *userGroup[2]    = {NULL, NULL};
+  GPUPipelineLayout      *userPipeline[2] = {NULL, NULL};
   void                   *bytecode     = NULL;
   uint64_t                size;
   uint32_t                i;
@@ -497,17 +516,21 @@ main(int argc, char **argv) {
     goto cleanup;
   }
 
-  /* the layout the shaders give, then one by hand: the same pixels */
+  /* the layout the shaders give, then one by hand: the same pixels; then one by hand holding the array */
   t.round = "reflected";
   sa_render(&t, t.layout->bindGroupLayouts[0], t.layout->pipelineLayout);
 
-  t.round = "user";
+  for (i = 0u; i < 2u; i++) {
+    t.round     = i ? "immutable" : "user";
+    t.immutable = i == 1u;
 
-  if ((result = sa_user_layout(&t, &userGroup, &userPipeline)) != GPU_OK) {
-    fprintf(stderr, "integer sampler arrays on %s: a layout by hand gave %d\n", t.backend, (int)result);
-    t.failures++;
-  } else {
-    sa_render(&t, userGroup, userPipeline);
+    if ((result = sa_user_layout(&t, &userGroup[i], &userPipeline[i])) != GPU_OK) {
+      fprintf(stderr, "integer sampler arrays on %s: a layout by hand (%s) gave %d\n", t.backend, t.round,
+              (int)result);
+      t.failures++;
+    } else {
+      sa_render(&t, userGroup[i], userPipeline[i]);
+    }
   }
 
 cleanup:
@@ -516,8 +539,10 @@ cleanup:
     GPUDestroySampler(t.samplers[i]);
   GPUDestroyTextureView(t.gridView);
   GPUDestroyTexture(t.grid);
-  GPUDestroyPipelineLayout(userPipeline);
-  GPUDestroyBindGroupLayout(userGroup);
+  for (i = 0u; i < 2u; i++) {
+    GPUDestroyPipelineLayout(userPipeline[i]);
+    GPUDestroyBindGroupLayout(userGroup[i]);
+  }
   GPUDestroyShaderLayout(t.layout);
   GPUDestroyShaderLibrary(t.library);
   GPUDestroyDevice(t.device);
