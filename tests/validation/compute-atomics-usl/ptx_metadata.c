@@ -64,8 +64,12 @@ validate_contract(const GPUShaderLibrary *library) {
          && strstr(ptx, "atom.global.exch.b32")
          && strstr(ptx, "atom.global.cas.b32")
          && strstr(ptx, "atom.global.or.b32")
+         /* two workgroup barriers and the storage barrier: on sm_70 bar.sync
+          * orders global memory too, so the storage barrier is a bar.sync
+          * right after the second one, with no membar */
          && ptx_count(ptx, "bar.sync 0;") == 3u
-         && ptx_count(ptx, "membar.gl;") == 1u
+         && strstr(ptx, "bar.sync 0;\n  bar.sync 0;")
+         && !strstr(ptx, "membar")
          && !strstr(ptx, "atom.shared.add.u64")
          && !strstr(ptx, "atom.global.add.u64");
 }
