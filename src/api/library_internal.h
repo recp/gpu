@@ -343,13 +343,21 @@ getShaderResourceBackendBinding(const GPUShaderLibrary            *library,
                                 uint32_t                          *outBinding);
 
 /* a sampler resource whose state one of the entries in 'entryMask' reads (bit
-   i: the library's entry i): the bind group binds the state at backend
-   binding USL_SAMPLER_STATE_BINDING_BASE + the sampler's (descr/descriptor.c) */
+   i: the library's entry i): the bind group binds its group's states at
+   backend binding USL_SAMPLER_STATE_BINDING_BASE (descr/descriptor.c) */
 GPU_HIDE
 bool
 getShaderResourceSamplerState(const GPUShaderLibrary            *library,
                               const GPUShaderResourceReflection *resource,
                               uint64_t                           entryMask);
+
+/* such a sampler's (its first element's) word in its group's states, where
+   the shaders read it; false if it has none */
+GPU_HIDE
+bool
+getShaderResourceStateWord(const GPUShaderLibrary            *library,
+                           const GPUShaderResourceReflection *resource,
+                           uint32_t                          *outWord);
 
 GPU_HIDE
 const GPUShaderStaticSamplerInfo*

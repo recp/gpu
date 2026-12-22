@@ -76,6 +76,8 @@ typedef struct ShaderResourceBindingInfo {
   GPUBindingType bindingType;
   uint32_t       backendBinding;
   uint64_t       samplerStates; /* the entries that read a sampler's state (USL_RUNTIME_BUFFER_ACCESS_SAMPLER_STATE) */
+  uint32_t       stateCount;    /* with them, its elements */
+  uint32_t       stateWord;     /* and the first one's word in its group's states (assignShaderStateWords) */
 } ShaderResourceBindingInfo;
 
 typedef struct ShaderResourceBindingInfoList {
@@ -2004,6 +2006,62 @@ uslImageblockBuffer(const USLRuntimeResource *resource) {
          && (resource->buffer_access & USL_RUNTIME_BUFFER_ACCESS_IMAGEBLOCK);
 }
 
+/*
+ * each sampler's first word in its group's sampler states, as USL places
+ * them (usl_lower_integer_samples) and layouts do (layoutStateWords): in
+ * order of binding a sampler's at its binding, an array's elements' from
+ * there, one an element, a binding inside those of an array before it past
+ * them. false past the words a uniform buffer holds
+ */
+
+static bool
+assignShaderStateWords(ShaderResourceBindingInfoList *list) {
+  ShaderResourceBindingInfo *items;
+  uint32_t                   i, j, k, group, next, end, first, count;
+  bool                       seen;
+
+  if (!list)
+    return true;
+
+  items = list->entries;
+
+  for (i = 0u; i < list->count; i++) {
+    if (items[i].bindingType != GPU_BINDING_SAMPLER || !items[i].samplerStates)
+      continue;
+
+    /* each group once, from its first such sampler here */
+    group = items[i].groupIndex;
+
+    for (j = 0u, seen = false; j < i && !seen; j++)
+      seen = items[j].bindingType == GPU_BINDING_SAMPLER && items[j].samplerStates && items[j].groupIndex == group;
+
+    if (seen)
+      continue;
+
+    for (end = 0u, next = 0u;; next = items[k].binding + 1u) {
+      for (j = 0u, k = UINT32_MAX; j < list->count; j++) {
+        if (items[j].bindingType == GPU_BINDING_SAMPLER && items[j].samplerStates && items[j].groupIndex == group
+            && items[j].binding >= next && (k == UINT32_MAX || items[j].binding < items[k].binding))
+          k = j;
+      }
+
+      if (k == UINT32_MAX)
+        break;
+
+      first = items[k].binding > end ? items[k].binding : end;
+      count = items[k].stateCount ? items[k].stateCount : 1u;
+
+      if (first >= USL_SAMPLER_STATE_SLOTS || count > USL_SAMPLER_STATE_SLOTS - first)
+        return false;
+
+      items[k].stateWord = first;
+      end                = first + count;
+    }
+  }
+
+  return true;
+}
+
 static int
 setShaderLibraryMetadata(GPUShaderLibrary   *library,
                          const USReflection *usReflection) {
@@ -2509,14 +2567,14 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
     }
 
     if (bindingType == GPU_BINDING_SAMPLER && (sourceResource->buffer_access & USL_RUNTIME_BUFFER_ACCESS_SAMPLER_STATE)) {
-      /* its state at its binding in its group's sampler states */
-      if (binding >= USL_SAMPLER_STATE_SLOTS || arrayCount != 1u
-          || sourceResource->entry_index >= 64u) {
+      /* its states in its group's sampler states, an element's each */
+      if (binding >= USL_SAMPLER_STATE_SLOTS || sourceResource->entry_index >= 64u) {
         free(metadata);
         return 0;
       }
 
       bindingInfo->samplerStates |= UINT64_C(1) << sourceResource->entry_index;
+      bindingInfo->stateCount     = arrayCount > bindingInfo->stateCount ? arrayCount : bindingInfo->stateCount;
     }
 
     canonical = NULL;
@@ -2656,6 +2714,11 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
   }
 
   if (!resolvePTXStaticSamplers(runtimeInfo, staticSamplers, ptxInfo)) {
+    free(metadata);
+    return 0;
+  }
+
+  if (!assignShaderStateWords(resourceBindings)) {
     free(metadata);
     return 0;
   }
@@ -4935,6 +4998,28 @@ getShaderResourceBackendBinding(const GPUShaderLibrary            *library,
   }
 
   return 0;
+}
+
+GPU_HIDE
+bool
+getShaderResourceStateWord(const GPUShaderLibrary            *library,
+                           const GPUShaderResourceReflection *resource,
+                           uint32_t                          *outWord) {
+  const ShaderResourceBindingInfoList *list;
+  uint32_t                             i;
+
+  if (!library || !resource || !outWord || !(list = library->_resourceBindings))
+    return false;
+
+  for (i = 0u; i < list->count; i++) {
+    if (list->entries[i].groupIndex == resource->groupIndex && list->entries[i].binding == resource->binding
+        && list->entries[i].bindingType == GPU_BINDING_SAMPLER && list->entries[i].samplerStates) {
+      *outWord = list->entries[i].stateWord;
+      return true;
+    }
+  }
+
+  return false;
 }
 
 GPU_HIDE

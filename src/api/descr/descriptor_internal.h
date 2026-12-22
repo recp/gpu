@@ -57,6 +57,9 @@ typedef struct GPUBindGroupLayoutPriv {
   /* 1 where the last entry is the group's sampler states, which the layout adds itself for its samplers marked
      integerSamples where the device fetches by them and each bind group fills (gpu_createSamplerStates); 0 else */
   uint32_t                 samplerStateCount;
+  /* with them, each entry's first state word: a sampler's at its binding, an array's elements' from there, a binding
+     inside those of an array before it past them (layoutStateWords); UINT32_MAX for the rest */
+  uint32_t                *stateWords;
   bool                     hasBackendBindings;
   bool                     bindless;
 } GPUBindGroupLayoutPriv;

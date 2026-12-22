@@ -171,6 +171,7 @@ static void
 layoutPrivFree(GPUBindGroupLayoutPriv *priv) {
   if (priv) {
     layoutImmutableSamplersFree(priv);
+    free(priv->stateWords);
     free(priv->backendBindings);
     free(priv->entries);
     free(priv);
@@ -184,7 +185,7 @@ layoutIsStateEntry(const GPUBindGroupLayoutPriv *priv, uint32_t index) {
   return priv && priv->samplerStateCount && index + 1u == priv->count;
 }
 
-/* whether the layout's entry 'index' is a sampler whose state its group's sampler states hold: at its binding */
+/* whether the layout's entry 'index' is a sampler (or array of them) whose states its group's sampler states hold */
 
 static inline bool
 layoutHasSamplerState(const GPUBindGroupLayoutPriv *priv, uint32_t index) {
@@ -332,8 +333,8 @@ samplerStatesRelease(GPUDevice *device, GPUBuffer *states) {
   GPUDestroyBuffer(destroy);
 }
 
-/* a bind group's sampler states: each sampler marked integerSamples its word at its binding, an immutable one's from
-   its layout's description, the rest zero; the device's buffer holding them */
+/* a bind group's sampler states: each sampler marked integerSamples (each element of an array of them) its word,
+   an immutable one's from its layout's description, the rest zero; the device's buffer holding them */
 
 static GPUResult
 bindGroupSamplerStates(GPUDevice                     *device,
@@ -345,7 +346,7 @@ bindGroupSamplerStates(GPUDevice                     *device,
   const GPUSampler              *sampler;
   uint32_t                       stack[64];
   uint32_t                      *words;
-  uint32_t                       wordCount, i;
+  uint32_t                       wordCount, word, element, i;
   GPUResult                      result;
 
   wordCount = (uint32_t)(layout->entries[layout->count - 1u].buffer.minBindingSize / sizeof(*words));
@@ -360,14 +361,19 @@ bindGroupSamplerStates(GPUDevice                     *device,
   for (i = 0u; i + 1u < layout->count; i++) {
     entry = &layout->entries[i];
 
-    if (layoutHasSamplerState(layout, i) && entry->immutableSampler)
-      words[entry->binding] = gpu_samplerState(&entry->immutableSamplerDesc, 0.0f, FLT_MAX);
+    if (layoutHasSamplerState(layout, i) && entry->immutableSampler) {
+      word = gpu_samplerState(&entry->immutableSamplerDesc, 0.0f, FLT_MAX);
+
+      for (element = 0u; element < entry->arrayCount; element++)
+        words[layout->stateWords[i] + element] = word;
+    }
   }
 
   for (i = 0u; i < count; i++) {
     if (bindings[i].kind == GPUBindKindSampler && (sampler = bindings[i].sampler)
-        && layoutHasSamplerState(layout, bindings[i].layoutEntryIndex))
-      words[layout->entries[bindings[i].layoutEntryIndex].binding] =
+        && layoutHasSamplerState(layout, bindings[i].layoutEntryIndex)
+        && bindings[i].arrayIndex < layout->entries[bindings[i].layoutEntryIndex].arrayCount)
+      words[layout->stateWords[bindings[i].layoutEntryIndex] + bindings[i].arrayIndex] =
         gpu_samplerState(&sampler->desc, sampler->minLOD, sampler->maxLOD);
   }
 
@@ -1593,12 +1599,56 @@ layoutImmutableSamplers(GPUDevice *device, GPUBindGroupLayoutPriv *priv) {
 }
 
 /*
+ * the first state word of each sampler marked integerSamples ('outFirsts',
+ * UINT32_MAX for the other entries, may be NULL) and the words they reach:
+ * USL's (usl_lower_integer_samples) from the layout alone, in order of
+ * binding a sampler's at its binding, an array's elements' from there, one an
+ * element, a binding inside those of an array before it past them; so a
+ * group with no array of them has its samplers' at their bindings. false
+ * past the words a uniform buffer holds (USL_SAMPLER_STATE_SLOTS)
+ */
+
+static bool
+layoutStateWords(const GPUBindGroupLayoutEntry *entries, uint32_t count, uint32_t *outFirsts, uint32_t *outWords) {
+  uint32_t i, j, next, end, elements, first;
+
+  for (i = 0u; outFirsts && i < count; i++)
+    outFirsts[i] = UINT32_MAX;
+
+  /* the marked ones by increasing binding, each from its binding or the end of the one before */
+  for (end = 0u, next = 0u, *outWords = 0u;; next = entries[j].binding + 1u) {
+    for (i = 0u, j = UINT32_MAX; i < count; i++) {
+      if (entries[i].bindingType == GPU_BINDING_SAMPLER && entries[i].sampler.integerSamples
+          && entries[i].binding >= next && (j == UINT32_MAX || entries[i].binding < entries[j].binding))
+        j = i;
+    }
+
+    if (j == UINT32_MAX)
+      break;
+
+    elements = entries[j].arrayCount ? entries[j].arrayCount : 1u;
+    first    = entries[j].binding > end ? entries[j].binding : end;
+
+    if (first >= USL_SAMPLER_STATE_SLOTS || elements > USL_SAMPLER_STATE_SLOTS - first)
+      return false;
+
+    if (outFirsts)
+      outFirsts[j] = first;
+
+    end       = first + elements;
+    *outWords = end;
+  }
+
+  return true;
+}
+
+/*
  * the group's sampler states, where the device fetches integer textures by
  * their samplers' (USL_SAMPLER_STATE_ATOM): one uniform buffer at backend
- * binding USL_SAMPLER_STATE_BINDING_BASE, a sampler's state the word at its
- * binding, four to each 16 bytes, as many as its greatest such sampler needs,
- * seen where they are; its own binding past the rest. false where no sampler
- * is marked integerSamples or the device samples them itself
+ * binding USL_SAMPLER_STATE_BINDING_BASE, each state a word
+ * (layoutStateWords), four to each 16 bytes, as many as reach the last;
+ * its own binding past the rest. false where no sampler is marked
+ * integerSamples or the device samples them itself
  */
 
 static GPUResult
@@ -1612,21 +1662,20 @@ layoutSamplerStates(const GPUApi                  *api,
   *outAdded = false;
   memset(outEntry, 0, sizeof(*outEntry));
 
-  for (i = 0u, slots = 0u, last = 0u; i < count; i++) {
+  for (i = 0u, last = 0u; i < count; i++) {
     last = entries[i].binding > last ? entries[i].binding : last;
 
-    if (entries[i].bindingType != GPU_BINDING_SAMPLER || !entries[i].sampler.integerSamples)
-      continue;
-
-    /* one sampler a binding, under the slots a uniform buffer holds */
-    if (entries[i].arrayCount > 1u || entries[i].binding >= USL_SAMPLER_STATE_SLOTS)
-      return GPU_ERROR_INVALID_ARGUMENT;
-
-    slots                 = entries[i].binding >= slots ? entries[i].binding + 1u : slots;
-    outEntry->visibility |= entries[i].visibility;
+    if (entries[i].bindingType == GPU_BINDING_SAMPLER && entries[i].sampler.integerSamples)
+      outEntry->visibility |= entries[i].visibility;
   }
 
-  if (slots == 0u || !deviceFetchesIntegerSamples(api))
+  if (!deviceFetchesIntegerSamples(api))
+    return GPU_OK;
+
+  if (!layoutStateWords(entries, count, NULL, &slots))
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  if (slots == 0u)
     return GPU_OK;
 
   if (last == UINT32_MAX)
@@ -1790,6 +1839,23 @@ gpu_createBindGroupLayout(GPUDevice                          *device,
       free(layout);
       return GPU_ERROR_INVALID_ARGUMENT;
     }
+  }
+
+  /* each marked sampler's words, from the entries as normalized */
+  if (hasStates) {
+    uint32_t words;
+
+    result = (priv->stateWords = malloc((size_t)total * sizeof(*priv->stateWords))) == NULL ? GPU_ERROR_BACKEND_FAILURE
+             : !layoutStateWords(priv->entries, count, priv->stateWords, &words)          ? GPU_ERROR_INVALID_ARGUMENT
+                                                                                           : GPU_OK;
+
+    if (result != GPU_OK) {
+      layoutPrivFree(priv);
+      free(layout);
+      return result;
+    }
+
+    priv->stateWords[count] = UINT32_MAX;
   }
 
   priv->count              = total;
@@ -2884,11 +2950,14 @@ pipelineLayoutMatchesShaderResources(GPUPipelineLayout         *pipelineLayout,
       return 0;
     }
 
-    /* a sampler whose state these entries read: marked so, its group's states bound where they read them */
+    /* a sampler whose state these entries read: marked so, its words where the shaders read them, its group's states
+       bound where they read them */
     if (getShaderResourceSamplerState(library, resource, entryMask)) {
       uint32_t states = resourceLayout->count - 1u;
+      uint32_t word;
 
-      if (!layoutHasSamplerState(resourceLayout, entryIndex)
+      if (!layoutHasSamplerState(resourceLayout, entryIndex) || !getShaderResourceStateWord(library, resource, &word)
+          || resourceLayout->stateWords[entryIndex] != word
           || (resourceLayout->entries[states].visibility & resource->visibility & stages)
                != (resource->visibility & stages)
           || pipelinePriv->backendBindings[resource->groupIndex][states] != USL_SAMPLER_STATE_BINDING_BASE)

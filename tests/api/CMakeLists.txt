@@ -1009,6 +1009,63 @@ foreach(run IN LISTS gpu_bounded_descriptor_runs)
     SKIP_RETURN_CODE 77 LABELS "descriptor;${backend}" TIMEOUT 120 RUN_SERIAL TRUE)
 endforeach()
 
+# an array of samplers whose elements differ, by an integer texture, per
+# pixel: each element's state its own word where the device fetches by them
+
+set(GPU_USL_FIXTURE_TARGET_CAPS descriptor_indexing)
+gpu_add_usl_fixtures(GPU_INTEGER_SAMPLER_ARRAYS_FIXTURE metal api-integer-sampler-arrays
+  "${CMAKE_CURRENT_SOURCE_DIR}/integer_sampler_arrays.usl")
+unset(GPU_USL_FIXTURE_TARGET_CAPS)
+
+add_executable(gpu-integer-sampler-arrays-test integer_sampler_arrays.c runner.c ${GPU_INTEGER_SAMPLER_ARRAYS_FIXTURE})
+
+set_target_properties(gpu-integer-sampler-arrays-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-integer-sampler-arrays-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-integer-sampler-arrays-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-integer-sampler-arrays-test PRIVATE gpu)
+if(NOT WIN32)
+  target_link_libraries(gpu-integer-sampler-arrays-test PRIVATE m)
+endif()
+
+set(gpu_integer_sampler_array_runs)
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  list(APPEND gpu_integer_sampler_array_runs metal:native metal:bounded)
+endif()
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  list(APPEND gpu_integer_sampler_array_runs vulkan:native vulkan:bounded)
+endif()
+if(GPU_BUILD_DX12 AND WIN32)
+  list(APPEND gpu_integer_sampler_array_runs dx12:native dx12:bounded)
+endif()
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  list(APPEND gpu_integer_sampler_array_runs webgpu:wgsl)
+endif()
+
+foreach(run IN LISTS gpu_integer_sampler_array_runs)
+  string(REPLACE ":" ";" parts "${run}")
+  list(GET parts 0 backend)
+  list(GET parts 1 mode)
+  add_test(NAME integer-sampler-arrays-${backend}-${mode}
+    COMMAND gpu-integer-sampler-arrays-test ${backend} ${GPU_INTEGER_SAMPLER_ARRAYS_FIXTURE})
+  set(env)
+  if(mode STREQUAL "bounded")
+    list(APPEND env GPU_DESCRIPTOR_INDEXING=bounded)
+  endif()
+  if(backend STREQUAL "metal")
+    list(APPEND env MTL_DEBUG_LAYER=1)
+  elseif(backend STREQUAL "vulkan")
+    list(APPEND env ${gpu_tile_kernels_env})
+  endif()
+  set_tests_properties(integer-sampler-arrays-${backend}-${mode} PROPERTIES
+    ENVIRONMENT "${env}"
+    SKIP_RETURN_CODE 77 LABELS "texture;${backend}" TIMEOUT 120 RUN_SERIAL TRUE)
+endforeach()
+
 # integer textures by runtime samplers, per pixel: sampled where the device
 # can, fetched by the sampler's state the bind group binds where it can't
 # (WebGPU, D3D's cubes and pre-6.7 ones)
