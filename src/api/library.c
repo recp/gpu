@@ -3442,6 +3442,12 @@ deviceUSLTarget(const GPUDevice       *device,
       }
     }
 
+    /* dot4_i8_packed / dot4_u8_packed as OpSDot / OpUDot; USL spells them out in 32-bit steps without it */
+    if (device->uslIntegerDot
+        && us_cap_atom_text(&targetAtoms[targetAtomCount++], "spv_integer_dot_product") != USLOk) {
+      return GPU_ERROR_BACKEND_FAILURE;
+    }
+
     if (uslWide64Atoms(device, targetAtoms, &targetAtomCount) != GPU_OK) {
       return GPU_ERROR_BACKEND_FAILURE;
     }

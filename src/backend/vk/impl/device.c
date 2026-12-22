@@ -1056,6 +1056,11 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
   VkPhysicalDeviceFeatures2                           fmaFeatures2                = {0};
   bool shaderFmaExtension = false;
 #endif
+#ifdef VK_KHR_shader_integer_dot_product
+  VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR  integerDotFeatures          = {0};
+  VkPhysicalDeviceFeatures2                           integerDotFeatures2         = {0};
+  bool integerDotExtension = false;
+#endif
 #ifdef VK_KHR_shader_float_controls2
   VkPhysicalDeviceShaderFloatControls2FeaturesKHR floatControls2Features  = {0};
   VkPhysicalDeviceFeatures2                       floatControls2Features2 = {0};
@@ -1220,6 +1225,9 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
 #endif
 #ifdef VK_KHR_shader_float_controls2
   bool core;
+#endif
+#ifdef VK_KHR_shader_integer_dot_product
+  bool integerDotCore;
 #endif
 #ifdef VK_KHR_copy_memory_indirect
   bool memoryCopy;
@@ -1587,6 +1595,11 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
 #ifdef VK_KHR_shader_fma
       if (!strcmp(VK_KHR_SHADER_FMA_EXTENSION_NAME, extensions[i].extensionName)) {
         shaderFmaExtension = true;
+      }
+#endif
+#ifdef VK_KHR_shader_integer_dot_product
+      if (!strcmp(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, extensions[i].extensionName)) {
+        integerDotExtension = true;
       }
 #endif
 #ifdef VK_EXT_shader_atomic_float
@@ -2056,6 +2069,25 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
 
     if (adapterVk->shaderFma
         && !vk_addDeviceExtension(adapterVk, VK_KHR_SHADER_FMA_EXTENSION_NAME)) {
+      goto fail;
+    }
+  }
+#endif
+#ifdef VK_KHR_shader_integer_dot_product
+  integerDotCore = instanceVk
+                   && instanceVk->apiVersion >= VK_API_VERSION_1_3
+                   && adapterVk->props.apiVersion >= VK_API_VERSION_1_3;
+
+  if (getFeatures2 && (integerDotCore || integerDotExtension)) {
+    integerDotFeatures.sType  = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
+    integerDotFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    integerDotFeatures2.pNext = &integerDotFeatures;
+    getFeatures2(raw, &integerDotFeatures2);
+
+    adapterVk->shaderIntegerDot = integerDotFeatures.shaderIntegerDotProduct == VK_TRUE;
+
+    if (adapterVk->shaderIntegerDot && !integerDotCore
+        && !vk_addDeviceExtension(adapterVk, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME)) {
       goto fail;
     }
   }
@@ -3020,6 +3052,9 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
 #ifdef VK_KHR_shader_fma
   VkPhysicalDeviceShaderFmaFeaturesKHR                fmaFeatures              = {0};
 #endif
+#ifdef VK_KHR_shader_integer_dot_product
+  VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR  integerDotFeatures       = {0};
+#endif
   VkPhysicalDeviceDynamicRenderingFeaturesKHR         dynamicFeatures          = {0};
   VkPhysicalDeviceShaderFloat16Int8Features           float16Features          = {0};
   VkPhysicalDevice16BitStorageFeatures                storage16Features        = {0};
@@ -3546,6 +3581,14 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
     deviceCI.pNext               = &fmaFeatures;
   }
 #endif
+#ifdef VK_KHR_shader_integer_dot_product
+  if (adapterVk->shaderIntegerDot) {
+    integerDotFeatures.sType                   = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
+    integerDotFeatures.pNext                   = (void *)deviceCI.pNext;
+    integerDotFeatures.shaderIntegerDotProduct = VK_TRUE;
+    deviceCI.pNext                             = &integerDotFeatures;
+  }
+#endif
 #ifdef VK_KHR_shader_float_controls2
   if (adapterVk->floatControls2) {
     floatControls2Features.sType                = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR;
@@ -3808,6 +3851,7 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
   device->uslSubgroupOps    = (adapterVk->subgroupStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0u ? 0u
                             : ((adapterVk->subgroupOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) ? GPU_USL_SUBGROUP_BALLOT : 0u)
                             | ((adapterVk->subgroupOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) ? GPU_USL_SUBGROUP_SHUFFLE : 0u);
+  device->uslIntegerDot     = adapterVk->shaderIntegerDot;
   device->uslHalfRoundtrip  = uslVulkanHalfRoundtrip(adapterVk->props.vendorID,
                                                      adapterVk->props.deviceID,
                                                      adapterVk->props.driverVersion);

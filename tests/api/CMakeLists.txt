@@ -1555,3 +1555,46 @@ foreach(run IN LISTS gpu_immutable_samplers_runs)
     ENVIRONMENT "${env}"
     SKIP_RETURN_CODE 77 LABELS "sampler;${backend}" TIMEOUT 120 RUN_SERIAL TRUE)
 endforeach()
+
+# packed 4x8-bit dots against the CPU's; on Vulkan as OpSDot / OpUDot where
+# the device enabled them, and spelled out as on a device without them
+
+gpu_add_usl_fixtures(GPU_PACKED_DOTS_FIXTURE metal api-packed-dots
+  "${CMAKE_CURRENT_SOURCE_DIR}/packed_dots.usl")
+
+add_executable(gpu-packed-dots-test packed_dots.c runner.c ${GPU_PACKED_DOTS_FIXTURE})
+
+set_target_properties(gpu-packed-dots-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-packed-dots-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-packed-dots-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-packed-dots-test PRIVATE gpu)
+
+set(gpu_packed_dots_runs)
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  list(APPEND gpu_packed_dots_runs metal)
+endif()
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  list(APPEND gpu_packed_dots_runs vulkan)
+endif()
+if(GPU_BUILD_DX12 AND WIN32)
+  list(APPEND gpu_packed_dots_runs dx12)
+endif()
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  list(APPEND gpu_packed_dots_runs webgpu)
+endif()
+
+foreach(backend IN LISTS gpu_packed_dots_runs)
+  add_test(NAME packed-dots-${backend} COMMAND gpu-packed-dots-test ${backend} ${GPU_PACKED_DOTS_FIXTURE})
+  set(env)
+  if(backend STREQUAL "vulkan")
+    set(env ${gpu_tile_kernels_env})
+  endif()
+  set_tests_properties(packed-dots-${backend} PROPERTIES
+    ENVIRONMENT "${env}"
+    SKIP_RETURN_CODE 77 LABELS "library;${backend}" TIMEOUT 60 RUN_SERIAL TRUE)
+endforeach()

@@ -172,6 +172,7 @@ struct GPUDevice {
   bool                        uslStorageF16;
   uint8_t                     uslNarrowStorage; /* GPU_USL_NARROW_*: classes keeping 8/16-bit data narrow */
   uint8_t                     uslSubgroupOps;   /* GPU_USL_SUBGROUP_* */
+  bool                        uslIntegerDot;    /* packed 4x8-bit dots enabled: OpSDot, OpUDot */
   uint8_t                     uslWide64;        /* GPU_USL_WIDE_* */
   uint8_t                     uslNarrowInt;     /* GPU_USL_INT8, GPU_USL_INT16 */
   uint8_t                     uslRasterOrder;   /* GPU_USL_RASTER_ORDER_* */
