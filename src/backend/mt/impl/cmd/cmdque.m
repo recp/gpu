@@ -1591,6 +1591,8 @@ mt_newCommandBuffer(GPUQueue         *__restrict cmdb,
                     const char       *__restrict label,
                     void             *__restrict sender,
                     GPUCommandBufferCompletionFn oncomplete) {
+  static atomic_uint_fast64_t serials;
+
   MTCommandQueue   *queue;
   GPUCommandBuffer *cb;
   MTCommandBuffer  *native;
@@ -1614,7 +1616,8 @@ mt_newCommandBuffer(GPUQueue         *__restrict cmdb,
     return NULL;
   }
 
-  cb = &native->commandBuffer;
+  cb             = &native->commandBuffer;
+  native->serial = atomic_fetch_add_explicit(&serials, 1u, memory_order_relaxed) + 1u;
   atomic_store_explicit(&native->completionReady,
                         false,
                         memory_order_relaxed);
@@ -1641,7 +1644,6 @@ mt_newCommandBuffer(GPUQueue         *__restrict cmdb,
       }
 
       [native->modern beginCommandBufferWithAllocator:native->allocator];
-      [native->modern useResidencySet:native->residency];
     }
   } else
 #endif

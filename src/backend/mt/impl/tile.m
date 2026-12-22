@@ -191,7 +191,7 @@ mt_bindTilePipeline(GPURenderPassEncoder *pass, GPUTilePipeline *pipeline) {
     if (@available(macOS 26.0, iOS 26.0, *)) {
       if (pipeline->layout && !native->tileArguments) {
         command = mt_commandBuffer(pass->_cmdb);
-        if (!command || !mt_prepareArgumentState(pass->_cmdb, &command->tileArguments,
+        if (!command || !mt_prepareArgumentState(pass->_cmdb, &command->tileArguments, false,
                                                  "gpu-metal4-tile-arguments"))
           return GPU_ERROR_OUT_OF_MEMORY;
 
@@ -223,9 +223,7 @@ mt_tilePushConstants(GPURenderPassEncoder *pass, const void *data, uint32_t size
       return GPU_ERROR_OUT_OF_MEMORY;
 
     if (@available(macOS 26.0, iOS 26.0, *)) {
-      [(id<MTL4ArgumentTable>)native->tileArguments->table setAddress:address
-                                                            atIndex:MT_PUSH_CONSTANT_INDEX];
-      native->tileArguments->bufferMask |= 1u << MT_PUSH_CONSTANT_INDEX;
+      mt_setAddress(native->tileArguments, address, MT_PUSH_CONSTANT_INDEX);
       return GPU_OK;
     }
     return GPU_ERROR_UNSUPPORTED;

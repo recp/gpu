@@ -218,8 +218,10 @@ typedef struct MTIntersectionFunctionTable {
 
 typedef struct MTArgumentState {
   id       table;
+  uint64_t addresses[MT_ARGUMENT_BUFFER_COUNT]; /* what the slots in bufferMask hold */
   uint64_t textureMask[2];
   uint32_t bufferMask;
+  uint32_t staleMask; /* slots an earlier compute pass set (mt_clearStaleAddresses) */
   uint32_t resourceMask;
   uint16_t samplerMask;
 } MTArgumentState;
@@ -385,6 +387,7 @@ struct MTCommandBuffer {
   id<CAMetalDrawable>                    feedbackDrawable;
   GPUSwapchainMetal                     *presentSwapchain; /* drawable's: its layer's residency set */
   MTCommandQueue                        *owner;
+  uint64_t                               serial; /* of this use of it, never 0 and never repeated */
   MTCommandBuffer                       *next;
   MTCommandBuffer                       *poolNext;
   MTUploadChunk                         *uploads;
@@ -528,6 +531,7 @@ GPU_HIDE
 bool
 mt_prepareArgumentState(GPUCommandBuffer *cmdb,
                         MTArgumentState  *state,
+                        bool              keepAddresses,
                         const char       *label);
 
 GPU_HIDE
@@ -535,9 +539,10 @@ void
 mt_useAllocation(GPUCommandBuffer *cmdb, id allocation);
 
 #if MT_HAS_METAL4
+/* once a command buffer: the buffer is resident for it and outlives it */
 GPU_HIDE
-bool
-mt_useGroupResidency(GPUCommandBuffer *cmdb, id set);
+void
+mt_meetBuffer(GPUCommandBuffer *cmdb, MTCommandBuffer *native, GPUBuffer *buffer);
 #endif
 
 static inline void
@@ -753,6 +758,48 @@ mt_commandBufferIsModern(GPUCommandBuffer *cmdb) {
   return native && native->mode == MTCommandMode4;
 }
 
+#if MT_HAS_METAL4
+/* the buffer names the last command buffer it met. two recorded at once may
+ * take turns in it: the slow path then finds it was seen */
+static inline void
+mt_useBuffer(GPUCommandBuffer *cmdb, GPUBuffer *buffer) {
+  MTCommandBuffer *native;
+
+  native = mt_commandBuffer(cmdb);
+  if (native && __atomic_load_n(&buffer->_metBy, __ATOMIC_RELAXED) != native->serial)
+    mt_meetBuffer(cmdb, native, buffer);
+}
+
+/* a slot that holds the address already keeps it: the call costs the driver
+ * more than the compare */
+static inline void
+mt_setAddress(MTArgumentState *state, uint64_t address, uint32_t index) {
+  uint32_t slot;
+
+  slot              = 1u << index;
+  state->staleMask &= ~slot;
+  if ((state->bufferMask & slot) && state->addresses[index] == address)
+    return;
+
+  if (@available(macOS 26.0, iOS 26.0, *))
+    [(id<MTL4ArgumentTable>)state->table setAddress:address atIndex:index];
+  state->addresses[index] = address;
+  state->bufferMask      |= slot;
+  state->resourceMask    &= ~slot;
+}
+
+/* a resource id took the slot over */
+static inline void
+mt_noteResource(MTArgumentState *state, uint32_t index) {
+  uint32_t slot;
+
+  slot                 = 1u << index;
+  state->resourceMask |= slot;
+  state->bufferMask   &= ~slot;
+  state->staleMask    &= ~slot;
+}
+#endif
+
 static GPU_INLINE void
 mt_setArgumentBufferFast(GPUCommandBuffer *cmdb,
                          MTArgumentState  *state,
@@ -760,22 +807,9 @@ mt_setArgumentBufferFast(GPUCommandBuffer *cmdb,
                          uint64_t          offset,
                          uint32_t          index) {
 #if MT_HAS_METAL4
-  MTCommandBuffer *native;
-  id<MTLBuffer>    allocation;
-
   if (@available(macOS 26.0, iOS 26.0, *)) {
-    allocation = buffer->_priv;
-    native     = mt_commandBuffer(cmdb);
-
-    [(id<MTL4ArgumentTable>)state->table
-      setAddress:buffer->_gpuAddress + offset
-         atIndex:index];
-
-    state->bufferMask |= 1u << index;
-
-    if (!native || native->lastResidencyAllocation != allocation) {
-      mt_useAllocation(cmdb, allocation);
-    }
+    mt_setAddress(state, buffer->_gpuAddress + offset, index);
+    mt_useBuffer(cmdb, buffer);
   }
 #else
   GPU__UNUSED(cmdb);

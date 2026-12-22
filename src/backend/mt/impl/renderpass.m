@@ -1384,7 +1384,6 @@ mt_encodeBarriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers) {
   uint64_t                  afterStages;
   uint64_t                  beforeStages;
   uint64_t                  visibility;
-  uint32_t                  bufferIndex;
   uint32_t                  textureIndex;
   uint32_t                  aliasIndex;
 #endif
@@ -1410,11 +1409,6 @@ mt_encodeBarriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers) {
 
       if (barriers->aliasingBarrierCount > 0u) {
         visibility |= MTL4VisibilityOptionResourceAlias;
-      }
-
-      for (bufferIndex = 0; bufferIndex < barriers->bufferBarrierCount; bufferIndex++) {
-        mt_useAllocation(cmdb,
-                         (id<MTLBuffer>)barriers->pBufferBarriers[bufferIndex].buffer->_priv);
       }
 
       for (textureIndex = 0; textureIndex < barriers->textureBarrierCount; textureIndex++) {

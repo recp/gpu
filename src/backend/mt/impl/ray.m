@@ -819,7 +819,7 @@ mt_bindComputeIntersectionFunctionTable(GPUComputePassEncoder           *pass,
     if (@available(macOS 26.0, iOS 26.0, *)) {
       [(id<MTL4ArgumentTable>)native->arguments->table setResource:nativeTable->table.gpuResourceID
                                                      atBufferIndex:index];
-      native->arguments->resourceMask |= slotBit;
+      mt_noteResource(native->arguments, index);
       mt_useAllocation(pass->_cmdb, nativeTable->table);
       mt_useModernTableBuffers(pass->_cmdb, nativeTable);
     }
@@ -876,7 +876,7 @@ mt_bindRenderIntersectionFunctionTable(GPURenderPassEncoder            *pass,
     if (@available(macOS 26.0, iOS 26.0, *)) {
       [(id<MTL4ArgumentTable>)arguments->table setResource:nativeTable->table.gpuResourceID
                                              atBufferIndex:index];
-      arguments->resourceMask |= slotBit;
+      mt_noteResource(arguments, index);
       mt_useAllocation(pass->_cmdb, nativeTable->table);
       mt_useModernTableBuffers(pass->_cmdb, nativeTable);
     }

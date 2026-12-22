@@ -124,6 +124,7 @@ typedef struct GPUPipelineLayoutPriv {
   uint32_t           **backendBindings;
   uint32_t             bindGroupLayoutCount;
   uint32_t             pushConstantSizeBytes;
+  uint32_t             bufferSlots; /* Metal: a bit per buffer slot its shaders may read */
   GPUShaderStageFlags  pushConstantStages;
 } GPUPipelineLayoutPriv;
 

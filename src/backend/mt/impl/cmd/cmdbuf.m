@@ -30,7 +30,7 @@ mt_alignUp(uint64_t value, uint64_t alignment) {
 
 #if MT_HAS_METAL4
 static void
-mt_resetArgumentState(MTArgumentState *state) {
+mt_resetArgumentState(MTArgumentState *state, bool keepAddresses) {
   MTLResourceID         empty;
   id<MTL4ArgumentTable> table;
   uint64_t              textureMask;
@@ -47,11 +47,19 @@ mt_resetArgumentState(MTArgumentState *state) {
     return;
   }
 
+  /* a pass starts with empty slots, but most are set again before anything
+   * reads them: compute clears the ones left over at its dispatches */
+  if (keepAddresses) {
+    state->staleMask = state->bufferMask;
+    if (!(state->textureMask[0] | state->textureMask[1] | state->resourceMask | state->samplerMask))
+      return;
+  }
+
   if (@available(macOS 26.0, iOS 26.0, *)) {
     table = state->table;
     empty = (MTLResourceID){0};
 
-    bufferMask = state->bufferMask;
+    bufferMask = keepAddresses ? 0u : state->bufferMask;
 
     while (bufferMask != 0u) {
       bufferIndex = (uint32_t)__builtin_ctz(bufferMask);
@@ -91,7 +99,10 @@ mt_resetArgumentState(MTArgumentState *state) {
   }
 
   memset(state->textureMask, 0, sizeof(state->textureMask));
-  state->bufferMask   = 0u;
+  if (!keepAddresses) {
+    state->bufferMask = 0u;
+    state->staleMask  = 0u;
+  }
   state->resourceMask = 0u;
   state->samplerMask  = 0u;
 }
@@ -219,6 +230,7 @@ GPU_HIDE
 bool
 mt_prepareArgumentState(GPUCommandBuffer *cmdb,
                         MTArgumentState  *state,
+                        bool              keepAddresses,
                         const char       *label) {
 #if MT_HAS_METAL4
   GPUDeviceMT                 *deviceMT;
@@ -231,7 +243,7 @@ mt_prepareArgumentState(GPUCommandBuffer *cmdb,
   }
 
   if (state->table) {
-    mt_resetArgumentState(state);
+    mt_resetArgumentState(state, keepAddresses);
     return true;
   }
 
@@ -344,26 +356,78 @@ mt__residencyFirstUse(MTCommandBuffer *native, id allocation) {
   return true;
 }
 
-/* the group may be released after recording. reserve its hold before
- * recording first use so a failed allocation can take the buffer path. */
-GPU_HIDE
-bool
-mt_useGroupResidency(GPUCommandBuffer *cmdb, id set) {
-  MTCommandBuffer *native;
+/* the command buffer takes its own set along once something is in it */
+static inline void
+mt__addResident(MTCommandBuffer *native, id allocation) {
+  if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (!native->residencyEntries++)
+      [native->modern useResidencySet:native->residency];
+    [native->residency addAllocation:allocation];
+  }
+}
 
-  native = mt_commandBuffer(cmdb);
-  if (!set || !native || !native->modern || !mt__reserveHeld(native))
-    return false;
+/* building a set costs several submissions on M6: memory used by a few
+ * command buffers goes in their own sets. one encoder builds, concurrent
+ * ones never wait. */
+static id
+mt__hostResidency(id<MTLDevice> device, GPUBuffer *buffer) {
+  enum { BUILD = 5u, READY = BUILD + 1u };
+  MTLResidencySetDescriptor *desc;
+  id<MTLResidencySet>        set;
+  uint32_t                   uses;
+
+  uses = __atomic_load_n(&buffer->_residencyUses, __ATOMIC_ACQUIRE);
+  if (uses == READY)
+    return buffer->_residency;
+
+  if (uses >= BUILD
+      || !__atomic_compare_exchange_n(&buffer->_residencyUses, &uses, uses + 1u, false,
+                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)
+      || uses + 1u != BUILD)
+    return nil;
 
   if (@available(macOS 26.0, iOS 26.0, *)) {
-    if (mt__residencyFirstUse(native, set)) {
-      native->heldObjects[native->heldObjectCount++] = [set retain];
-      [native->modern useResidencySet:set];
-    }
-    return true;
+    if (!(desc = [MTLResidencySetDescriptor new]))
+      return nil;
+
+    desc.initialCapacity = 1u;
+    set = [device newResidencySetWithDescriptor:desc error:NULL];
+    [desc release];
+    if (!set)
+      return nil;
+
+    [set addAllocation:(id<MTLBuffer>)buffer->_priv];
+    [set commit];
+    buffer->_residency = set;
+    __atomic_store_n(&buffer->_residencyUses, READY, __ATOMIC_RELEASE);
+    return set;
   }
 
-  return false;
+  return nil;
+}
+
+GPU_HIDE
+void
+mt_meetBuffer(GPUCommandBuffer *cmdb, MTCommandBuffer *native, GPUBuffer *buffer) {
+  id set;
+
+  /* imported memory is in no heap: its own set saves adding it to every
+   * command buffer's. the buffer may go once recorded, so the set is held;
+   * room for the hold comes first, as failing leaves the other way open */
+  set = buffer->_hostImported && native->modern
+          ? mt__hostResidency(((GPUDeviceMT *)cmdb->_queue->_device->_priv)->device, buffer) : nil;
+  if (set && mt__reserveHeld(native)) {
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+      if (mt__residencyFirstUse(native, set)) {
+        native->heldObjects[native->heldObjectCount++] = [set retain];
+        [native->modern useResidencySet:set];
+      }
+    }
+  } else {
+    mt_useAllocation(cmdb, buffer->_priv);
+  }
+
+  __atomic_store_n(&buffer->_metBy, native->serial, __ATOMIC_RELAXED);
 }
 #endif
 
@@ -412,12 +476,10 @@ mt_useAllocation(GPUCommandBuffer *cmdb, id allocation) {
 
       if (mt__residencyFirstUse(native, heap)
           && !mt_poolHolds(cmdb->_queue->_device->_priv, heap)) {
-        [native->residency addAllocation:heap];
-        native->residencyEntries++;
+        mt__addResident(native, heap);
       }
     } else {
-      [native->residency addAllocation:allocation];
-      native->residencyEntries++;
+      mt__addResident(native, allocation);
     }
   }
 #else
@@ -484,6 +546,11 @@ mt_holdObject(GPUCommandBuffer *cmdb, id object) {
   for (i = native->heldObjectCount; i > 0u && i + 4u > native->heldObjectCount; i--)
     if (native->heldObjects[i - 1u] == object)
       return;
+
+#if MT_HAS_METAL4
+  if (native->mode == MTCommandMode4 && !mt__residencyFirstUse(native, object))
+    return;
+#endif
 
   mt__appendHeld(native, object);
 }
@@ -614,7 +681,7 @@ mt_setArgumentAccelerationStructure(GPUCommandBuffer            *cmdb,
     [(id<MTL4ArgumentTable>)state->table
       setResource:native->structure.gpuResourceID
     atBufferIndex:index];
-    state->resourceMask |= 1u << index;
+    mt_noteResource(state, index);
     mt_useAllocation(cmdb, native->structure);
 
     for (child in native->children) {

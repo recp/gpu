@@ -34,6 +34,9 @@ struct GPUBuffer {
   GPUBufferUsageFlags          usage;
   bool                         _sparse;
   bool                         _hostImported;
+  uint32_t                     _residencyUses; /* Metal: mt_hostResidency */
+  void                        *_residency;     /* Metal: imported memory's own residency set */
+  uint64_t                     _metBy;         /* Metal: the command buffer that saw to its residency last */
   uint64_t                     _uid; /* the bind group cache's key (descr/descriptor.c): never repeats, 0 until first bound */
 };
 

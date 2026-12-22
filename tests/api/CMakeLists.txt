@@ -38,6 +38,25 @@ if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
       SKIP_RETURN_CODE 77 LABELS "buffer;residency" TIMEOUT 30 RUN_SERIAL TRUE)
   endforeach()
 
+  gpu_add_usl_fixtures(GPU_COMPUTE_SLOTS_FIXTURES metal api-compute-slots
+    "${CMAKE_CURRENT_SOURCE_DIR}/metal_compute_slots.usl"
+    "${CMAKE_CURRENT_SOURCE_DIR}/metal_compute_slots_sum.usl")
+  add_executable(gpu-metal-compute-slots-test metal_compute_slots.m ${GPU_COMPUTE_SLOTS_FIXTURES})
+  target_compile_options(gpu-metal-compute-slots-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+  target_link_libraries(gpu-metal-compute-slots-test PRIVATE gpu)
+  gpu_link_apple_framework(gpu-metal-compute-slots-test Metal "${GPU_FRAMEWORK_METAL}")
+  gpu_link_apple_framework(gpu-metal-compute-slots-test Foundation "${GPU_FRAMEWORK_FOUNDATION}")
+
+  foreach(mode classic metal4)
+    add_test(NAME metal-compute-slots-${mode} COMMAND gpu-metal-compute-slots-test ${GPU_COMPUTE_SLOTS_FIXTURES})
+    set_tests_properties(metal-compute-slots-${mode} PROPERTIES
+      ENVIRONMENT "GPU_METAL_MODE=${mode};MTL_DEBUG_LAYER=1;MTL_SHADER_VALIDATION=1"
+      SKIP_RETURN_CODE 77 LABELS "buffer;residency" TIMEOUT 30 RUN_SERIAL TRUE)
+  endforeach()
+  add_test(NAME metal-compute-slots-empty COMMAND gpu-metal-compute-slots-test ${GPU_COMPUTE_SLOTS_FIXTURES})
+  set_tests_properties(metal-compute-slots-empty PROPERTIES
+    ENVIRONMENT "GPU_METAL_MODE=metal4" SKIP_RETURN_CODE 77 LABELS "buffer;residency" TIMEOUT 30 RUN_SERIAL TRUE)
+
   add_executable(gpu-metal-uploader-ready-test metal_uploader_ready.m)
   target_compile_options(gpu-metal-uploader-ready-test PRIVATE -UNDEBUG)
   target_link_libraries(gpu-metal-uploader-ready-test PRIVATE gpu)

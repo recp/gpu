@@ -16,6 +16,7 @@
 
 #include "../common.h"
 #include "../../../api/compute_internal.h"
+#include "../../../api/descr/descriptor_internal.h"
 #include "pipeline_cache.h"
 
 static MTComputeEncoder*
@@ -311,6 +312,7 @@ mt_computeCommandEncoder(GPUCommandBuffer               *cmdb,
   if (commandState->mode == MTCommandMode4) {
     if (!mt_prepareArgumentState(cmdb,
                                  &commandState->computeArguments,
+                                 true,
                                  deviceDebugLabel(commandBufferDevice(cmdb),
                                                   "gpu-metal4-compute-arguments"))) {
       return NULL;
@@ -322,6 +324,7 @@ mt_computeCommandEncoder(GPUCommandBuffer               *cmdb,
         @autoreleasepool {
           nativeState->modern = [[commandState->modern computeCommandEncoder] retain];
         }
+        [nativeState->modern setArgumentTable:commandState->computeArguments.table];
         commandState->waitedAfterStages  = 0u;
         commandState->waitedBeforeStages = 0u;
         commandState->waitedVisibility   = 0u;
@@ -330,7 +333,6 @@ mt_computeCommandEncoder(GPUCommandBuffer               *cmdb,
       mt_applyPendingBarrier(cmdb, nativeState->modern, MT_ENCODER_STAGES(MTLStageDispatch));
 
       nativeState->arguments = &commandState->computeArguments;
-      [nativeState->modern setArgumentTable:nativeState->arguments->table];
     }
   } else
 #endif
@@ -542,12 +544,7 @@ mt_computePushConstants(GPUComputePassEncoder *enc,
 #if MT_HAS_METAL4
   if (native->modern) {
     if (mt_uploadConstants(enc->_cmdb, data, sizeBytes, &address)) {
-      if (@available(macOS 26.0, iOS 26.0, *)) {
-        [(id<MTL4ArgumentTable>)native->arguments->table setAddress:address
-                                                            atIndex:MT_PUSH_CONSTANT_INDEX];
-      }
-
-      native->arguments->bufferMask |= 1u << MT_PUSH_CONSTANT_INDEX;
+      mt_setAddress(native->arguments, address, MT_PUSH_CONSTANT_INDEX);
     }
 
     return;
@@ -557,6 +554,31 @@ mt_computePushConstants(GPUComputePassEncoder *enc,
                      length:(NSUInteger)sizeBytes
                     atIndex:MT_PUSH_CONSTANT_INDEX];
 }
+
+#if MT_HAS_METAL4
+/* a slot the pipeline's layout names and this pass left empty reads as null,
+ * not as what an earlier pass had there */
+static inline void
+mt_clearStaleAddresses(GPUComputePassEncoder *enc, MTArgumentState *state) {
+  GPUPipelineLayoutPriv *layout;
+  uint32_t               slots, index;
+
+  if (!(slots = state->staleMask))
+    return;
+
+  if ((layout = enc->_pipelineLayout ? enc->_pipelineLayout->_priv : NULL))
+    slots &= layout->bufferSlots;
+
+  state->staleMask  &= ~slots;
+  state->bufferMask &= ~slots;
+  if (@available(macOS 26.0, iOS 26.0, *)) {
+    for (; slots; slots &= slots - 1u) {
+      index = (uint32_t)__builtin_ctz(slots);
+      [(id<MTL4ArgumentTable>)state->table setAddress:0 atIndex:index];
+    }
+  }
+}
+#endif
 
 GPU_HIDE
 void
@@ -579,6 +601,7 @@ mt_dispatch(GPUComputePassEncoder *enc,
   }
 #if MT_HAS_METAL4
   if (native->modern) {
+    mt_clearStaleAddresses(enc, native->arguments);
     if (@available(macOS 26.0, iOS 26.0, *)) {
       [native->modern dispatchThreadgroups:groups
                      threadsPerThreadgroup:threads];
@@ -613,6 +636,7 @@ mt_dispatchIndirect(GPUComputePassEncoder *enc,
   if (native->modern) {
     if (@available(macOS 26.0, iOS 26.0, *)) {
       mt_useAllocation(enc->_cmdb, args);
+      mt_clearStaleAddresses(enc, native->arguments);
       [native->modern dispatchThreadgroupsWithIndirectBuffer:args.gpuAddress + argsOffset
                                        threadsPerThreadgroup:threads];
     }

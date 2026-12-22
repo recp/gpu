@@ -26,10 +26,16 @@ typedef struct MTBufferDescriptorArray {
   GPUBindingType bindingType;
 } MTBufferDescriptorArray;
 
+typedef struct MTPlainBuffer {
+  uint64_t   address;
+  GPUBuffer *buffer;
+  uint32_t   entry;
+} MTPlainBuffer;
+
 typedef struct MTBindGroup {
   id                     *texels; /* a texture-buffer view per texel binding, indexed by layout entry */
-  id                      residency;
-  atomic_uint             uses;
+  MTPlainBuffer          *plain;  /* a compute group of nothing but buffers: what a bind reads, in a row */
+  uint32_t                plainCount;
   uint32_t                arrayCount;
   uint32_t                layoutEntryCount;
   MTBufferDescriptorArray arrays[];
@@ -39,7 +45,7 @@ typedef struct MTBindGroupScan {
   uint32_t arrayCount;
   uint32_t layoutEntryCount;
   uint32_t texelCount;
-  uint32_t hostBuffers;
+  uint32_t computeBuffers;
 } MTBindGroupScan;
 
 typedef struct MTBindGroupBuild {
@@ -130,8 +136,8 @@ mt_scanBindGroup(void *ctx, const GPUBindGroupBindingView *binding) {
   if (binding->bindingType == GPU_BINDING_TEXEL_BUFFER) {
     scan->texelCount++;
   } else if (binding->visibility == GPU_SHADER_STAGE_COMPUTE_BIT
-             && binding->kind == GPUBindKindBuffer && binding->buffer && binding->buffer->_hostImported) {
-    scan->hostBuffers++;
+             && binding->kind == GPUBindKindBuffer && binding->buffer) {
+    scan->computeBuffers++;
   }
 }
 
@@ -296,12 +302,59 @@ mt_buildBindGroup(void *ctx, const GPUBindGroupBindingView *binding) {
   addresses[binding->arrayIndex] = mt_bufferAddress(binding);
 }
 
+/* the slots a pass has to clear before a dispatch could read an earlier
+ * pass's address there. textures and samplers have slots of their own:
+ * counting theirs too only clears more */
+static GPUResult
+mt_createPipelineLayout(GPUDevice *device, GPUPipelineLayout *layout) {
+  GPUPipelineLayoutPriv  *priv;
+  GPUBindGroupLayoutPriv *group;
+  uint32_t                first, last, i, j;
+
+  GPU__UNUSED(device);
+
+  priv              = layout->_priv;
+  priv->bufferSlots = priv->pushConstantSizeBytes ? 1u << MT_PUSH_CONSTANT_INDEX : 0u;
+
+  for (i = 0u; i < priv->bindGroupLayoutCount; i++) {
+    group = priv->bindGroupLayouts[i]->_priv;
+    for (j = 0u; j < group->count; j++) {
+      if ((first = priv->backendBindings[i][j]) >= MT_ARGUMENT_BUFFER_COUNT)
+        continue;
+
+      last = MT_ARGUMENT_BUFFER_COUNT - 1u;
+      if (group->entries[j].arrayCount <= last - first)
+        last = first + (group->entries[j].arrayCount ? group->entries[j].arrayCount - 1u : 0u);
+      priv->bufferSlots |= (2u << last) - (1u << first);
+    }
+  }
+
+  return GPU_OK;
+}
+
+#if MT_HAS_METAL4
+/* every binding is a buffer of the group's own. a view shows an emulated
+ * image as its buffer too, but the group holds the texture */
+static bool
+mt_groupHoldsBuffers(const GPUBindGroupPriv *priv) {
+  uint32_t i;
+
+  for (i = 0u; i < priv->count; i++)
+    if (priv->bindings[i].kind != GPUBindKindBuffer)
+      return false;
+
+  return true;
+}
+#endif
+
 static GPUResult
 mt_createBindGroup(GPUDevice *device, GPUBindGroup *group) {
   MTBindGroupBuild build;
   MTBindGroupScan  scan;
 #if MT_HAS_METAL4
-  GPUBindGroupPriv *priv;
+  GPUBindGroupBindingPriv *binding;
+  GPUBindGroupPriv        *priv;
+  uint32_t                 i;
 #endif
   MTBindGroup     *native;
   uint32_t        *recordMap;
@@ -321,14 +374,20 @@ mt_createBindGroup(GPUDevice *device, GPUBindGroup *group) {
 
   if (scan.arrayCount == 0u && scan.texelCount == 0u) {
 #if MT_HAS_METAL4
-    /* immutable imported buffers have fixed addresses and no pooled heaps.
-     * other groups keep their existing per-command residency. */
+    /* a compute group of plain buffers binds straight into the table */
     priv = group->_priv;
-    if (scan.hostBuffers && scan.hostBuffers == priv->count && priv->count <= MT_BIND_GROUP_BUFFER_COUNT
-        && !priv->bindless && !priv->dynamicOffsetCount
+    if (scan.computeBuffers && scan.computeBuffers == priv->count && priv->count <= MT_BIND_GROUP_BUFFER_COUNT
+        && !priv->bindless && !priv->dynamicOffsetCount && mt_groupHoldsBuffers(priv)
         && ((GPUDeviceMT *)device->_priv)->commandMode == MTCommandMode4
-        && (native = calloc(1, sizeof(*native)))) {
-      atomic_init(&native->uses, 0u);
+        && (native = calloc(1, sizeof(*native) + priv->count * sizeof(*native->plain)))) {
+      native->plain      = (MTPlainBuffer *)(native + 1);
+      native->plainCount = priv->count;
+      for (i = 0u; i < priv->count; i++) {
+        binding                  = &priv->bindings[i];
+        native->plain[i].address = binding->buffer->_gpuAddress + binding->offset;
+        native->plain[i].buffer  = binding->buffer;
+        native->plain[i].entry   = binding->layoutEntryIndex;
+      }
       group->_native = native;
     }
 #endif
@@ -461,7 +520,6 @@ mt_destroyBindGroup(GPUBindGroup *group) {
   }
 
   mt_releaseTexels(native);
-  [native->residency release];
   free(native);
   group->_native = NULL;
 }
@@ -1297,93 +1355,36 @@ mt_bindRenderGroup(GPURenderPassEncoder *pass,
 }
 
 #if MT_HAS_METAL4
-/* building a set costs several submissions on M6. give short-lived groups
- * the direct buffer path. one encoder builds, concurrent readers never wait. */
-static id
-mt_hostResidency(GPUDeviceMT *device, MTBindGroup *native, GPUBindGroupPriv *priv) {
-  enum { BUILD = 5u, READY = BUILD + 1u };
-  id<MTLAllocation>          buffers[MT_BIND_GROUP_BUFFER_COUNT];
-  MTLResidencySetDescriptor *desc;
-  id<MTLResidencySet>        set;
-  uint32_t                   uses, i;
-
-  uses = atomic_load_explicit(&native->uses, memory_order_acquire);
-  if (uses == READY)
-    return native->residency;
-
-  if (uses >= BUILD)
-    return nil;
-
-  if (!atomic_compare_exchange_strong_explicit(&native->uses, &uses, uses + 1u,
-                                               memory_order_relaxed, memory_order_relaxed)
-      || uses + 1u != BUILD)
-    return nil;
-
-  if (@available(macOS 26.0, iOS 26.0, *)) {
-    if (!(desc = [MTLResidencySetDescriptor new]))
-      return nil;
-
-    desc.initialCapacity = priv->count;
-    set = [device->device newResidencySetWithDescriptor:desc error:NULL];
-    [desc release];
-    if (!set)
-      return nil;
-
-    for (i = 0u; i < priv->count; i++)
-      buffers[i] = priv->bindings[i].buffer->_priv;
-    [set addAllocations:buffers count:priv->count];
-    [set commit];
-    native->residency = set;
-    atomic_store_explicit(&native->uses, READY, memory_order_release);
-    return set;
-  }
-
-  return nil;
-}
-
 static bool
-mt_bindHostBuffers(GPUComputePassEncoder *pass,
-                   GPUPipelineLayout     *layout,
-                   uint32_t               groupIndex,
-                   GPUBindGroup          *group) {
-  GPUBindGroupPriv        *priv;
-  GPUPipelineLayoutPriv   *pipeline;
-  GPUBindGroupBindingPriv *binding;
-  MTComputeEncoder        *enc;
-  MTArgumentState         *args;
-  uint32_t                *indices;
-  id                       set;
-  uint32_t                 i, index;
-  bool                     resident;
+mt_bindPlainBuffers(GPUComputePassEncoder *pass,
+                    GPUPipelineLayout     *layout,
+                    uint32_t               groupIndex,
+                    GPUBindGroup          *group) {
+  GPUPipelineLayoutPriv *pipeline;
+  const MTPlainBuffer   *plain, *end;
+  MTComputeEncoder      *enc;
+  MTArgumentState       *args;
+  const uint32_t        *indices;
+  uint32_t               index;
 
-  priv     = group->_priv;
   pipeline = layout ? layout->_priv : NULL;
   enc      = pass ? pass->_priv : NULL;
   if (!pipeline || groupIndex >= pipeline->bindGroupLayoutCount
-      || pipeline->bindGroupLayouts[groupIndex] != priv->layout
+      || pipeline->bindGroupLayouts[groupIndex] != ((GPUBindGroupPriv *)group->_priv)->layout
       || !pipeline->backendBindings || !(indices = pipeline->backendBindings[groupIndex])
       || !enc || !enc->modern || !(args = enc->arguments) || !args->table)
     return false;
 
-  if (@available(macOS 26.0, iOS 26.0, *)) {
-    set      = mt_hostResidency(group->_device->_priv, group->_native, priv);
-    resident = set && mt_useGroupResidency(pass->_cmdb, set);
-    for (i = 0u; i < priv->count; i++) {
-      binding = &priv->bindings[i];
-      index   = indices[binding->layoutEntryIndex];
-      if (index >= MT_ARGUMENT_BUFFER_COUNT)
-        return false;
+  plain = ((MTBindGroup *)group->_native)->plain;
+  for (end = plain + ((MTBindGroup *)group->_native)->plainCount; plain < end; plain++) {
+    if ((index = indices[plain->entry]) >= MT_ARGUMENT_BUFFER_COUNT)
+      return false;
 
-      [(id<MTL4ArgumentTable>)args->table setAddress:binding->buffer->_gpuAddress + binding->offset
-                                            atIndex:index];
-      args->bufferMask |= 1u << index;
-      if (!resident)
-        mt_useAllocation(pass->_cmdb, binding->buffer->_priv);
-    }
-    return true;
+    mt_setAddress(args, plain->address, index);
+    mt_useBuffer(pass->_cmdb, plain->buffer);
   }
 
-  return false;
+  return true;
 }
 #endif
 
@@ -1395,16 +1396,18 @@ mt_bindComputeGroup(GPUComputePassEncoder *pass,
                     uint32_t               dynamicOffsetCount,
                     const uint32_t        *dynamicOffsets) {
   MTBindContext ctx;
+  MTBindGroup  *native;
+
+  native = group ? group->_native : NULL;
+#if MT_HAS_METAL4
+  if (native && native->plain && !dynamicOffsetCount)
+    return mt_bindPlainBuffers(pass, pipelineLayout, groupIndex, group);
+#endif
 
   memset(&ctx, 0, sizeof(ctx));
   ctx.compute = pass;
-  ctx.native  = group ? group->_native : NULL;
+  ctx.native  = native;
   ctx.valid   = true;
-
-#if MT_HAS_METAL4
-  if (ctx.native && !ctx.native->arrayCount && !ctx.native->texels && !dynamicOffsetCount)
-    return mt_bindHostBuffers(pass, pipelineLayout, groupIndex, group);
-#endif
 
   return forEachBindGroupBindingWithDynamicOffsets(pipelineLayout,
                                                    groupIndex,
@@ -1586,11 +1589,12 @@ mt_bindTileGroup(GPURenderPassEncoder *pass,
 GPU_HIDE
 void
 mt_initDescriptor(GPUDescriptorApi *api) {
-  api->createBindGroup  = mt_createBindGroup;
-  api->updateBindGroup  = mt_updateBindGroup;
-  api->destroyBindGroup = mt_destroyBindGroup;
-  api->bindRenderGroup  = mt_bindRenderGroup;
-  api->bindComputeGroup = mt_bindComputeGroup;
+  api->createPipelineLayout = mt_createPipelineLayout;
+  api->createBindGroup      = mt_createBindGroup;
+  api->updateBindGroup      = mt_updateBindGroup;
+  api->destroyBindGroup     = mt_destroyBindGroup;
+  api->bindRenderGroup      = mt_bindRenderGroup;
+  api->bindComputeGroup     = mt_bindComputeGroup;
 
   /* Metal's samplers are the shaders' own (constexpr) or set with the
      encoder: an immutable one is set with its group */

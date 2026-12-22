@@ -152,6 +152,7 @@ mt_destroyBuffer(GPUBuffer *__restrict buff) {
     [(id<MTLBuffer>)buff->_priv release];
   }
 
+  [(id)buff->_residency release];
   free(buff);
 }
 

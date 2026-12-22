@@ -238,10 +238,12 @@ mt_renderCommandEncoder(GPUCommandBuffer *cmdb, GPURenderPassDesc *pass) {
     if (!nativePass->modern
         || !mt_prepareArgumentState(cmdb,
                                     &commandState->vertexArguments,
+                                    false,
                                     deviceDebugLabel(commandBufferDevice(cmdb),
                                                      "gpu-metal4-vertex-arguments"))
         || !mt_prepareArgumentState(cmdb,
                                     &commandState->fragmentArguments,
+                                    false,
                                     deviceDebugLabel(commandBufferDevice(cmdb),
                                                      "gpu-metal4-fragment-arguments"))) {
       return NULL;
@@ -345,6 +347,7 @@ mt_setRenderPipelineState(GPURenderPassEncoder   *rce,
 
         if (!mt_prepareArgumentState(rce->_cmdb,
                                      &meshCommand->meshArguments,
+                                     false,
                                      deviceDebugLabel(commandBufferDevice(rce->_cmdb),
                                                       "gpu-metal4-mesh-arguments"))) {
           return;
@@ -360,6 +363,7 @@ mt_setRenderPipelineState(GPURenderPassEncoder   *rce,
 
         if (!mt_prepareArgumentState(rce->_cmdb,
                                      &taskCommand->taskArguments,
+                                     false,
                                      deviceDebugLabel(commandBufferDevice(rce->_cmdb),
                                                       "gpu-metal4-task-arguments"))) {
           return;
@@ -609,42 +613,14 @@ mt_renderPushConstants(GPURenderPassEncoder *rce,
       return;
     }
 
-    if ((stages & GPU_SHADER_STAGE_VERTEX_BIT) != 0u) {
-      if (@available(macOS 26.0, iOS 26.0, *)) {
-        [(id<MTL4ArgumentTable>)native->vertexArguments->table setAddress:address
-                                                                  atIndex:MT_PUSH_CONSTANT_INDEX];
-      }
-
-      native->vertexArguments->bufferMask |= 1u << MT_PUSH_CONSTANT_INDEX;
-    }
-
-    if ((stages & GPU_SHADER_STAGE_FRAGMENT_BIT) != 0u) {
-      if (@available(macOS 26.0, iOS 26.0, *)) {
-        [(id<MTL4ArgumentTable>)native->fragmentArguments->table setAddress:address
-                                                                    atIndex:MT_PUSH_CONSTANT_INDEX];
-      }
-
-      native->fragmentArguments->bufferMask |= 1u << MT_PUSH_CONSTANT_INDEX;
-    }
-
-    if ((stages & GPU_SHADER_STAGE_TASK_BIT) != 0u && native->taskArguments) {
-      if (@available(macOS 26.0, iOS 26.0, *)) {
-        [(id<MTL4ArgumentTable>)native->taskArguments->table setAddress:address
-                                                                atIndex:MT_PUSH_CONSTANT_INDEX];
-      }
-
-      native->taskArguments->bufferMask |= 1u << MT_PUSH_CONSTANT_INDEX;
-    }
-
-    if ((stages & GPU_SHADER_STAGE_MESH_BIT) != 0u && native->meshArguments) {
-      if (@available(macOS 26.0, iOS 26.0, *)) {
-        [(id<MTL4ArgumentTable>)native->meshArguments->table setAddress:address
-                                                                atIndex:MT_PUSH_CONSTANT_INDEX];
-      }
-
-      native->meshArguments->bufferMask |= 1u << MT_PUSH_CONSTANT_INDEX;
-    }
-
+    if ((stages & GPU_SHADER_STAGE_VERTEX_BIT) != 0u)
+      mt_setAddress(native->vertexArguments, address, MT_PUSH_CONSTANT_INDEX);
+    if ((stages & GPU_SHADER_STAGE_FRAGMENT_BIT) != 0u)
+      mt_setAddress(native->fragmentArguments, address, MT_PUSH_CONSTANT_INDEX);
+    if ((stages & GPU_SHADER_STAGE_TASK_BIT) != 0u && native->taskArguments)
+      mt_setAddress(native->taskArguments, address, MT_PUSH_CONSTANT_INDEX);
+    if ((stages & GPU_SHADER_STAGE_MESH_BIT) != 0u && native->meshArguments)
+      mt_setAddress(native->meshArguments, address, MT_PUSH_CONSTANT_INDEX);
     return;
   }
 #endif
@@ -697,12 +673,7 @@ mt_vertexBytes(GPURenderPassEncoder *rce,
     if (length <= UINT32_MAX
         && mt_uploadConstants(rce->_cmdb, bytes, (uint32_t)length, &address)
         && index < MT_ARGUMENT_BUFFER_COUNT) {
-      if (@available(macOS 26.0, iOS 26.0, *)) {
-        [(id<MTL4ArgumentTable>)native->vertexArguments->table setAddress:address
-                                                                  atIndex:index];
-      }
-
-      native->vertexArguments->bufferMask |= 1u << index;
+      mt_setAddress(native->vertexArguments, address, index);
     }
 
     return;
