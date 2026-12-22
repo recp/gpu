@@ -191,6 +191,31 @@ uslWide64Atoms(const GPUDevice *device, USLCapabilityAtomDesc *atoms, uint32_t *
   return GPU_OK;
 }
 
+/* the 8/16-bit integers a device computes with (GPU_USL_INT*); USL keeps
+ * the others in 32-bit values */
+static GPUResult
+uslNarrowIntAtoms(const GPUDevice *device, USLCapabilityAtomDesc *atoms, uint32_t *count) {
+  if ((device->uslNarrowInt & GPU_USL_INT8)
+      && us_cap_atom_init(&atoms[(*count)++],
+                          USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE,
+                          USL_SEMANTIC_FEATURE_ID_SHADER_INT8,
+                          0u,
+                          0u) != USLOk) {
+    return GPU_ERROR_BACKEND_FAILURE;
+  }
+
+  if ((device->uslNarrowInt & GPU_USL_INT16)
+      && us_cap_atom_init(&atoms[(*count)++],
+                          USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE,
+                          USL_SEMANTIC_FEATURE_ID_SHADER_INT16,
+                          0u,
+                          0u) != USLOk) {
+    return GPU_ERROR_BACKEND_FAILURE;
+  }
+
+  return GPU_OK;
+}
+
 /* a USL float mode's name, for GPU_USL_LOG */
 static const char*
 uslFloatModeName(uint32_t flags) {
@@ -3452,19 +3477,7 @@ deviceUSLTarget(const GPUDevice       *device,
       return GPU_ERROR_BACKEND_FAILURE;
     }
 
-    /* native 8/16-bit integers; USL keeps the others in 32-bit values */
-    if (((device->uslNarrowInt & GPU_USL_INT8)
-         && us_cap_atom_init(&targetAtoms[targetAtomCount++],
-                             USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE,
-                             USL_SEMANTIC_FEATURE_ID_SHADER_INT8,
-                             0u,
-                             0u) != USLOk)
-        || ((device->uslNarrowInt & GPU_USL_INT16)
-            && us_cap_atom_init(&targetAtoms[targetAtomCount++],
-                                USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE,
-                                USL_SEMANTIC_FEATURE_ID_SHADER_INT16,
-                                0u,
-                                0u) != USLOk)) {
+    if (uslNarrowIntAtoms(device, targetAtoms, &targetAtomCount) != GPU_OK) {
       return GPU_ERROR_BACKEND_FAILURE;
     }
 
@@ -3569,9 +3582,11 @@ deviceUSLTarget(const GPUDevice       *device,
       }
     }
 
-    /* the 64-bit types the backend found native (D3D12_OPTIONS' double ops,
-     * OPTIONS1's Int64ShaderOps with SM 6.0) */
-    if (uslWide64Atoms(device, targetAtoms, &targetAtomCount) != GPU_OK) {
+    /* the types the backend found native: 64-bit ones (D3D12_OPTIONS' double
+     * ops, OPTIONS1's Int64ShaderOps with SM 6.0), int16_t and uint16_t
+     * (OPTIONS4's Native16BitShaderOps with SM 6.2) */
+    if (uslWide64Atoms(device, targetAtoms, &targetAtomCount) != GPU_OK
+        || uslNarrowIntAtoms(device, targetAtoms, &targetAtomCount) != GPU_OK) {
       return GPU_ERROR_BACKEND_FAILURE;
     }
 

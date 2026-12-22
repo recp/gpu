@@ -900,6 +900,7 @@ dx12_queryDeviceCapabilities(GPUDeviceDX12 *device) {
                                                        &minSubgroupSize,
                                                        &maxSubgroupSize);
   device->shaderF16           = device->dxcAvailable
+                                && device->uslTargetProfile >= USL_TARGET_PROFILE_HLSL_SM_6_2
                                 && dx12_supportsShaderF16(device->d3dDevice,
                                                           device->shaderModel);
   device->atomic64            = device->dxcAvailable
@@ -1664,6 +1665,7 @@ dx12_createDevice(GPUAdapter   *__restrict adapter,
   device->uslAdvancedTextureOps = deviceDX12->uslTargetProfile >= USL_TARGET_PROFILE_HLSL_SM_6_7
                                   && dx12_supportsAdvancedTextureOps(deviceDX12->d3dDevice);
   device->uslWide64        = dx12_wide64(deviceDX12->d3dDevice, deviceDX12->dxcAvailable);
+  device->uslNarrowInt     = deviceDX12->shaderF16 ? GPU_USL_INT16 : 0u; /* -enable-16bit-types covers both */
   /* GPU_RASTER_ORDER=0: as on a device without rasterizer-ordered views (tests) */
   device->uslRasterOrder   = deviceDX12->rovs && !(getenv("GPU_RASTER_ORDER") && getenv("GPU_RASTER_ORDER")[0] == '0')
                                ? GPU_USL_RASTER_ORDER_PIXEL : 0u;

@@ -1239,7 +1239,7 @@ dx12_compileShader(GPUDeviceDX12              *device,
                                sourceSize,
                                entry,
                                dxcProfile,
-                               device->shaderF16Enabled || device->subgroupMatrixEnabled,
+                               device->shaderF16 || device->subgroupMatrixEnabled,
                                &compiled);
   } else {
     success = dx12__compileLegacy(source,
@@ -1364,7 +1364,7 @@ dx12__compileLibraryEntries(GPUDeviceDX12           *device,
                                  sourceSize,
                                  NULL,
                                  profile,
-                                 device->shaderF16Enabled || device->subgroupMatrixEnabled,
+                                 device->shaderF16 || device->subgroupMatrixEnabled,
                                  &compiled);
 
   freeShaderSourceBlob(&selectedSource);

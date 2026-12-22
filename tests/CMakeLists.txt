@@ -784,6 +784,27 @@ if(GPU_BUILD_TESTS)
     endif()
     add_test(NAME api-wide64 COMMAND gpu-wide64-test ${GPU_WIDE64_FIXTURE})
     set_tests_properties(api-wide64 PROPERTIES LABELS "usl;spirv;wide64" TIMEOUT 60)
+
+    set(GPU_USL_FIXTURE_TARGET_CAPS vulkan1_3,shader_int16)
+    gpu_add_usl_fixtures(GPU_NATIVE_INT16_FIXTURE vulkan api-native-int16
+      "${PROJECT_SOURCE_DIR}/tests/api/native_int16.usl")
+    unset(GPU_USL_FIXTURE_TARGET_CAPS)
+    add_executable(gpu-native-int16-test
+      ${PROJECT_SOURCE_DIR}/tests/api/native_int16.c
+      ${GPU_NATIVE_INT16_FIXTURE})
+    target_include_directories(gpu-native-int16-test PRIVATE
+      "${GPU_USL_ROOT}/us/include")
+    target_link_libraries(gpu-native-int16-test PRIVATE gpu)
+    set_target_properties(gpu-native-int16-test PROPERTIES
+      C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+    if(MSVC)
+      target_compile_definitions(gpu-native-int16-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+      target_compile_options(gpu-native-int16-test PRIVATE /W4 /WX)
+    else()
+      target_compile_options(gpu-native-int16-test PRIVATE -Wall -Wextra -Werror)
+    endif()
+    add_test(NAME api-native-int16 COMMAND gpu-native-int16-test ${GPU_NATIVE_INT16_FIXTURE})
+    set_tests_properties(api-native-int16 PROPERTIES LABELS "usl;hlsl;int16" TIMEOUT 60)
   endif()
 
   add_executable(gpu-public-layout-test
