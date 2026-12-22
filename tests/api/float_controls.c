@@ -140,9 +140,11 @@ main(int argc, char **argv) {
   uint32_t                   expectedMask;
   uint32_t                   expectedModes;
   uint32_t                   expectedFma;
+  uint32_t                   expectedFmaCount;
   GPUResult                  result;
   bool                       strict;
   bool                       modern;
+  bool                       ieeeHalf;
 
   strict = argc == 2;
 
@@ -183,14 +185,19 @@ main(int argc, char **argv) {
         library       = NULL;
         expectedMask  = !modern ? mask : 0u; /* relaxed asks for the offered modes too */
         expectedModes = (expectedMask & 1u) + ((expectedMask >> 1u) & 1u) + ((expectedMask >> 2u) & 1u);
-        expectedFma   = (fmaMask & 1u) + ((fmaMask >> 1u) & 1u) + ((fmaMask >> 2u) & 1u);
+        ieeeHalf      = (mask & denormMask & rteMask & 1u) != 0u;
+
+        /* strict keeps a half fma in f16 only on an IEEE f16 alu, else it runs in f32 */
+
+        expectedFma      = strict && !ieeeHalf ? fmaMask & ~1u : fmaMask;
+        expectedFmaCount = (expectedFma & 1u) + ((expectedFma >> 1u) & 1u) + ((expectedFma >> 2u) & 1u);
 
         device.uslFloatPreserve  = (uint8_t)mask;
         device.uslFma            = (uint8_t)fmaMask;
         device.uslDenormPreserve = (uint8_t)denormMask;
         device.uslRoundingRTE    = (uint8_t)rteMask;
         device.uslFloatControls2 = controls2 != 0u;
-        device.uslHalfRoundtrip  = round == 1u && (mask & denormMask & rteMask & 1u);
+        device.uslHalfRoundtrip  = round == 1u && ieeeHalf;
         observedHalfFence        = 0u;
         observedMask             = observedModes = calls = 0u;
         observedFma              = observedFmaCount = 0u;
@@ -200,7 +207,7 @@ main(int argc, char **argv) {
 
         if (result != GPU_ERROR_BACKEND_FAILURE || library || calls != 1u
             || !valid || observedMask != expectedMask || observedModes != expectedModes
-            || observedFma != fmaMask || observedFmaCount != expectedFma
+            || observedFma != expectedFma || observedFmaCount != expectedFmaCount
             || observedDenorm != denormMask || observedRTE != rteMask
             || observedHalfFence != (strict && device.uslHalfRoundtrip ? 1u : 0u)
             || observedDefaults != (modern ? 3u : 0u)) {
