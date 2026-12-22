@@ -2029,6 +2029,41 @@ assignShaderStateWords(ShaderResourceBindingInfoList *list) {
   return true;
 }
 
+/* a library has one layout a slot: says which two entries want their own */
+static void
+shaderLayoutsDiffer(const GPUShaderLibrary            *library,
+                    const ShaderEntryInfoList         *entries,
+                    const GPUShaderResourceReflection *entryResources,
+                    const GPUShaderResourceReflection *first,
+                    const USLRuntimeResource          *second) {
+  const GPUShaderResourceReflection *resource;
+  const char                        *owner;
+  uint32_t                           i, j;
+
+  owner = "";
+
+  for (i = 0u; i < entries->count && !owner[0]; i++) {
+    for (j = 0u; j < entries->entries[i].resourceCount; j++) {
+      resource = &entryResources[entries->entries[i].resourceStart + j];
+
+      if (resource->groupIndex == first->groupIndex && resource->binding == first->binding
+          && resource->bindingType == first->bindingType) {
+        owner = entries->entries[i].name;
+        break;
+      }
+    }
+  }
+
+  pipelineDriverMessage("group %u binding %u has one layout in a library: '%s' of '%s' and '%s' of '%s' differ",
+                        (unsigned)first->groupIndex,
+                        (unsigned)first->binding,
+                        first->name ? first->name : "",
+                        owner,
+                        second->param,
+                        second->entry);
+  pipelineFailed(library->_device, GPU_ERROR_BACKEND_FAILURE, "shader library", NULL, library, NULL, NULL, 0u);
+}
+
 static int
 setShaderLibraryMetadata(GPUShaderLibrary   *library,
                          const USReflection *usReflection) {
@@ -2566,6 +2601,7 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
     if (canonical) {
       if (canonical->arrayCount != arrayCount
           || !shaderResourceLayoutEqual(canonical, &resourceLayout)) {
+        shaderLayoutsDiffer(library, entryInfo, entryResources, canonical, sourceResource);
         free(metadata);
         return 0;
       }

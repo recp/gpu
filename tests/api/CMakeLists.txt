@@ -1035,6 +1035,34 @@ if(GPU_BUILD_DX12 AND WIN32)
     SKIP_RETURN_CODE 77 LABELS "library;dx12" TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 
+# entries that want two layouts at one slot: refused by name
+# (src/api/library.c, shaderLayoutsDiffer)
+
+gpu_add_usl_fixtures(GPU_LIBRARY_LAYOUTS_FIXTURE metal api-library-layouts
+  "${CMAKE_CURRENT_SOURCE_DIR}/library_layouts.usl")
+
+add_executable(gpu-library-layouts-test library_layouts.c runner.c ${GPU_LIBRARY_LAYOUTS_FIXTURE})
+
+set_target_properties(gpu-library-layouts-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-library-layouts-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-library-layouts-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-library-layouts-test PRIVATE gpu)
+
+foreach(backend METAL VULKAN DX12)
+  string(TOLOWER ${backend} name)
+  if(GPU_BUILD_${backend} AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS"
+     AND (WIN32 OR NOT backend STREQUAL "DX12"))
+    add_test(NAME library-layouts-${name} COMMAND gpu-library-layouts-test ${name} ${GPU_LIBRARY_LAYOUTS_FIXTURE})
+    set_tests_properties(library-layouts-${name} PROPERTIES
+      SKIP_RETURN_CODE 77 LABELS "library;${name}" TIMEOUT 60 RUN_SERIAL TRUE)
+  endif()
+endforeach()
+
 # 8x8 subgroup matrices on any device that runs kernels: its own, or held in
 # the subgroup's registers by USL (src/api/subgroup.c, device.c's
 # initSubgroupMatrixDevice); 16x16 ones in 8x8 tiles
