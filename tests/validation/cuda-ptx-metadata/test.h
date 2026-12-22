@@ -73,6 +73,15 @@ ptx_destroy_library(GPUShaderLibrary *library) {
   free(library);
 }
 
+/* the features the test enables, as a CUDA backend reports them */
+static uint64_t ptx_feature_mask;
+
+static bool
+ptx_supports_feature(const GPUAdapter *__restrict adapter, GPUFeature feature) {
+  (void)adapter;
+  return (uint32_t)feature < 64u && (ptx_feature_mask & (UINT64_C(1) << feature)) != 0u;
+}
+
 static void
 ptx_init_device(GPUDevice   *device,
                 GPUAdapter  *adapter,
@@ -88,12 +97,25 @@ ptx_init_device(GPUDevice   *device,
   api->backend                      = GPU_BACKEND_CUDA;
   api->library.newLibraryWithSource = ptx_new_library;
   api->library.destroyLibrary       = ptx_destroy_library;
+  api->device.supportsFeature       = ptx_supports_feature;
   instance->_api                    = api;
   adapter->inst                     = instance;
   device->_api                      = api;
   device->adapter                   = adapter;
   device->enabledFeatureMask        = featureMask;
   device->uslTargetArchitecture     = architecture;
+  ptx_feature_mask                  = featureMask;
+
+  /* as device creation leaves a CUDA device: its warps in its kernels, its
+   * own subgroup matrices over all 32 lanes */
+  if (featureMask & (UINT64_C(1) << GPU_FEATURE_SUBGROUPS)) {
+    device->subgroupStages = GPU_SHADER_STAGE_COMPUTE_BIT;
+  }
+
+  if (featureMask & (UINT64_C(1) << GPU_FEATURE_SUBGROUP_MATRIX)) {
+    device->uslMatrix      = GPU_USL_MATRIX_OWN | GPU_USL_MATRIX_EXACT_LANES;
+    device->uslMatrixLanes = 32u;
+  }
 }
 
 static inline const GPUShaderResourceReflection*
