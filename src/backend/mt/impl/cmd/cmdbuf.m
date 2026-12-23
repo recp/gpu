@@ -884,6 +884,25 @@ mt_carryPendingBarrier(GPUCommandBuffer *cmdb) {
   native->pendingVisibility   = 0u;
 }
 
+#if MT_HAS_METAL4
+/* the barriers since the last pass as one producer barrier on encoder: every
+ * later encoder, here or in a later command buffer, waits for the work before
+ * it (the GPU starts later work sooner than with a barrier at the next
+ * encoder's start) */
+static void
+mt__orderLaterEncoders(MTCommandBuffer *native, id encoder) API_AVAILABLE(macos(26.0), ios(26.0)) {
+  if (native->groupBeforeStages) {
+    [(id<MTL4ComputeCommandEncoder>)encoder barrierAfterStages:native->groupAfterStages
+                                             beforeQueueStages:native->groupBeforeStages
+                                             visibilityOptions:native->groupVisibility];
+  }
+
+  native->groupAfterStages  = 0u;
+  native->groupBeforeStages = 0u;
+  native->groupVisibility   = 0u;
+}
+#endif
+
 GPU_HIDE
 void
 mt_flushPendingBarrier(GPUCommandBuffer *cmdb) {
@@ -898,24 +917,15 @@ mt_flushPendingBarrier(GPUCommandBuffer *cmdb) {
   if (!native->groupBeforeStages)
     return;
 
-  /* a producer barrier on an empty encoder: every later encoder, here or in a
-   * later command buffer, waits for the work before it (the GPU starts later
-   * work sooner than with a barrier at the next encoder's start) */
   if (@available(macOS 26.0, iOS 26.0, *)) {
     id<MTL4ComputeCommandEncoder> encoder;
 
     if ((encoder = [(id<MTL4CommandBuffer>)native->modern computeCommandEncoder])) {
       mt_applyPendingBarrier(cmdb, encoder, 0u);
-      [encoder barrierAfterStages:native->groupAfterStages
-                beforeQueueStages:native->groupBeforeStages
-                visibilityOptions:native->groupVisibility];
+      mt__orderLaterEncoders(native, encoder);
       [encoder endEncoding];
     }
   }
-
-  native->groupAfterStages  = 0u;
-  native->groupBeforeStages = 0u;
-  native->groupVisibility   = 0u;
 #else
   GPU__UNUSED(cmdb);
 #endif
@@ -934,6 +944,7 @@ mt_closeOpenEncoder(MTCommandBuffer *native) {
   native->openOrdered = false;
 
   if (@available(macOS 26.0, iOS 26.0, *)) {
+    mt__orderLaterEncoders(native, encoder);
     [(id<MTL4ComputeCommandEncoder>)encoder endEncoding];
   }
 
@@ -943,63 +954,43 @@ mt_closeOpenEncoder(MTCommandBuffer *native) {
 #endif
 }
 
-GPU_HIDE
-void
-mt_barrierOnOpenEncoder(MTCommandBuffer *native,
-                        uint64_t         afterStages,
-                        uint64_t         beforeStages,
-                        uint64_t         visibility) {
 #if MT_HAS_METAL4
-  uint64_t inside, encoderStages;
+/* the barriers since the last pass, before another pass goes on in the open
+ * encoder: its work waits for the encoder's own earlier work (an encoder
+ * barrier takes only stages it runs) and for earlier encoders' */
+static void
+mt__orderLaterPasses(MTCommandBuffer *native, id<MTL4ComputeCommandEncoder> encoder)
+    API_AVAILABLE(macos(26.0), ios(26.0)) {
+  uint64_t after, inside, visibility, encoderStages;
 
-  if (!native || !native->openCompute)
-    return;
+  encoderStages = MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure;
+  after         = native->groupAfterStages;
+  inside        = native->groupBeforeStages & encoderStages;
+  visibility    = native->groupVisibility;
 
-  if (@available(macOS 26.0, iOS 26.0, *)) {
-    id<MTL4ComputeCommandEncoder> encoder = native->openCompute;
-
-    encoderStages = MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure;
-
-    /* this encoder's later work, if a compute pass goes on in it: after its
-     * own earlier work (an encoder barrier takes only stages it runs) and
-     * after earlier encoders' */
-    if ((inside = beforeStages & encoderStages)) {
-      if (afterStages & encoderStages) {
-        [encoder barrierAfterEncoderStages:afterStages & encoderStages
-                       beforeEncoderStages:inside
-                         visibilityOptions:visibility];
-        native->openOrdered |= (afterStages & inside & MTLStageDispatch) != 0u;
-      }
-
-      /* earlier encoders stay the same ones: waiting for them once will do */
-      if ((afterStages & ~native->waitedAfterStages) || (inside & ~native->waitedBeforeStages)
-          || (visibility & ~native->waitedVisibility)) {
-        [encoder barrierAfterQueueStages:afterStages
-                            beforeStages:inside
-                       visibilityOptions:visibility];
-        if (!(native->waitedAfterStages & ~afterStages) && !(native->waitedBeforeStages & ~inside)
-            && !(native->waitedVisibility & ~visibility)) {
-          native->waitedAfterStages  = afterStages;
-          native->waitedBeforeStages = inside;
-          native->waitedVisibility   = visibility;
-        }
-      }
-    }
-
-    /* every later encoder, here or in a later command buffer */
-    [encoder barrierAfterStages:afterStages
-              beforeQueueStages:beforeStages
-              visibilityOptions:visibility];
+  if (after & encoderStages) {
+    [encoder barrierAfterEncoderStages:after & encoderStages
+                   beforeEncoderStages:inside
+                     visibilityOptions:visibility];
   }
-#else
-  GPU__UNUSED(native);
-  GPU__UNUSED(afterStages);
-  GPU__UNUSED(beforeStages);
-  GPU__UNUSED(visibility);
-#endif
+
+  /* earlier encoders stay the same ones: waiting for them once will do */
+  if ((after & ~native->waitedAfterStages) || (inside & ~native->waitedBeforeStages)
+      || (visibility & ~native->waitedVisibility)) {
+    [encoder barrierAfterQueueStages:after
+                        beforeStages:inside
+                   visibilityOptions:visibility];
+    if (!(native->waitedAfterStages & ~after) && !(native->waitedBeforeStages & ~inside)
+        && !(native->waitedVisibility & ~visibility)) {
+      native->waitedAfterStages  = after;
+      native->waitedBeforeStages = inside;
+      native->waitedVisibility   = visibility;
+    }
+  }
+
+  mt__orderLaterEncoders(native, encoder);
 }
 
-#if MT_HAS_METAL4
 static bool
 mt__fullBarriers(void) {
   static int cached = -1; /* encoders on any thread: read and written atomically */
@@ -1157,6 +1148,11 @@ mt_reuseOpenEncoder(GPUCommandBuffer *cmdb, bool labelled) {
   encoder             = native->openCompute;
   native->openCompute = nil;
   native->openOrdered = false;
+
+  if (@available(macOS 26.0, iOS 26.0, *)) {
+    mt__orderLaterPasses(native, encoder);
+  }
+
   return encoder;
 #else
   mt_flushPendingBarrier(cmdb);

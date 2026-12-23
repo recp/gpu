@@ -1454,14 +1454,11 @@ mt_encodeBarriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers) {
         return;
       }
 
-      /* on the encoder a compute pass left open; else with the barriers
-       * after the last encoder, all on one encoder of their own made when
-       * the next encoder starts or at commit (mt_flushPendingBarrier): an
-       * encoder costs the driver far more than a barrier */
-      if (native->openCompute) {
-        mt_barrierOnOpenEncoder(native, afterStages, beforeStages, visibility);
-        return;
-      }
+      /* recorded once, as one, when the next pass begins or at commit: on the
+       * encoder a compute pass left open, else on an empty one of their own
+       * (mt_flushPendingBarrier; an encoder costs the driver far more than a
+       * barrier) */
+      native->openOrdered |= native->openCompute && (afterStages & beforeStages & MTLStageDispatch) != 0u;
 
       native->groupAfterStages  |= afterStages;
       native->groupBeforeStages |= beforeStages;
