@@ -90,6 +90,7 @@ mt_createBuffer(GPUDevice                 *__restrict device,
   id<MTLBuffer>                buffer;
   long                         pageSize;
   GPUResult                    result;
+  bool                         pooled = false;
 
   if (!device || !info || !outBuffer || info->sizeBytes == 0) {
     return GPU_ERROR_INVALID_ARGUMENT;
@@ -117,7 +118,9 @@ mt_createBuffer(GPUDevice                 *__restrict device,
                                                  length:(NSUInteger)host->allocationSize
                                                 options:MTLResourceStorageModeShared
                                             deallocator:nil];
-  } else if (!(buffer = mt_poolBuffer(deviceMT, (NSUInteger)info->sizeBytes))) {
+  } else if ((buffer = mt_poolBuffer(deviceMT, (NSUInteger)info->sizeBytes))) {
+    pooled = mt_poolResidencySet(deviceMT) != nil;
+  } else {
     buffer = [deviceMT->device newBufferWithLength:(NSUInteger)info->sizeBytes
                                            options:MTLResourceStorageModeShared];
   }
@@ -133,6 +136,7 @@ mt_createBuffer(GPUDevice                 *__restrict device,
     return result;
   }
 
+  (*outBuffer)->_pooled = pooled;
   if (host) {
     (*outBuffer)->_hostImported   = true;
     (*outBuffer)->_allocationSize = host->allocationSize;

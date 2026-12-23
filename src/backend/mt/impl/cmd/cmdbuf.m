@@ -411,6 +411,14 @@ void
 mt_meetBuffer(GPUCommandBuffer *cmdb, MTCommandBuffer *native, GPUBuffer *buffer) {
   id set;
 
+  /* every queue holds the pool's heaps: only the buffer's space there is kept until the GPU is done */
+  if (buffer->_pooled && native->modern) {
+    if (mt__residencyFirstUse(native, (id)buffer->_priv))
+      mt__appendHeld(native, (id)buffer->_priv);
+    __atomic_store_n(&buffer->_metBy, native->serial, __ATOMIC_RELAXED);
+    return;
+  }
+
   /* imported memory is in no heap: its own set saves adding it to every
    * command buffer's. the buffer may go once recorded, so the set is held;
    * room for the hold comes first, as failing leaves the other way open */
