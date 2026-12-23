@@ -166,7 +166,10 @@ typedef struct GPUPipelineLayoutCreateInfo {
   const char                *label;
   GPUBindGroupLayout *const *ppBindGroupLayouts;
   uint32_t                   bindGroupLayoutCount;
-  uint32_t                   pushConstantSizeBytes; /* rounded up to whole words */
+  /* rounded up to whole words. The caller gives at least what each entry point used with the layout reads, and
+   * all their stages: GPUGetShaderReflection has both, GPUCreateShaderLayout fills them in. A layout that is too
+   * small isn't refused: what a shader reads past it is undefined, on most backends without an error */
+  uint32_t                   pushConstantSizeBytes;
   GPUShaderStageFlags        pushConstantStages;
 } GPUPipelineLayoutCreateInfo;
 
