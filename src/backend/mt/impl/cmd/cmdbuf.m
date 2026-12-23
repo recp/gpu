@@ -1205,6 +1205,7 @@ mt_destroyCommandBufferState(MTCommandBuffer *native) {
   [native->feedbackDrawable release];
   [native->residency release];
   free(native->residencySeen);
+  [native->completed release];
   [native->allocator release];
   [native->modern release];
 

@@ -380,6 +380,7 @@ struct MTCommandBuffer {
   id<MTLCommandBuffer>                   classic;
   id                                     modern;
   id                                     allocator;
+  id                                     completed; /* Metal 4: the handler every commit of it takes */
   id                                     residency;
   id                                     lastResidencyAllocation;
   id                                     previousResidencyAllocation;

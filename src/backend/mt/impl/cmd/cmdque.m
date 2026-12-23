@@ -298,9 +298,12 @@ mt_createCommandBufferState(GPUQueue *cmdb, MTCommandQueue *queue) {
         newResidencySetWithDescriptor:residencyDesc
                                 error:&error];
       [residencyDesc release];
+      native->completed = [^(id<MTL4CommitFeedback> feedback) {
+        cmdoncomplete4(cb, native, queue, feedback);
+      } copy];
     }
 
-    if (!native->modern || !native->allocator
+    if (!native->modern || !native->allocator || !native->completed
         || !native->residency) {
       mt_destroyCommandBufferState(native);
       return NULL;
@@ -1797,9 +1800,7 @@ mt_cmdbufCommit(GPUCommandBuffer *__restrict cmdb) {
 
       /* serialized submission rearms the handlers consumed by each commit. */
       options = queue->commitOptions;
-      [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-        cmdoncomplete4(cmdb, native, queue, feedback);
-      }];
+      [options addFeedbackHandler:native->completed];
       if (cmdb->_frameFeedback)
         mt_observeFrameFeedback(cmdb->_frameFeedback, drawable);
 
@@ -1935,9 +1936,7 @@ mt_submitCommandBuffers(GPUQueue                *__restrict queueHandle,
       if (native->residencyEntries)
         [native->residency commit];
       [native->modern endCommandBuffer];
-      [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-        cmdoncomplete4(cmdb, native, queue, feedback);
-      }];
+      [options addFeedbackHandler:native->completed];
     }
 
     [queue->modern commit:modern count:count options:options];
