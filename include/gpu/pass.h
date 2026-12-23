@@ -193,6 +193,7 @@ GPU_EXPORT
 void
 GPUEndRenderPass(GPURenderPassEncoder *pass);
 
+/* offset is a multiple of 4; sizeBytes may be any, and no byte past it is read */
 GPU_EXPORT
 void
 GPUSetRenderPushConstants(GPURenderPassEncoder *pass,

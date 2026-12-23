@@ -113,6 +113,7 @@ GPUBindComputeGroup(GPUComputePassEncoder *pass,
                     uint32_t               dynamicOffsetCount,
                     const uint32_t        *pDynamicOffsets);
 
+/* offset is a multiple of 4; sizeBytes may be any, and no byte past it is read */
 GPU_EXPORT
 void
 GPUSetComputePushConstants(GPUComputePassEncoder *pass,

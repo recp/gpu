@@ -166,7 +166,7 @@ typedef struct GPUPipelineLayoutCreateInfo {
   const char                *label;
   GPUBindGroupLayout *const *ppBindGroupLayouts;
   uint32_t                   bindGroupLayoutCount;
-  uint32_t                   pushConstantSizeBytes;
+  uint32_t                   pushConstantSizeBytes; /* rounded up to whole words */
   GPUShaderStageFlags        pushConstantStages;
 } GPUPipelineLayoutCreateInfo;
 

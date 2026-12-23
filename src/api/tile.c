@@ -1139,8 +1139,7 @@ createTilePipelineOnce(GPUDevice                       *device,
   if ((reflection.resourceCount || reflection.pushConstantSizeBytes) && !info->layout)
     return GPU_ERROR_INVALID_ARGUMENT;
 
-  if (reflection.pushConstantSizeBytes > sizeof(((GPURenderPassEncoder *)0)->_pushConstants)
-      || (reflection.pushConstantSizeBytes & 3u))
+  if (reflection.pushConstantSizeBytes > sizeof(((GPURenderPassEncoder *)0)->_pushConstants))
     return GPU_ERROR_UNSUPPORTED;
 
   if (info->layout
@@ -1179,7 +1178,7 @@ createTilePipelineOnce(GPUDevice                       *device,
   pipeline->layout      = info->layout;
   pipeline->sourceStage = stage;
   pipeline->requiredGroupMask = requiredGroups;
-  pipeline->pushConstantSize  = reflection.pushConstantSizeBytes;
+  pipeline->pushConstantSize  = (reflection.pushConstantSizeBytes + 3u) & ~3u; /* whole words, as the layout's */
   if (pipeline->colorCount)
     memcpy(pipeline->colorFormats, info->pColorFormats,
            pipeline->colorCount * sizeof(*pipeline->colorFormats));
@@ -1366,7 +1365,7 @@ GPUSetTilePushConstants(GPURenderPassEncoder *pass,
   if (!pass || pass->_ended || !pass->_hasTilePipeline
       || offset > pass->_pushConstantSizeBytes
       || sizeBytes > pass->_pushConstantSizeBytes - offset
-      || ((offset | sizeBytes) & 3u) || (sizeBytes && !data))
+      || (offset & 3u) || (sizeBytes && !data))
     return GPU_ERROR_INVALID_ARGUMENT;
 
   if (!sizeBytes)

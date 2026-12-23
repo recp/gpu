@@ -152,7 +152,7 @@ validPushConstantRange(uint32_t    limit,
     return true;
   }
 
-  if (!data || offset > limit || ((offset | sizeBytes) & 3u) != 0u) {
+  if (!data || offset > limit || (offset & 3u) != 0u) {
     return false;
   }
 

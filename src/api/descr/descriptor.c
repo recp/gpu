@@ -4419,6 +4419,7 @@ GPUCreatePipelineLayout(GPUDevice                         *device,
   GPUPipelineLayoutPriv *priv;
   GPUApi                *api;
   GPUResult              result;
+  uint32_t               pushConstantSize;
   uint32_t               i;
 
   if (!outLayout) {
@@ -4456,11 +4457,15 @@ GPUCreatePipelineLayout(GPUDevice                         *device,
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
-  if ((info->pushConstantSizeBytes & 3u) != 0u
-      || GPUGetDeviceCapabilities(device, &capabilities) != GPU_OK
-      || info->pushConstantSizeBytes >
-        capabilities.limits.maxPushConstantSizeBytes
-      || info->pushConstantSizeBytes > GPU_PUSH_CONSTANT_MAX_SIZE_BYTES) {
+  if (info->pushConstantSizeBytes > GPU_PUSH_CONSTANT_MAX_SIZE_BYTES
+      || GPUGetDeviceCapabilities(device, &capabilities) != GPU_OK) {
+    return GPU_ERROR_INVALID_ARGUMENT;
+  }
+
+  /* backends push whole words: a struct of one bool or half takes one */
+  pushConstantSize = (info->pushConstantSizeBytes + 3u) & ~3u;
+
+  if (pushConstantSize > capabilities.limits.maxPushConstantSizeBytes) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
@@ -4516,7 +4521,7 @@ GPUCreatePipelineLayout(GPUDevice                         *device,
     return result;
   }
 
-  priv->pushConstantSizeBytes = info->pushConstantSizeBytes;
+  priv->pushConstantSizeBytes = pushConstantSize;
   priv->pushConstantStages    = info->pushConstantStages;
   layout->_device             = device;
   layout->_priv               = priv;

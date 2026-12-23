@@ -88,7 +88,8 @@ GPUBindTileGroup(GPURenderPassEncoder *pass,
                  uint32_t              dynamicOffsetCount,
                  const uint32_t       *pDynamicOffsets);
 
-/* a pipeline bind zeros the block; upload once before dispatch when required. */
+/* a pipeline bind zeros the block; upload once before dispatch when required.
+ * offset is a multiple of 4; sizeBytes may be any, and no byte past it is read. */
 GPU_EXPORT
 GPUResult
 GPUSetTilePushConstants(GPURenderPassEncoder *pass,

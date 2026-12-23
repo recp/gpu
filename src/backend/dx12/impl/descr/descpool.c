@@ -1348,10 +1348,6 @@ dx12__createPipelineLayout(GPUDevice                        *device,
   groups = getPipelineLayoutGroups(layout, &groupCount);
   getPipelineLayoutPushConstants(layout, &pushSize, &pushStages);
 
-  if ((pushSize & 3u) != 0u) {
-    return GPU_ERROR_UNSUPPORTED;
-  }
-
   deviceDX12 = device->_priv;
   planResult = dx12__makeLayoutPlan(deviceDX12,
                                     layout,
