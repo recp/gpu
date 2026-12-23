@@ -16,29 +16,62 @@
 
 #include "test.h"
 #include "../../src/api/buffer_internal.h"
+#include "../../src/api/tensor_internal.h"
 
-typedef struct TensorInvalidCase {
-  uint64_t               dimensions[2];
-  uint64_t               strides[2];
+typedef struct TensorCase {
+  uint64_t               dimensions[3];
+  uint64_t               strides[3];
+  GPUTensorDataTypeEXT   type;
   GPUTensorUsageFlagsEXT usage;
   uint32_t               rank;
   GPUResult              result;
-} TensorInvalidCase;
+} TensorCase;
 
-static const TensorInvalidCase invalid_cases[] = {
-  {{0u, 3u},          {1u, 16u},        GPU_TENSOR_USAGE_COMPUTE_EXT, 2u, GPU_ERROR_INVALID_ARGUMENT},
-  {{UINT64_MAX, 3u},  {1u, 16u},        GPU_TENSOR_USAGE_COMPUTE_EXT, 2u, GPU_ERROR_INVALID_ARGUMENT},
-  {{4u, 3u},          {1u, INT64_MAX},  GPU_TENSOR_USAGE_COMPUTE_EXT, 2u, GPU_ERROR_INVALID_ARGUMENT},
-  {{1u, INT64_MAX},   {1u, 1u},         GPU_TENSOR_USAGE_COMPUTE_EXT, 2u, GPU_ERROR_INVALID_ARGUMENT},
-  {{4u, 3u},          {0u, 16u},        GPU_TENSOR_USAGE_COMPUTE_EXT, 2u, GPU_ERROR_INVALID_ARGUMENT},
-  {{4u, 3u},          {1u, 16u},        0u,                           2u, GPU_ERROR_INVALID_ARGUMENT},
-  {{4u, 3u},          {1u, 16u},        1u << 31,                     2u, GPU_ERROR_INVALID_ARGUMENT},
-  {{4u, 3u},          {1u, 16u},        GPU_TENSOR_USAGE_RENDER_EXT,  2u, GPU_ERROR_UNSUPPORTED},
-  {{4u, 3u},          {1u, 16u},        GPU_TENSOR_USAGE_COMPUTE_EXT, 1u, GPU_ERROR_UNSUPPORTED},
-  {{4u, 3u},          {2u, 16u},        GPU_TENSOR_USAGE_COMPUTE_EXT, 2u, GPU_ERROR_UNSUPPORTED},
-  {{4u, 3u},          {1u, 3u},         GPU_TENSOR_USAGE_COMPUTE_EXT, 2u, GPU_ERROR_UNSUPPORTED},
-  {{4u, 3u},          {1u, 5u},         GPU_TENSOR_USAGE_ML_EXT,      2u, GPU_ERROR_UNSUPPORTED},
-  {{1ull << 48, 2u},  {1u, 1ull << 48}, GPU_TENSOR_USAGE_COMPUTE_EXT, 2u, GPU_ERROR_UNSUPPORTED}
+#define F32     GPU_TENSOR_DATA_TYPE_F32_EXT
+#define F16     GPU_TENSOR_DATA_TYPE_F16_EXT
+#define I8      GPU_TENSOR_DATA_TYPE_I8_EXT
+#define I4      GPU_TENSOR_DATA_TYPE_I4_EXT
+#define COMPUTE GPU_TENSOR_USAGE_COMPUTE_EXT
+#define RENDER  GPU_TENSOR_USAGE_RENDER_EXT
+#define ML      GPU_TENSOR_USAGE_ML_EXT
+#define INVALID GPU_ERROR_INVALID_ARGUMENT
+#define NONE    GPU_ERROR_UNSUPPORTED
+
+static const TensorCase cases[] = {
+  {{0u, 3u},           {1u, 16u},              F32, COMPUTE,  2u,  INVALID},
+  {{UINT64_MAX, 3u},   {1u, 16u},              F32, COMPUTE,  2u,  INVALID},
+  {{4u, 3u},           {1u, INT64_MAX},        F32, COMPUTE,  2u,  INVALID},
+  {{1u, INT64_MAX},    {1u, 1u},               F32, COMPUTE,  2u,  INVALID},
+  {{4u, 3u},           {0u, 16u},              F32, COMPUTE,  2u,  INVALID},
+  {{4u, 3u},           {1u, 16u},              F32, 0u,       2u,  INVALID},
+  {{4u, 3u},           {1u, 16u},              F32, 1u << 31, 2u,  INVALID},
+  {{4u, 3u},           {1u, 16u},              F32, RENDER,   2u,  NONE},
+  {{4u, 3u},           {1u, 16u},              F32, COMPUTE,  0u,  NONE},
+  {{4u, 3u},           {1u, 16u},              F32, COMPUTE,  17u, NONE},
+  {{4u, 3u},           {2u, 16u},              F32, COMPUTE,  2u,  NONE},
+  {{4u, 3u},           {1u, 3u},               F32, COMPUTE,  2u,  NONE},
+  {{4u, 3u},           {1u, 5u},               F32, ML,       2u,  NONE},
+  {{1ull << 48, 2u},   {1u, 1ull << 48},       F32, COMPUTE,  2u,  NONE},
+
+  /* rows of a network end at 64 bytes, whatever the element is. */
+  {{4u, 3u},           {1u, 16u},              F16, ML,       2u,  NONE},
+  {{4u, 3u},           {1u, 32u},              F16, ML,       2u,  GPU_OK},
+  {{4u, 3u},           {1u, 32u},              I8,  ML,       2u,  NONE},
+  {{4u, 3u},           {1u, 64u},              I8,  ML,       2u,  GPU_OK},
+
+  /* a single axis has no row to align. */
+  {{5u},               {1u},                   F32, ML,       1u,  GPU_OK},
+
+  /* a gap between planes is for shaders, a network takes none. */
+  {{4u, 3u, 2u},       {1u, 16u, 48u},         F32, ML,       3u,  GPU_OK},
+  {{4u, 3u, 2u},       {1u, 16u, 64u},         F32, ML,       3u,  NONE},
+  {{4u, 3u, 2u},       {1u, 16u, 64u},         F32, COMPUTE,  3u,  GPU_OK},
+  {{4u, 3u, 2u},       {1u, 16u, 47u},         F32, COMPUTE,  3u,  NONE},
+  {{4u, 3u, 1u << 30}, {1u, 1ull << 34, 1ull << 36}, F32, COMPUTE, 3u, INVALID},
+
+  /* 4-bit elements: runs of 32 and strides of 128 bytes. */
+  {{31u, 3u},          {1u, 256u},             I4,  COMPUTE,  2u,  NONE},
+  {{32u, 3u},          {1u, 128u},             I4,  COMPUTE,  2u,  NONE}
 };
 
 static const GPUTensorUsageFlagsEXT tensor_usages[] = {
@@ -108,6 +141,8 @@ check_invalid(GPUDevice *device) {
   GPUChainedStruct           unknown      = {0};
   uint64_t                   dimensions[] = {4u, 3u};
   uint64_t                   strides[]    = {1u, 16u};
+  const uint64_t             packed[]     = {32u, 3u};
+  const uint64_t             packedStrides[] = {1u, 256u};
   GPUBuffer                 *buffer       = NULL;
   uint32_t                   i;
   int                        ok;
@@ -127,13 +162,17 @@ check_invalid(GPUDevice *device) {
 
   ok = 1;
 
-  for (i = 0u; i < GPU_ARRAY_LEN(invalid_cases); i++) {
-    desc.pDimensions = invalid_cases[i].dimensions;
-    desc.pStrides    = invalid_cases[i].strides;
-    desc.usage       = invalid_cases[i].usage;
-    desc.rank        = invalid_cases[i].rank;
+  for (i = 0u; i < GPU_ARRAY_LEN(cases); i++) {
+    desc.pDimensions = cases[i].dimensions;
+    desc.pStrides    = cases[i].strides;
+    desc.dataType    = cases[i].type;
+    desc.usage       = cases[i].usage;
+    desc.rank        = cases[i].rank;
 
-    ok = expect_query(device, &desc, invalid_cases[i].result) && ok;
+    if (!expect_query(device, &desc, cases[i].result)) {
+      fprintf(stderr, "tensor layout %u\n", i);
+      ok = 0;
+    }
   }
 
   desc.pDimensions = dimensions;
@@ -198,6 +237,12 @@ check_invalid(GPUDevice *device) {
   info.offsetBytes      = 1u;
   ok = expect_view(device, &info, GPU_ERROR_INVALID_ARGUMENT) && ok;
 
+  desc.pDimensions      = packed;
+  desc.pStrides         = packedStrides;
+  desc.dataType         = GPU_TENSOR_DATA_TYPE_I4_EXT;
+  info.offsetBytes      = 64u;
+  ok = expect_view(device, &info, GPU_ERROR_INVALID_ARGUMENT) && ok;
+
   GPUDestroyBuffer(buffer);
 
   return ok;
@@ -207,14 +252,15 @@ static int
 check_view(GPUDevice              *device,
            GPUTensorDataTypeEXT    dataType,
            GPUTensorUsageFlagsEXT  usage,
+           uint32_t                rank,
            bool                    padded,
            uint64_t                offset,
            bool                    placed) {
-  uint8_t                        payload[1024];
-  uint8_t                        readback[1024];
+  uint8_t                        payload[2048];
+  uint8_t                        readback[2048];
   char                           label[] = "tensor view";
-  uint64_t                       dimensions[2];
-  uint64_t                       strides[2];
+  uint64_t                       dimensions[3];
+  uint64_t                       strides[3];
   GPUTensorDescEXT               desc         = {0};
   GPUTensorViewCreateInfoEXT     info         = {0};
   GPUTensorBufferRequirementsEXT requirements = {0};
@@ -229,31 +275,37 @@ check_view(GPUDevice              *device,
   GPUQueue                      *queue;
   uint64_t                       heapOffset;
   uint64_t                       reportedOffset;
+  uint32_t                       bits;
   uint32_t                       width;
+  uint32_t                       narrow;
   uint32_t                       i;
   int                            ok;
 
   ok            = 0;
   phase         = "buffer";
-  width         = dataType == GPU_TENSOR_DATA_TYPE_F16_EXT ? 32u : 16u;
-  dimensions[0] = padded ? 7u : width;
-  dimensions[1] = 3u;
+  bits          = tensorDataTypeBits(dataType);
+  width         = (bits < 8u ? 1024u : 512u) / bits;
+  narrow        = padded ? (bits < 8u ? 32u : 7u) : width;
+  dimensions[0] = narrow;
+  dimensions[1] = rank > 1u ? 3u : 1u;
+  dimensions[2] = rank > 2u ? 2u : 1u;
   strides[0]    = 1u;
   strides[1]    = width;
+  strides[2]    = 3u * width;
 
   desc.pDimensions = dimensions;
   desc.pStrides    = strides;
   desc.dataType    = dataType;
   desc.usage       = usage;
-  desc.rank        = 2u;
+  desc.rank        = rank;
 
   if (GPUGetTensorBufferRequirementsEXT(device, &desc, &requirements) != GPU_OK
-      || requirements.sizeBytes < dimensions[0] * 3u * (64u / width)
+      || requirements.sizeBytes < dimensions[0] * dimensions[1] * dimensions[2] * bits / 8u
       || requirements.sizeBytes > sizeof(payload) - 512u
       || requirements.offsetAlignmentBytes == 0u
       || requirements.requiredBufferUsage != GPU_BUFFER_USAGE_STORAGE
       || requirements.requiresZeroOffset != ((usage & GPU_TENSOR_USAGE_ML_EXT) != 0u)) {
-    fprintf(stderr, "tensor requirements failed: type=%u usage=%u padded=%d\n", dataType, usage, padded);
+    fprintf(stderr, "tensor requirements failed: type=%u usage=%u rank=%u padded=%d\n", dataType, usage, rank, padded);
     return 0;
   }
 
@@ -295,9 +347,10 @@ check_view(GPUDevice              *device,
   strides[1]    = 99u;
   label[0]      = '?';
 
-  if (!copied || copied->pDimensions == dimensions || copied->pStrides == strides
-      || copied->pDimensions[0] != (padded ? 7u : width) || copied->pDimensions[1] != 3u
-      || copied->pStrides[0] != 1u || copied->pStrides[1] != width
+  if (!copied || copied->pDimensions == dimensions || copied->pStrides == strides || copied->rank != rank
+      || copied->pDimensions[0] != narrow || copied->pStrides[0] != 1u
+      || (rank > 1u && (copied->pDimensions[1] != 3u || copied->pStrides[1] != width))
+      || (rank > 2u && (copied->pDimensions[2] != 2u || copied->pStrides[2] != 3u * width))
       || copied->chain.sType != GPU_STRUCTURE_TYPE_TENSOR_DESC_EXT
       || copied->chain.structSize != sizeof(*copied) || copied->chain.pNext != NULL
       || GPUGetTensorBufferEXT(tensor, &reportedOffset) != buffer || reportedOffset != offset) {
@@ -337,8 +390,8 @@ check_view(GPUDevice              *device,
 
 done:
   if (!ok) {
-    fprintf(stderr, "tensor case failed: type=%u usage=%u padded=%d offset=%llu placed=%d phase=%s\n",
-            dataType, usage, padded, (unsigned long long)offset, placed, phase);
+    fprintf(stderr, "tensor case failed: type=%u usage=%u rank=%u padded=%d offset=%llu placed=%d phase=%s\n",
+            dataType, usage, rank, padded, (unsigned long long)offset, placed, phase);
   }
 
   GPUDestroyTensorEXT(tensor);
@@ -356,11 +409,16 @@ gpu_test_tensor(GPUDevice *baseDevice) {
   const GPUFeature           optional[]   = {GPU_FEATURE_PLACED_RESOURCES};
   const uint64_t             dimensions[] = {4u, 3u};
   const uint64_t             strides[]    = {1u, 16u};
+  const uint64_t             packed[]     = {32u, 3u};
+  const uint64_t             packedStrides[] = {1u, 256u};
+  GPUTensorBufferRequirementsEXT requirements;
   GPUDevice                 *device       = NULL;
   uint64_t                   offset;
   GPUResult                  result;
+  uint32_t                   types;
   uint32_t                   type;
   uint32_t                   usage;
+  uint32_t                   rank;
   uint32_t                   padded;
   uint32_t                   checks;
   uint32_t                   i;
@@ -418,25 +476,35 @@ gpu_test_tensor(GPUDevice *baseDevice) {
     ok = GPUGetProcAddr(device, tensor_procs[i]) != NULL && ok;
   }
 
-  for (type = 0u; type < 2u; type++) {
-    for (usage = 0u; usage < GPU_ARRAY_LEN(tensor_usages); usage++) {
-      for (padded = 0u; padded < 2u; padded++) {
-        ok = check_view(device, (GPUTensorDataTypeEXT)type, tensor_usages[usage], padded != 0u, 0u, false) && ok;
-        checks++;
+  /* older systems have no 4-bit tensors. */
+  desc.pDimensions = packed;
+  desc.pStrides    = packedStrides;
+  desc.dataType    = GPU_TENSOR_DATA_TYPE_I4_EXT;
+  types            = GPUGetTensorBufferRequirementsEXT(device, &desc, &requirements) == GPU_ERROR_UNSUPPORTED
+                       ? GPU_TENSOR_DATA_TYPE_I4_EXT : GPU_TENSOR_DATA_TYPE_U4_EXT + 1u;
+
+  for (type = GPU_TENSOR_DATA_TYPE_F32_EXT; type < types; type++) {
+    for (rank = 1u; rank <= 3u; rank++) {
+      for (usage = 0u; usage < GPU_ARRAY_LEN(tensor_usages); usage++) {
+        for (padded = 0u; padded < 2u; padded++) {
+          ok = check_view(device, (GPUTensorDataTypeEXT)type, tensor_usages[usage], rank, padded != 0u, 0u, false)
+               && ok;
+          checks++;
+        }
       }
     }
 
-    ok = check_view(device, (GPUTensorDataTypeEXT)type, GPU_TENSOR_USAGE_COMPUTE_EXT, true, 256u, false) && ok;
+    ok = check_view(device, (GPUTensorDataTypeEXT)type, GPU_TENSOR_USAGE_COMPUTE_EXT, 2u, true, 256u, false) && ok;
     checks++;
 
     if (GPUIsFeatureEnabled(device, GPU_FEATURE_PLACED_RESOURCES)) {
-      ok = check_view(device, (GPUTensorDataTypeEXT)type, GPU_TENSOR_USAGE_ML_EXT, true, 0u, true) && ok;
+      ok = check_view(device, (GPUTensorDataTypeEXT)type, GPU_TENSOR_USAGE_ML_EXT, 2u, true, 0u, true) && ok;
       checks++;
     }
   }
 
-  printf("tensor: views=%u negative-layouts=%u native-and-borrowed-buffer=%s\n",
-         checks, (unsigned)GPU_ARRAY_LEN(invalid_cases), ok ? "pass" : "fail");
+  printf("tensor: types=%u views=%u layouts=%u native-and-borrowed-buffer=%s\n",
+         types, checks, (unsigned)GPU_ARRAY_LEN(cases), ok ? "pass" : "fail");
   GPUDestroyDevice(device);
   return ok;
 }

@@ -25,8 +25,17 @@ extern "C" {
 typedef struct GPUTensorEXT GPUTensorEXT;
 
 typedef enum GPUTensorDataTypeEXT {
-  GPU_TENSOR_DATA_TYPE_F32_EXT = 0,
-  GPU_TENSOR_DATA_TYPE_F16_EXT = 1
+  GPU_TENSOR_DATA_TYPE_F32_EXT  = 0,
+  GPU_TENSOR_DATA_TYPE_F16_EXT  = 1,
+  GPU_TENSOR_DATA_TYPE_BF16_EXT = 2,
+  GPU_TENSOR_DATA_TYPE_I8_EXT   = 3,
+  GPU_TENSOR_DATA_TYPE_U8_EXT   = 4,
+  GPU_TENSOR_DATA_TYPE_I16_EXT  = 5,
+  GPU_TENSOR_DATA_TYPE_U16_EXT  = 6,
+  GPU_TENSOR_DATA_TYPE_I32_EXT  = 7,
+  GPU_TENSOR_DATA_TYPE_U32_EXT  = 8,
+  GPU_TENSOR_DATA_TYPE_I4_EXT   = 9,
+  GPU_TENSOR_DATA_TYPE_U4_EXT   = 10
 } GPUTensorDataTypeEXT;
 
 typedef uint32_t GPUTensorUsageFlagsEXT;
@@ -36,7 +45,12 @@ enum {
   GPU_TENSOR_USAGE_ML_EXT      = 1u << 2
 };
 
-/* dimensions and explicit strides count elements, with axis0 innermost. */
+/* dimensions and explicit strides count elements, with axis0 innermost. at
+ * most 16 axes, none of which overlaps the one inside it. a network takes rows
+ * (axis1) at multiples of 64 bytes and the axes outside them without a gap.
+ * 4-bit elements come in runs of 32 along axis0, their other strides and the
+ * offset of the view are multiples of 128 bytes.
+ */
 typedef struct GPUTensorDescEXT {
   GPUChainedStruct       chain;
   const uint64_t        *pDimensions;

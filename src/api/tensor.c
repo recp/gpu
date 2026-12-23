@@ -38,9 +38,8 @@ tensorDesc(const GPUDevice        *device,
                                       | GPU_TENSOR_USAGE_RENDER_EXT
                                       | GPU_TENSOR_USAGE_ML_EXT;
   uint64_t                    elements;
-  uint64_t                    elementBytes;
-  uint64_t                    rowStrideBytes;
   GPUResult                   result;
+  uint32_t                    bits;
   uint32_t                    i;
 
   if (!device || !desc) {
@@ -53,13 +52,11 @@ tensorDesc(const GPUDevice        *device,
     return result;
   }
 
-  if (desc->usage == 0u || (desc->usage & ~known) != 0u
-      || (desc->dataType != GPU_TENSOR_DATA_TYPE_F32_EXT
-          && desc->dataType != GPU_TENSOR_DATA_TYPE_F16_EXT)) {
+  if (desc->usage == 0u || (desc->usage & ~known) != 0u || (bits = tensorDataTypeBits(desc->dataType)) == 0u) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
-  if (desc->rank != 2u || (desc->usage & GPU_TENSOR_USAGE_RENDER_EXT) != 0u) {
+  if (desc->rank == 0u || desc->rank > GPU_TENSOR_MAX_RANK || (desc->usage & GPU_TENSOR_USAGE_RENDER_EXT) != 0u) {
     return GPU_ERROR_UNSUPPORTED;
   }
 
@@ -74,29 +71,41 @@ tensorDesc(const GPUDevice        *device,
     }
   }
 
-  if (desc->pStrides[0] != 1u || desc->pStrides[1] < desc->pDimensions[0]) {
+  if (desc->pStrides[0] != 1u || (bits < 8u && desc->pDimensions[0] % GPU_TENSOR_PACKED_RUN != 0u)) {
     return GPU_ERROR_UNSUPPORTED;
   }
 
-  elementBytes = desc->dataType == GPU_TENSOR_DATA_TYPE_F16_EXT ? 2u : 4u;
+  elements = desc->pDimensions[0];
 
-  if (desc->pStrides[1] > UINT64_MAX / elementBytes
-      || desc->pDimensions[1] - 1u > (UINT64_MAX - desc->pDimensions[0]) / desc->pStrides[1]) {
+  for (i = 1u; i < desc->rank; i++) {
+    /* the axis inside fits its stride: no product that could wrap. */
+    if (desc->pStrides[i] / desc->pDimensions[i - 1u] < desc->pStrides[i - 1u]) {
+      return GPU_ERROR_UNSUPPORTED;
+    }
+
+    if (desc->pStrides[i] > UINT64_MAX / bits
+        || desc->pDimensions[i] - 1u > (UINT64_MAX - elements) / desc->pStrides[i]) {
+      return GPU_ERROR_INVALID_ARGUMENT;
+    }
+
+    if (bits < 8u && desc->pStrides[i] * bits % GPU_TENSOR_PACKED_BITS != 0u) {
+      return GPU_ERROR_UNSUPPORTED;
+    }
+
+    if ((desc->usage & GPU_TENSOR_USAGE_ML_EXT) != 0u
+        && (i == 1u ? desc->pStrides[1] * bits % 512u != 0u
+                    : desc->pStrides[i] != desc->pStrides[i - 1u] * desc->pDimensions[i - 1u])) {
+      return GPU_ERROR_UNSUPPORTED;
+    }
+
+    elements += (desc->pDimensions[i] - 1u) * desc->pStrides[i];
+  }
+
+  if (elements > UINT64_MAX / bits) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
-  elements       = (desc->pDimensions[1] - 1u) * desc->pStrides[1] + desc->pDimensions[0];
-  rowStrideBytes = desc->pStrides[1] * elementBytes;
-
-  if (elements > UINT64_MAX / elementBytes) {
-    return GPU_ERROR_INVALID_ARGUMENT;
-  }
-
-  if ((desc->usage & GPU_TENSOR_USAGE_ML_EXT) != 0u && rowStrideBytes % 64u != 0u) {
-    return GPU_ERROR_UNSUPPORTED;
-  }
-
-  *outSpanBytes = elements * elementBytes;
+  *outSpanBytes = elements * bits / 8u;
 
   return GPU_OK;
 }
@@ -144,7 +153,9 @@ GPUCreateTensorViewEXT(GPUDevice                        *device,
   GPUApi       *api;
   uint64_t      spanBytes;
   size_t        labelSize;
+  size_t        layoutSize;
   GPUResult     result;
+  uint32_t      alignment;
 
   if (!outTensor) {
     return GPU_ERROR_INVALID_ARGUMENT;
@@ -173,10 +184,13 @@ GPUCreateTensorViewEXT(GPUDevice                        *device,
     return GPU_ERROR_UNSUPPORTED;
   }
 
+  alignment = tensorDataTypeBits(info->pDesc->dataType);
+  alignment = alignment < 8u ? GPU_TENSOR_PACKED_BITS / 8u : alignment / 8u;
+
   if (!info->buffer || info->buffer->device != device
       || !bufferHasUsage(info->buffer, GPU_BUFFER_USAGE_STORAGE)
       || !bufferRangeValid(info->buffer, info->offsetBytes, spanBytes)
-      || info->offsetBytes % (info->pDesc->dataType == GPU_TENSOR_DATA_TYPE_F16_EXT ? 2u : 4u) != 0u
+      || info->offsetBytes % alignment != 0u
       || ((info->pDesc->usage & GPU_TENSOR_USAGE_ML_EXT) != 0u && info->offsetBytes != 0u)) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
@@ -185,31 +199,32 @@ GPUCreateTensorViewEXT(GPUDevice                        *device,
     return GPU_ERROR_UNSUPPORTED;
   }
 
-  labelSize = info->label ? strlen(info->label) : 0u;
+  labelSize  = info->label ? strlen(info->label) : 0u;
+  layoutSize = info->pDesc->rank * sizeof(uint64_t);
 
-  if (labelSize > SIZE_MAX - sizeof(*tensor) - 1u) {
+  if (labelSize > SIZE_MAX - sizeof(*tensor) - 2u * layoutSize - 1u) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
-  if (!(tensor = calloc(1u, sizeof(*tensor) + labelSize + 1u))) {
+  if (!(tensor = calloc(1u, sizeof(*tensor) + 2u * layoutSize + labelSize + 1u))) {
     return GPU_ERROR_OUT_OF_MEMORY;
   }
 
   tensor->device      = device;
   tensor->buffer      = info->buffer;
   tensor->offsetBytes = info->offsetBytes;
-  tensor->label       = (char *)(tensor + 1);
+  tensor->label       = (char *)(tensor->layout + 2u * info->pDesc->rank);
   tensor->desc        = *info->pDesc;
 
   memcpy(tensor->label, info->label ? info->label : "", labelSize + 1u);
-  memcpy(tensor->dimensions, info->pDesc->pDimensions, sizeof(tensor->dimensions));
-  memcpy(tensor->strides, info->pDesc->pStrides, sizeof(tensor->strides));
+  memcpy(tensor->layout, info->pDesc->pDimensions, layoutSize);
+  memcpy(tensor->layout + info->pDesc->rank, info->pDesc->pStrides, layoutSize);
 
   tensor->desc.chain.sType      = GPU_STRUCTURE_TYPE_TENSOR_DESC_EXT;
   tensor->desc.chain.structSize = sizeof(tensor->desc);
   tensor->desc.chain.pNext      = NULL;
-  tensor->desc.pDimensions      = tensor->dimensions;
-  tensor->desc.pStrides         = tensor->strides;
+  tensor->desc.pDimensions      = tensor->layout;
+  tensor->desc.pStrides         = tensor->layout + info->pDesc->rank;
 
   result = api->tensor.createView(tensor, spanBytes);
 

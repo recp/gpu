@@ -19,24 +19,57 @@
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 
 #include <stdio.h>
+#include <string.h>
 
+/* one more input of the network: tensors hold axis0 last here. */
+static MPSGraphTensor*
+input(MPSGraph *graph, NSMutableDictionary *feeds, NSArray<NSNumber *> *shape, MPSDataType type, NSString *name) {
+  MPSGraphTensor *tensor;
+
+  tensor        = [graph placeholderWithShape:shape dataType:type name:name];
+  feeds[tensor] = [[MPSGraphShapedType alloc] initWithShape:shape dataType:type];
+
+  return tensor;
+}
+
+/* the identity of an 8 x 16 matrix, or with types a * b + c + d for matrices a
+ * and b in half, 32-bit integers c of rank 3 and one row d of 8-bit integers.
+ */
 static int
-make_model(NSString *path) {
+make_model(NSString *path, BOOL types) {
   MPSGraph                                  *graph;
   MPSGraphTensor                            *a;
+  MPSGraphTensor                            *b;
+  MPSGraphTensor                            *c;
+  MPSGraphTensor                            *d;
   MPSGraphTensor                            *output;
-  MPSGraphShapedType                        *shape;
+  NSMutableDictionary                       *feeds;
   MPSGraphExecutable                        *executable;
   MPSGraphExecutableSerializationDescriptor *serialization;
   NSURL                                     *url;
 
-  graph  = [MPSGraph new];
-  a      = [graph placeholderWithShape:@[@8, @16] dataType:MPSDataTypeFloat32 name:@"inputA"];
-  output = [graph identityWithTensor:a name:@"output"];
-  shape  = [[MPSGraphShapedType alloc] initWithShape:@[@8, @16] dataType:MPSDataTypeFloat32];
+  graph = [MPSGraph new];
+  feeds = [NSMutableDictionary new];
+
+  if (types) {
+    a      = input(graph, feeds, @[@8, @16], MPSDataTypeFloat16, @"inputA");
+    b      = input(graph, feeds, @[@16, @8], MPSDataTypeFloat16, @"inputB");
+    c      = input(graph, feeds, @[@2, @8, @8], MPSDataTypeInt32, @"inputC");
+    d      = input(graph, feeds, @[@8], MPSDataTypeInt8, @"inputD");
+    output = [graph matrixMultiplicationWithPrimaryTensor:a secondaryTensor:b name:nil];
+    output = [graph additionWithPrimaryTensor:output
+                              secondaryTensor:[graph castTensor:c toType:MPSDataTypeFloat16 name:nil]
+                                         name:nil];
+    output = [graph additionWithPrimaryTensor:output
+                              secondaryTensor:[graph castTensor:d toType:MPSDataTypeFloat16 name:nil]
+                                         name:@"output"];
+  } else {
+    a      = input(graph, feeds, @[@8, @16], MPSDataTypeFloat32, @"inputA");
+    output = [graph identityWithTensor:a name:@"output"];
+  }
 
   executable = [graph compileWithDevice:nil
-                                 feeds:@{a: shape}
+                                 feeds:feeds
                          targetTensors:@[output]
                       targetOperations:nil
                  compilationDescriptor:nil];
@@ -54,7 +87,7 @@ make_model(NSString *path) {
 
 static int
 check_pipeline(NSString *path) {
-  NSInteger                              dimensions[2];
+  NSInteger                              dimensions[MTL_TENSOR_MAX_RANK];
   id<MTLDevice>                          device;
   id<MTLLibrary>                         library;
   id<MTL4Compiler>                       compiler;
@@ -68,6 +101,7 @@ check_pipeline(NSString *path) {
   id<MTLTensorBinding>                   tensor;
   MTLTensorExtents                      *extents;
   NSError                               *error = nil;
+  NSUInteger                             i;
 
   device  = MTLCreateSystemDefaultDevice();
   library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
@@ -105,9 +139,10 @@ check_pipeline(NSString *path) {
     if (binding.access == MTLBindingAccessWriteOnly)
       continue;
 
-    dimensions[0] = 16;
-    dimensions[1] = 8;
-    extents       = [[MTLTensorExtents alloc] initWithRank:2 values:dimensions];
+    for (i = 0; i < tensor.dimensions.rank; i++)
+      dimensions[i] = [tensor.dimensions extentAtDimensionIndex:i];
+
+    extents = [[MTLTensorExtents alloc] initWithRank:tensor.dimensions.rank values:dimensions];
     [descriptor setInputDimensions:extents atBufferIndex:binding.index];
   }
 
@@ -128,7 +163,7 @@ main(int argc, const char *argv[]) {
   NSString *manifest;
   NSError  *error = nil;
 
-  if (argc != 2)
+  if (argc != 2 && (argc != 3 || strcmp(argv[2], "types") != 0))
     return 2;
 
   @autoreleasepool {
@@ -137,7 +172,7 @@ main(int argc, const char *argv[]) {
     if (![[NSFileManager defaultManager] createDirectoryAtPath:path
                                  withIntermediateDirectories:YES
                                                   attributes:nil
-                                                       error:&error] || !make_model(path))
+                                                       error:&error] || !make_model(path, argc == 3))
       return 1;
 
     manifest = @"{\"mtlpackage\":{\"version\":{\"major\":1,\"minor\":0,\"patch\":0},"

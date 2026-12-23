@@ -790,6 +790,265 @@ cleanup:
   return ok;
 }
 
+/* an integer of at most 11 bits as FP16 */
+static uint16_t
+half_bits(int value) {
+  uint32_t bits;
+  uint32_t magnitude;
+  uint32_t exponent;
+
+  if (value == 0)
+    return 0u;
+
+  magnitude = (uint32_t)(value < 0 ? -value : value);
+  exponent  = 0u;
+
+  while (magnitude >> (exponent + 1u) != 0u) {
+    exponent++;
+  }
+
+  bits = (exponent + 15u) << 10u | ((magnitude << (10u - exponent)) & 0x3ffu);
+
+  return (uint16_t)(value < 0 ? bits | 0x8000u : bits);
+}
+
+typedef struct MLInput {
+  uint64_t             dimensions[3];
+  uint64_t             strides[3];
+  GPUTensorDataTypeEXT type;
+  uint32_t             rank;
+} MLInput;
+
+/* the value at one place of a tensor of run_types. */
+static int
+typed_value(uint32_t slot, uint32_t plane, uint32_t row, uint32_t column) {
+  switch (slot) {
+    case 0u: return (int)((row * 3u + column * 5u) % 7u) - 3;
+    case 1u: return (int)((row * 2u + column * 5u) % 9u) - 4;
+    case 2u: return (int)((plane * 64u + row * 8u + column) * 5u) - 300;
+    case 3u: return (int)column * 9 - 40;
+    default: return 0;
+  }
+}
+
+/* a * b + c + d with matrices in half, 32-bit integers of rank 3 and a row of
+ * 8-bit integers. every sum fits the 11 bits of a half.
+ */
+static int
+run_types(GPUDevice *device) {
+  enum { SLOTS = 5, OUT = 4, BYTES = 2u * 8u * 64u * 4u, GUARD = 256 };
+
+  static const MLInput items[SLOTS] = {
+    {{16u, 8u},    {1u, 32u},       GPU_TENSOR_DATA_TYPE_F16_EXT, 2u},
+    {{8u, 16u},    {1u, 32u},       GPU_TENSOR_DATA_TYPE_F16_EXT, 2u},
+    {{8u, 8u, 2u}, {1u, 16u, 128u}, GPU_TENSOR_DATA_TYPE_I32_EXT, 3u},
+    {{8u},         {1u},            GPU_TENSOR_DATA_TYPE_I8_EXT,  1u},
+    {{8u, 8u, 2u}, {1u, 32u, 256u}, GPU_TENSOR_DATA_TYPE_F16_EXT, 3u}
+  };
+  GPUMLModelCreateInfoEXT        modelInfo    = {0};
+  GPUMLPipelineCreateInfoEXT     pipelineInfo = {0};
+  GPUMLBindingsCreateInfoEXT     bindingInfo  = {0};
+  GPUTensorDescEXT               desc         = {0};
+  GPUTensorViewCreateInfoEXT     viewInfo     = {0};
+  GPUTensorBufferRequirementsEXT requirements = {0};
+  GPUBufferCreateInfo            bufferInfo   = {0};
+  GPUFenceCreateInfo             fenceInfo    = {0};
+  GPUQueueSubmitInfo             submit       = {0};
+  GPUMLShapeProfileEXT           profile      = {0};
+  GPUMLTensorShapeEXT            inputs[OUT];
+  GPUMLTensorBindingEXT          bound[SLOTS];
+  GPUBuffer                     *buffers[SLOTS] = {NULL};
+  GPUTensorEXT                  *tensors[SLOTS] = {NULL};
+  GPUTensorEXT                  *flat     = NULL;
+  GPUMLModelEXT                 *model    = NULL;
+  GPUMLPipelineEXT              *pipeline = NULL;
+  GPUMLBindingsEXT              *bindings = NULL;
+  GPUCommandBuffer              *cmdb     = NULL;
+  GPUFence                      *fence    = NULL;
+  uint8_t                       *data     = NULL;
+  const GPUMLPipelineInfoEXT    *info;
+  const MLInput                 *item;
+  GPUQueue                      *queue;
+  uint64_t                       at;
+  uint32_t                       i;
+  uint32_t                       k;
+  uint32_t                       plane;
+  uint32_t                       row;
+  uint32_t                       column;
+  int                            value;
+  int                            ok       = 0;
+
+  for (i = 0u; i < OUT; i++) {
+    inputs[i] = (GPUMLTensorShapeEXT){items[i].dimensions, items[i].type, i, items[i].rank};
+  }
+
+  profile.pInputs        = inputs;
+  profile.inputCount     = OUT;
+  modelInfo.path         = GPU_TEST_ML_ROOT "/types.mtlpackage";
+  modelInfo.functionName = "main";
+  modelInfo.pProfiles    = &profile;
+  modelInfo.profileCount = 1u;
+
+  /* a profile has the types and the ranks of its network. */
+  inputs[2].dataType = GPU_TENSOR_DATA_TYPE_F32_EXT;
+
+  if (!invalid_model(device, &modelInfo, GPU_ERROR_INVALID_ARGUMENT))
+    return 0;
+
+  inputs[2].dataType = GPU_TENSOR_DATA_TYPE_I32_EXT;
+  inputs[2].rank     = 2u;
+
+  if (!invalid_model(device, &modelInfo, GPU_ERROR_INVALID_ARGUMENT))
+    return 0;
+
+  inputs[2].rank = 3u;
+
+  if (GPUCreateMLModelEXT(device, &modelInfo, &model) != GPU_OK)
+    goto cleanup;
+
+  pipelineInfo.model = model;
+  queue              = GPUGetCommandQueue(device, GPU_QUEUE_COMPUTE);
+
+  if (!queue || !(data = malloc(BYTES + GUARD)) || GPUCreateMLPipelineEXT(device, &pipelineInfo, &pipeline) != GPU_OK)
+    goto cleanup;
+
+  info = GPUGetMLPipelineInfoEXT(pipeline);
+
+  if (info->bindingCount != SLOTS || GPUCreateHeap(device, &info->scratchHeap, &bindingInfo.scratch) != GPU_OK)
+    goto cleanup;
+
+  bufferInfo.sizeBytes = BYTES + GUARD;
+  bufferInfo.usage     = GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST;
+  desc.usage           = GPU_TENSOR_USAGE_ML_EXT;
+  viewInfo.pDesc       = &desc;
+
+  for (i = 0u; i < SLOTS; i++) {
+    item = &items[i];
+
+    if (info->pBindings[i].shape.slot != i || info->pBindings[i].shape.dataType != item->type
+        || info->pBindings[i].shape.rank != item->rank
+        || memcmp(info->pBindings[i].shape.pDimensions, item->dimensions, item->rank * sizeof(uint64_t)) != 0)
+      goto cleanup;
+
+    memset(data, 0xa5, BYTES + GUARD);
+
+    for (plane = 0u; plane < (item->rank > 2u ? item->dimensions[2] : 1u); plane++) {
+      for (row = 0u; row < (item->rank > 1u ? item->dimensions[1] : 1u); row++) {
+        for (column = 0u; column < item->dimensions[0]; column++) {
+          at    = plane * item->strides[2] + row * item->strides[1] + column;
+          value = typed_value(i, plane, row, column);
+
+          switch (item->type) {
+            case GPU_TENSOR_DATA_TYPE_F16_EXT: ((uint16_t *)data)[at] = half_bits(value); break;
+            case GPU_TENSOR_DATA_TYPE_I32_EXT: ((int32_t *)data)[at]  = value;            break;
+            default:                           ((int8_t *)data)[at]   = (int8_t)value;    break;
+          }
+        }
+      }
+    }
+
+    desc.pDimensions = item->dimensions;
+    desc.pStrides    = item->strides;
+    desc.dataType    = item->type;
+    desc.rank        = item->rank;
+
+    if (GPUGetTensorBufferRequirementsEXT(device, &desc, &requirements) != GPU_OK || requirements.sizeBytes > BYTES
+        || GPUCreateBuffer(device, &bufferInfo, &buffers[i]) != GPU_OK
+        || GPUQueueWriteBuffer(queue, buffers[i], 0u, data, BYTES + GUARD) != GPU_OK)
+      goto cleanup;
+
+    viewInfo.buffer = buffers[i];
+
+    if (GPUCreateTensorViewEXT(device, &viewInfo, &tensors[i]) != GPU_OK)
+      goto cleanup;
+
+    bound[i].slot   = i;
+    bound[i].tensor = tensors[i];
+  }
+
+  /* the first two axes of the output alone do not bind. */
+  desc.rank = 2u;
+
+  if (GPUCreateTensorViewEXT(device, &viewInfo, &flat) != GPU_OK)
+    goto cleanup;
+
+  bindingInfo.pipeline     = pipeline;
+  bindingInfo.pBindings    = bound;
+  bindingInfo.bindingCount = SLOTS;
+  bound[OUT].tensor        = flat;
+
+  if (GPUCreateMLBindingsEXT(device, &bindingInfo, &bindings) != GPU_ERROR_INVALID_ARGUMENT || bindings)
+    goto cleanup;
+
+  bound[OUT].tensor = tensors[OUT];
+
+  if (GPUCreateMLBindingsEXT(device, &bindingInfo, &bindings) != GPU_OK
+      || GPUCreateFence(device, &fenceInfo, &fence) != GPU_OK
+      || GPUAcquireCommandBuffer(queue, "typed network", &cmdb) != GPU_OK || GPUEncodeMLEXT(cmdb, bindings) != GPU_OK)
+    goto cleanup;
+
+  submit.ppCommandBuffers   = &cmdb;
+  submit.commandBufferCount = 1u;
+  submit.fence              = fence;
+
+  if (GPUQueueSubmit(queue, &submit) != GPU_OK)
+    goto cleanup;
+
+  cmdb = NULL;
+
+  if (GPUWaitFence(fence, UINT64_C(30000000000)) != GPU_OK
+      || GPUQueueReadBuffer(queue, buffers[OUT], 0u, data, BYTES + GUARD) != GPU_OK)
+    goto cleanup;
+
+  for (plane = 0u; plane < 2u; plane++) {
+    for (row = 0u; row < 8u; row++) {
+      for (column = 0u; column < 8u; column++) {
+        value = typed_value(2u, plane, row, column) + typed_value(3u, 0u, 0u, column);
+
+        for (k = 0u; k < 16u; k++) {
+          value += typed_value(0u, 0u, row, k) * typed_value(1u, 0u, k, column);
+        }
+
+        at = plane * items[OUT].strides[2] + row * items[OUT].strides[1] + column;
+
+        if (((uint16_t *)data)[at] != half_bits(value)) {
+          fprintf(stderr, "ML typed mismatch: plane=%u row=%u col=%u got=0x%04x expected=%d\n", plane, row, column,
+                  ((uint16_t *)data)[at], value);
+          goto cleanup;
+        }
+      }
+    }
+  }
+
+  for (i = BYTES; i < BYTES + GUARD; i++) {
+    if (data[i] != 0xa5u)
+      goto cleanup;
+  }
+
+  printf("ML typed network: outputs=128, inputs of three types and ranks, others rejected\n");
+  ok = 1;
+
+cleanup:
+  if (cmdb)
+    GPUDiscardCommandBuffer(cmdb);
+
+  (void)deviceApi(device)->device.waitIdle(device);
+  GPUDestroyFence(fence);
+  GPUDestroyMLBindingsEXT(bindings);
+  GPUDestroyTensorEXT(flat);
+
+  for (i = 0u; i < SLOTS; i++) {
+    GPUDestroyTensorEXT(tensors[i]);
+    GPUDestroyBuffer(buffers[i]);
+  }
+
+  GPUDestroyHeap(bindingInfo.scratch);
+  GPUDestroyMLPipelineEXT(pipeline);
+  GPUDestroyMLModelEXT(model);
+  free(data);
+  return ok;
+}
+
 int
 gpu_test_ml(GPUDevice *baseDevice) {
   GPUDeviceCreateInfo        deviceInfo       = {0};
@@ -884,7 +1143,7 @@ gpu_test_ml(GPUDevice *baseDevice) {
   inputs[0][1].slot     = 1u;
   inputs[0][0].dataType = GPU_TENSOR_DATA_TYPE_F16_EXT;
 
-  if (!invalid_model(device, &modelInfo, GPU_ERROR_UNSUPPORTED)) {
+  if (!invalid_model(device, &modelInfo, GPU_ERROR_INVALID_ARGUMENT)) {
     goto cleanup;
   }
 
@@ -900,6 +1159,14 @@ gpu_test_ml(GPUDevice *baseDevice) {
   bad                        = (GPUMLModelEXT *)(uintptr_t)1u;
   result                     = GPUCreateMLModelEXT(device, &modelInfo, &bad);
   inputs[0][0].rank          = 2u;
+
+  if (result != GPU_ERROR_INVALID_ARGUMENT || bad) {
+    goto cleanup;
+  }
+
+  inputs[0][0].rank = 17u;
+  result            = GPUCreateMLModelEXT(device, &modelInfo, &bad);
+  inputs[0][0].rank = 2u;
 
   if (result != GPU_ERROR_UNSUPPORTED || bad) {
     goto cleanup;
@@ -935,6 +1202,9 @@ gpu_test_ml(GPUDevice *baseDevice) {
       goto cleanup;
     }
   }
+
+  if (!run_types(device))
+    goto cleanup;
 
 #if defined(GPU_TEST_METAL_TENSORS)
   if (!gpu_test_metal_ml_scratch(device))

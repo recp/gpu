@@ -99,6 +99,9 @@ copyProfiles(GPUMLModelEXT *model, const GPUMLModelCreateInfoEXT *info) {
   const GPUMLShapeProfileEXT *profile;
   GPUMLTensorShapeEXT        *inputs;
   uint64_t                   *dimensions;
+  uint64_t                    elements;
+  size_t                      size;
+  uint32_t                    bits;
   uint32_t                    i;
   uint32_t                    j;
   uint32_t                    k;
@@ -120,8 +123,18 @@ copyProfiles(GPUMLModelEXT *model, const GPUMLModelCreateInfoEXT *info) {
       return GPU_ERROR_UNSUPPORTED;
     }
 
+    size = profile->inputCount * sizeof(*inputs);
+
+    for (j = 0u; j < profile->inputCount; j++) {
+      if (profile->pInputs[j].rank == 0u || profile->pInputs[j].rank > GPU_TENSOR_MAX_RANK) {
+        return GPU_ERROR_UNSUPPORTED;
+      }
+
+      size += profile->pInputs[j].rank * sizeof(uint64_t);
+    }
+
     /* shape metadata and its aligned dimensions share one cold allocation. */
-    if (!(inputs = calloc(profile->inputCount, sizeof(*inputs) + 2u * sizeof(uint64_t)))) {
+    if (!(inputs = calloc(1u, size))) {
       return GPU_ERROR_OUT_OF_MEMORY;
     }
 
@@ -133,14 +146,16 @@ copyProfiles(GPUMLModelEXT *model, const GPUMLModelCreateInfoEXT *info) {
     for (j = 0u; j < profile->inputCount; j++) {
       source = &profile->pInputs[j];
 
-      if (source->rank != 2u || source->dataType != GPU_TENSOR_DATA_TYPE_F32_EXT) {
-        return GPU_ERROR_UNSUPPORTED;
+      if ((bits = tensorDataTypeBits(source->dataType)) == 0u || !source->pDimensions) {
+        return GPU_ERROR_INVALID_ARGUMENT;
       }
 
-      if (!source->pDimensions || source->pDimensions[0] == 0u || source->pDimensions[1] == 0u
-          || source->pDimensions[0] > INT64_MAX / 4u
-          || source->pDimensions[1] > INT64_MAX / 4u / source->pDimensions[0]) {
-        return GPU_ERROR_INVALID_ARGUMENT;
+      for (elements = 1u, k = 0u; k < source->rank; k++) {
+        if (source->pDimensions[k] == 0u || source->pDimensions[k] > INT64_MAX / bits / elements) {
+          return GPU_ERROR_INVALID_ARGUMENT;
+        }
+
+        elements *= source->pDimensions[k];
       }
 
       for (k = 0u; k < j; k++) {
@@ -150,8 +165,9 @@ copyProfiles(GPUMLModelEXT *model, const GPUMLModelCreateInfoEXT *info) {
       }
 
       inputs[j]             = *source;
-      inputs[j].pDimensions = dimensions + 2u * j;
-      memcpy(dimensions + 2u * j, source->pDimensions, 2u * sizeof(uint64_t));
+      inputs[j].pDimensions = dimensions;
+      memcpy(dimensions, source->pDimensions, source->rank * sizeof(uint64_t));
+      dimensions += source->rank;
     }
   }
 
@@ -434,7 +450,7 @@ GPUCreateMLBindingsEXT(GPUDevice                        *device,
 
     if ((tensor->desc.usage & GPU_TENSOR_USAGE_ML_EXT) == 0u
         || tensor->desc.rank != binding->shape.rank || tensor->desc.dataType != binding->shape.dataType
-        || memcmp(tensor->dimensions, binding->shape.pDimensions, sizeof(tensor->dimensions)) != 0) {
+        || memcmp(tensor->desc.pDimensions, binding->shape.pDimensions, binding->shape.rank * sizeof(uint64_t)) != 0) {
       result = GPU_ERROR_INVALID_ARGUMENT;
       break;
     }

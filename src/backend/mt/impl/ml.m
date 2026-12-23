@@ -50,6 +50,7 @@ modelInputs(GPUMLModelEXT *model) {
   id<MTLTensorBinding>        tensor;
   const GPUMLShapeProfileEXT *profile;
   const GPUMLTensorShapeEXT  *input;
+  GPUTensorDataTypeEXT        dataType;
   uint64_t                    dimension;
   uint32_t                    i;
   uint32_t                    j;
@@ -75,7 +76,8 @@ modelInputs(GPUMLModelEXT *model) {
     seen  |= 1u << binding.index;
     tensor = (id<MTLTensorBinding>)binding;
 
-    if (tensor.tensorDataType != MTLTensorDataTypeFloat32 || tensor.dimensions.rank != 2u) {
+    if (!mt_tensorElement(tensor.tensorDataType, &dataType) || tensor.dimensions.rank == 0u
+        || tensor.dimensions.rank > GPU_TENSOR_MAX_RANK) {
       return GPU_ERROR_UNSUPPORTED;
     }
 
@@ -96,7 +98,7 @@ modelInputs(GPUMLModelEXT *model) {
         }
       }
 
-      if (!input) {
+      if (!input || input->dataType != dataType || input->rank != tensor.dimensions.rank) {
         return GPU_ERROR_INVALID_ARGUMENT;
       }
 
@@ -128,9 +130,11 @@ pipelineInfo(GPUMLProfile *profile, id<MTL4MachineLearningPipelineState> pipelin
   const char           *name;
   char                 *names;
   uint64_t             *dimensions;
+  uint64_t              elements;
   size_t                size;
   size_t                nameSize;
   uint32_t              count;
+  uint32_t              axes;
   uint32_t              i;
   uint32_t              j;
 
@@ -140,10 +144,21 @@ pipelineInfo(GPUMLProfile *profile, id<MTL4MachineLearningPipelineState> pipelin
   }
 
   count = (uint32_t)pipeline.reflection.bindings.count;
-  size  = count * (sizeof(*bindings) + 2u * sizeof(uint64_t));
+  size  = count * sizeof(*bindings);
+  axes  = 0u;
 
   for (binding in pipeline.reflection.bindings) {
-    name = binding.name.UTF8String;
+    if (binding.type != MTLBindingTypeTensor || binding.index >= MT_ARGUMENT_BUFFER_COUNT
+        || (binding.access != MTLBindingAccessReadOnly && binding.access != MTLBindingAccessWriteOnly
+            && binding.access != MTLBindingAccessReadWrite)
+        || ((id<MTLTensorBinding>)binding).dimensions.rank == 0u
+        || ((id<MTLTensorBinding>)binding).dimensions.rank > GPU_TENSOR_MAX_RANK) {
+      return GPU_ERROR_UNSUPPORTED;
+    }
+
+    axes += (uint32_t)((id<MTLTensorBinding>)binding).dimensions.rank;
+    size += ((id<MTLTensorBinding>)binding).dimensions.rank * sizeof(uint64_t);
+    name  = binding.name.UTF8String;
 
     if (!name || strlen(name) >= SIZE_MAX - size) {
       return GPU_ERROR_BACKEND_FAILURE;
@@ -157,20 +172,13 @@ pipelineInfo(GPUMLProfile *profile, id<MTL4MachineLearningPipelineState> pipelin
   }
 
   dimensions = (uint64_t *)(bindings + count);
-  names      = (char *)(dimensions + 2u * count);
+  names      = (char *)(dimensions + axes);
   i          = 0u;
 
   for (binding in pipeline.reflection.bindings) {
-    if (binding.type != MTLBindingTypeTensor || binding.index >= MT_ARGUMENT_BUFFER_COUNT
-        || (binding.access != MTLBindingAccessReadOnly && binding.access != MTLBindingAccessWriteOnly
-            && binding.access != MTLBindingAccessReadWrite)) {
-      free(bindings);
-      return GPU_ERROR_UNSUPPORTED;
-    }
-
     tensor = (id<MTLTensorBinding>)binding;
 
-    if (tensor.tensorDataType != MTLTensorDataTypeFloat32 || tensor.dimensions.rank != 2u) {
+    if (!mt_tensorElement(tensor.tensorDataType, &bindings[i].shape.dataType)) {
       free(bindings);
       return GPU_ERROR_UNSUPPORTED;
     }
@@ -182,29 +190,27 @@ pipelineInfo(GPUMLProfile *profile, id<MTL4MachineLearningPipelineState> pipelin
       }
     }
 
-    for (j = 0u; j < 2u; j++) {
-      if ([tensor.dimensions extentAtDimensionIndex:j] <= 0) {
+    bindings[i].shape.rank = (uint32_t)tensor.dimensions.rank;
+    elements               = 1u;
+
+    for (j = 0u; j < bindings[i].shape.rank; j++) {
+      if ([tensor.dimensions extentAtDimensionIndex:j] <= 0
+          || (uint64_t)[tensor.dimensions extentAtDimensionIndex:j]
+             > INT64_MAX / tensorDataTypeBits(bindings[i].shape.dataType) / elements) {
         free(bindings);
         return GPU_ERROR_UNSUPPORTED;
       }
 
-      dimensions[2u * i + j] = (uint64_t)[tensor.dimensions extentAtDimensionIndex:j];
+      dimensions[j] = (uint64_t)[tensor.dimensions extentAtDimensionIndex:j];
+      elements     *= dimensions[j];
     }
 
-    if (dimensions[2u * i] > INT64_MAX / 4u
-        || dimensions[2u * i + 1u] > INT64_MAX / 4u / dimensions[2u * i]) {
-      free(bindings);
-      return GPU_ERROR_UNSUPPORTED;
-    }
-
-    name                         = binding.name.UTF8String;
-    nameSize                     = strlen(name) + 1u;
+    name                          = binding.name.UTF8String;
+    nameSize                      = strlen(name) + 1u;
     bindings[i].name              = names;
     bindings[i].access            = 0u;
-    bindings[i].shape.pDimensions = dimensions + 2u * i;
-    bindings[i].shape.dataType    = GPU_TENSOR_DATA_TYPE_F32_EXT;
+    bindings[i].shape.pDimensions = dimensions;
     bindings[i].shape.slot        = (uint32_t)binding.index;
-    bindings[i].shape.rank        = 2u;
 
     if (binding.access != MTLBindingAccessWriteOnly) {
       bindings[i].access |= GPU_ACCESS_SHADER_READ;
@@ -215,7 +221,8 @@ pipelineInfo(GPUMLProfile *profile, id<MTL4MachineLearningPipelineState> pipelin
     }
 
     memcpy(names, name, nameSize);
-    names += nameSize;
+    names      += nameSize;
+    dimensions += bindings[i].shape.rank;
     i++;
   }
 
@@ -227,7 +234,10 @@ pipelineInfo(GPUMLProfile *profile, id<MTL4MachineLearningPipelineState> pipelin
     }
 
     if (j == count || (bindings[j].access & GPU_ACCESS_SHADER_READ) == 0u
-        || memcmp(bindings[j].shape.pDimensions, profile->desc.pInputs[i].pDimensions, 2u * sizeof(uint64_t)) != 0) {
+        || bindings[j].shape.dataType != profile->desc.pInputs[i].dataType
+        || bindings[j].shape.rank != profile->desc.pInputs[i].rank
+        || memcmp(bindings[j].shape.pDimensions, profile->desc.pInputs[i].pDimensions,
+                  bindings[j].shape.rank * sizeof(uint64_t)) != 0) {
       free(bindings);
       return GPU_ERROR_BACKEND_FAILURE;
     }
@@ -247,7 +257,7 @@ pipelineInfo(GPUMLProfile *profile, id<MTL4MachineLearningPipelineState> pipelin
 
 static GPUResult
 preparePipeline(GPUMLPipelineEXT *pipeline) {
-  NSInteger                              dimensions[2];
+  NSInteger                              dimensions[GPU_TENSOR_MAX_RANK];
   MLModelMT                             *native;
   GPUDeviceMT                           *device;
   MTL4MachineLearningPipelineDescriptor *descriptor;
@@ -259,6 +269,7 @@ preparePipeline(GPUMLPipelineEXT *pipeline) {
   const GPUMLTensorShapeEXT             *input;
   GPUResult                              result;
   uint32_t                               i;
+  uint32_t                               axis;
 
   native = pipeline->model->_priv;
   device = pipeline->model->device->_priv;
@@ -292,12 +303,13 @@ preparePipeline(GPUMLPipelineEXT *pipeline) {
   }
 #endif
   for (i = 0u; i < pipeline->profile->desc.inputCount; i++) {
-    input         = &pipeline->profile->desc.pInputs[i];
-    dimensions[0] = (NSInteger)input->pDimensions[0];
-    dimensions[1] = (NSInteger)input->pDimensions[1];
-    extents       = [[MTLTensorExtents alloc] initWithRank:2u values:dimensions];
+    input = &pipeline->profile->desc.pInputs[i];
 
-    if (!extents) {
+    for (axis = 0u; axis < input->rank; axis++) {
+      dimensions[axis] = (NSInteger)input->pDimensions[axis];
+    }
+
+    if (!(extents = [[MTLTensorExtents alloc] initWithRank:input->rank values:dimensions])) {
       [descriptor release];
       [options release];
       [function release];

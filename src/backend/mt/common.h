@@ -167,6 +167,16 @@ GPU_HIDE void           mt_poolResident(GPUDeviceMT *deviceMT);
 GPU_HIDE void           mt_initImports(GPUDeviceMT *deviceMT);
 GPU_HIDE void           mt_destroyImports(GPUDeviceMT *deviceMT);
 GPU_HIDE id             mt_useImported(GPUDeviceMT *deviceMT, GPUBuffer *buffer, uint64_t command);
+
+/* element types of tensors (impl/tensor.m), false for one this system does not have */
+
+GPU_HIDE
+bool
+mt_tensorDataType(GPUTensorDataTypeEXT type, MTLTensorDataType *outNative) API_AVAILABLE(macos(26.0), ios(26.0));
+
+GPU_HIDE
+bool
+mt_tensorElement(MTLTensorDataType native, GPUTensorDataTypeEXT *outType) API_AVAILABLE(macos(26.0), ios(26.0));
 #endif
 
 typedef struct MTShaderFunction {

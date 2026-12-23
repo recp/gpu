@@ -17,13 +17,37 @@
 #include "../../src/backend/mt/common.h"
 #include "../../src/api/tensor_internal.h"
 
+#if MT_HAS_METAL4
+/* apart from the library's own table. */
+static MTLTensorDataType
+native_type(GPUTensorDataTypeEXT type) API_AVAILABLE(macos(26.0), ios(26.0));
+
+static MTLTensorDataType
+native_type(GPUTensorDataTypeEXT type) {
+  switch (type) {
+    case GPU_TENSOR_DATA_TYPE_F32_EXT:  return MTLTensorDataTypeFloat32;
+    case GPU_TENSOR_DATA_TYPE_F16_EXT:  return MTLTensorDataTypeFloat16;
+    case GPU_TENSOR_DATA_TYPE_BF16_EXT: return MTLTensorDataTypeBFloat16;
+    case GPU_TENSOR_DATA_TYPE_I8_EXT:   return MTLTensorDataTypeInt8;
+    case GPU_TENSOR_DATA_TYPE_U8_EXT:   return MTLTensorDataTypeUInt8;
+    case GPU_TENSOR_DATA_TYPE_I16_EXT:  return MTLTensorDataTypeInt16;
+    case GPU_TENSOR_DATA_TYPE_U16_EXT:  return MTLTensorDataTypeUInt16;
+    case GPU_TENSOR_DATA_TYPE_I32_EXT:  return MTLTensorDataTypeInt32;
+    case GPU_TENSOR_DATA_TYPE_U32_EXT:  return MTLTensorDataTypeUInt32;
+    case GPU_TENSOR_DATA_TYPE_I4_EXT:   return (MTLTensorDataType)143;
+    case GPU_TENSOR_DATA_TYPE_U4_EXT:   return (MTLTensorDataType)144;
+    default:                            return MTLTensorDataTypeNone;
+  }
+}
+#endif
+
 int
 gpu_test_metal_tensor(const GPUTensorEXT *tensor, bool placed) {
 #if MT_HAS_METAL4
-  uint8_t                 readback[256];
-  NSInteger               origins[] = {0, 0};
-  NSInteger               dimensions[2];
-  NSInteger               strides[2];
+  uint8_t                 readback[1024];
+  NSInteger               origins[GPU_TENSOR_MAX_RANK] = {0};
+  NSInteger               dimensions[GPU_TENSOR_MAX_RANK];
+  NSInteger               strides[GPU_TENSOR_MAX_RANK];
   const GPUTensorDescEXT *desc;
   id<MTLTensor>           native;
   id<MTLBuffer>           buffer;
@@ -31,11 +55,13 @@ gpu_test_metal_tensor(const GPUTensorEXT *tensor, bool placed) {
   MTLTensorExtents       *extents;
   MTLTensorExtents       *layout;
   const uint8_t          *bytes;
-  uint64_t                elementBytes;
-  uint64_t                expected;
-  uint32_t                row;
-  uint32_t                col;
-  uint32_t                byte;
+  uint64_t                rowBytes;
+  uint64_t                rows;
+  uint64_t                planes;
+  uint64_t                source;
+  uint32_t                bits;
+  uint32_t                i;
+  uint32_t                j;
   int                     ok;
 
   if (@available(macOS 26.0, iOS 26.0, *)) {
@@ -46,48 +72,48 @@ gpu_test_metal_tensor(const GPUTensorEXT *tensor, bool placed) {
 
       if (!native || native.buffer != buffer || native.bufferOffset != tensor->offsetBytes
           || native.storageMode != (placed ? MTLStorageModePrivate : MTLStorageModeShared)
-          || native.dimensions.rank != 2u || native.strides.rank != 2u
+          || native.dimensions.rank != desc->rank || native.strides.rank != desc->rank
           || ((native.usage & MTLTensorUsageCompute) != 0u) != ((desc->usage & GPU_TENSOR_USAGE_COMPUTE_EXT) != 0u)
           || ((native.usage & MTLTensorUsageMachineLearning) != 0u) != ((desc->usage & GPU_TENSOR_USAGE_ML_EXT) != 0u)
-          || native.dataType != (desc->dataType == GPU_TENSOR_DATA_TYPE_F16_EXT
-                                  ? MTLTensorDataTypeFloat16 : MTLTensorDataTypeFloat32)
+          || native.dataType != native_type(desc->dataType)
           || strcmp(tensor->label, "tensor view") != 0) {
         return 0;
       }
 
-      for (row = 0u; row < 2u; row++) {
-        if ((uint64_t)[native.dimensions extentAtDimensionIndex:row] != desc->pDimensions[row]
-            || (uint64_t)[native.strides extentAtDimensionIndex:row] != desc->pStrides[row]) {
+      for (i = 0u; i < desc->rank; i++) {
+        if ((uint64_t)[native.dimensions extentAtDimensionIndex:i] != desc->pDimensions[i]
+            || (uint64_t)[native.strides extentAtDimensionIndex:i] != desc->pStrides[i]) {
           return 0;
         }
+
+        dimensions[i] = (NSInteger)desc->pDimensions[i];
+        strides[i]    = i == 0u ? 1 : strides[i - 1u] * dimensions[i - 1u];
       }
 
       if (placed) {
         return tensor->buffer->_heapOffset != 0u && tensor->offsetBytes == 0u;
       }
 
-      elementBytes  = desc->dataType == GPU_TENSOR_DATA_TYPE_F16_EXT ? 2u : 4u;
-      dimensions[0] = (NSInteger)desc->pDimensions[0];
-      dimensions[1] = (NSInteger)desc->pDimensions[1];
-      strides[0]    = 1;
-      strides[1]    = dimensions[0];
+      bits     = tensorDataTypeBits(desc->dataType);
+      rowBytes = desc->pDimensions[0] * bits / 8u;
+      rows     = desc->rank > 1u ? desc->pDimensions[1] : 1u;
+      planes   = desc->rank > 2u ? desc->pDimensions[2] : 1u;
 
-      origin  = [[MTLTensorExtents alloc] initWithRank:2u values:origins];
-      extents = [[MTLTensorExtents alloc] initWithRank:2u values:dimensions];
-      layout  = [[MTLTensorExtents alloc] initWithRank:2u values:strides];
-      ok      = origin && extents && layout
-                && desc->pDimensions[0] * desc->pDimensions[1] * elementBytes <= sizeof(readback);
+      origin  = [[MTLTensorExtents alloc] initWithRank:desc->rank values:origins];
+      extents = [[MTLTensorExtents alloc] initWithRank:desc->rank values:dimensions];
+      layout  = [[MTLTensorExtents alloc] initWithRank:desc->rank values:strides];
+      ok      = origin && extents && layout && desc->rank <= 3u && rowBytes * rows * planes <= sizeof(readback);
 
       if (ok) {
         [native getBytes:readback strides:layout fromSliceOrigin:origin sliceDimensions:extents];
         bytes = buffer.contents;
 
-        for (row = 0u; row < desc->pDimensions[1]; row++) {
-          for (col = 0u; col < desc->pDimensions[0]; col++) {
-            for (byte = 0u; byte < elementBytes; byte++) {
-              expected = tensor->offsetBytes + (row * desc->pStrides[1] + col) * elementBytes + byte;
-              ok       = readback[(row * desc->pDimensions[0] + col) * elementBytes + byte] == bytes[expected] && ok;
-            }
+        for (i = 0u; i < planes; i++) {
+          for (j = 0u; j < rows; j++) {
+            source  = desc->rank > 2u ? i * desc->pStrides[2] : 0u;
+            source += desc->rank > 1u ? j * desc->pStrides[1] : 0u;
+            source  = tensor->offsetBytes + source * bits / 8u;
+            ok      = memcmp(readback + (i * rows + j) * rowBytes, bytes + source, (size_t)rowBytes) == 0 && ok;
           }
         }
       }

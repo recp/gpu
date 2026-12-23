@@ -19,8 +19,9 @@
 #include "../../../api/tensor_internal.h"
 
 #if MT_HAS_METAL4
-static MTLTensorDescriptor*
-mt_tensorDescriptor(const GPUTensorDescEXT *desc) API_AVAILABLE(macos(26.0), ios(26.0));
+static GPUResult
+mt_tensorDescriptor(const GPUTensorDescEXT *desc,
+                    MTLTensorDescriptor   **outDesc) API_AVAILABLE(macos(26.0), ios(26.0));
 
 static GPUResult
 mt_tensorRequirements(GPUDevice                      *device,
@@ -29,35 +30,84 @@ mt_tensorRequirements(GPUDevice                      *device,
                       uint64_t                        spanBytes,
                       GPUTensorBufferRequirementsEXT *outRequirements) API_AVAILABLE(macos(26.0), ios(26.0));
 
-static MTLTensorDescriptor*
-mt_tensorDescriptor(const GPUTensorDescEXT *desc) {
-  NSInteger            dimensions[2];
-  NSInteger            strides[2];
+GPU_HIDE
+bool
+mt_tensorDataType(GPUTensorDataTypeEXT type, MTLTensorDataType *outNative) {
+  switch (type) {
+    case GPU_TENSOR_DATA_TYPE_F32_EXT:  *outNative = MTLTensorDataTypeFloat32;  return true;
+    case GPU_TENSOR_DATA_TYPE_F16_EXT:  *outNative = MTLTensorDataTypeFloat16;  return true;
+    case GPU_TENSOR_DATA_TYPE_BF16_EXT: *outNative = MTLTensorDataTypeBFloat16; return true;
+    case GPU_TENSOR_DATA_TYPE_I8_EXT:   *outNative = MTLTensorDataTypeInt8;     return true;
+    case GPU_TENSOR_DATA_TYPE_U8_EXT:   *outNative = MTLTensorDataTypeUInt8;    return true;
+    case GPU_TENSOR_DATA_TYPE_I16_EXT:  *outNative = MTLTensorDataTypeInt16;    return true;
+    case GPU_TENSOR_DATA_TYPE_U16_EXT:  *outNative = MTLTensorDataTypeUInt16;   return true;
+    case GPU_TENSOR_DATA_TYPE_I32_EXT:  *outNative = MTLTensorDataTypeInt32;    return true;
+    case GPU_TENSOR_DATA_TYPE_U32_EXT:  *outNative = MTLTensorDataTypeUInt32;   return true;
+    case GPU_TENSOR_DATA_TYPE_I4_EXT:
+    case GPU_TENSOR_DATA_TYPE_U4_EXT:
+#if defined(__MAC_26_4) && defined(__IPHONE_26_4)
+      if (@available(macOS 26.4, iOS 26.4, *)) {
+        *outNative = type == GPU_TENSOR_DATA_TYPE_I4_EXT ? MTLTensorDataTypeInt4 : MTLTensorDataTypeUInt4;
+        return true;
+      }
+#endif
+      return false;
+    default:
+      return false;
+  }
+}
+
+GPU_HIDE
+bool
+mt_tensorElement(MTLTensorDataType native, GPUTensorDataTypeEXT *outType) {
+  MTLTensorDataType known;
+  uint32_t          type;
+
+  for (type = GPU_TENSOR_DATA_TYPE_F32_EXT; type <= GPU_TENSOR_DATA_TYPE_U4_EXT; type++) {
+    if (mt_tensorDataType((GPUTensorDataTypeEXT)type, &known) && known == native) {
+      *outType = (GPUTensorDataTypeEXT)type;
+      return true;
+    }
+  }
+
+  return false;
+}
+
+static GPUResult
+mt_tensorDescriptor(const GPUTensorDescEXT *desc, MTLTensorDescriptor **outDesc) {
+  NSInteger            dimensions[GPU_TENSOR_MAX_RANK];
+  NSInteger            strides[GPU_TENSOR_MAX_RANK];
   MTLTensorDescriptor *nativeDesc;
   MTLTensorExtents    *nativeDimensions;
   MTLTensorExtents    *nativeStrides;
+  MTLTensorDataType    dataType;
   uint32_t             i;
 
-  for (i = 0u; i < 2u; i++) {
+  *outDesc = nil;
+
+  if (!mt_tensorDataType(desc->dataType, &dataType)) {
+    return GPU_ERROR_UNSUPPORTED;
+  }
+
+  for (i = 0u; i < desc->rank; i++) {
     dimensions[i] = (NSInteger)desc->pDimensions[i];
     strides[i]    = (NSInteger)desc->pStrides[i];
   }
 
   nativeDesc       = [MTLTensorDescriptor new];
-  nativeDimensions = [[MTLTensorExtents alloc] initWithRank:2u values:dimensions];
-  nativeStrides    = [[MTLTensorExtents alloc] initWithRank:2u values:strides];
+  nativeDimensions = [[MTLTensorExtents alloc] initWithRank:desc->rank values:dimensions];
+  nativeStrides    = [[MTLTensorExtents alloc] initWithRank:desc->rank values:strides];
 
   if (!nativeDesc || !nativeDimensions || !nativeStrides) {
     [nativeDesc release];
     [nativeDimensions release];
     [nativeStrides release];
-    return nil;
+    return GPU_ERROR_OUT_OF_MEMORY;
   }
 
   nativeDesc.dimensions = nativeDimensions;
   nativeDesc.strides    = nativeStrides;
-  nativeDesc.dataType   = desc->dataType == GPU_TENSOR_DATA_TYPE_F16_EXT
-                           ? MTLTensorDataTypeFloat16 : MTLTensorDataTypeFloat32;
+  nativeDesc.dataType   = dataType;
   nativeDesc.usage      = 0u;
 
   if ((desc->usage & GPU_TENSOR_USAGE_COMPUTE_EXT) != 0u) {
@@ -70,8 +120,9 @@ mt_tensorDescriptor(const GPUTensorDescEXT *desc) {
 
   [nativeDimensions release];
   [nativeStrides release];
+  *outDesc = nativeDesc;
 
-  return nativeDesc;
+  return GPU_OK;
 }
 
 static GPUResult
@@ -127,8 +178,8 @@ mt_getTensorBufferRequirements(GPUDevice                      *device,
 
   if (@available(macOS 26.0, iOS 26.0, *)) {
     @autoreleasepool {
-      if (!(nativeDesc = mt_tensorDescriptor(desc))) {
-        return GPU_ERROR_OUT_OF_MEMORY;
+      if ((result = mt_tensorDescriptor(desc, &nativeDesc)) != GPU_OK) {
+        return result;
       }
 
       result = mt_tensorRequirements(device, desc, nativeDesc, spanBytes, outRequirements);
@@ -165,8 +216,8 @@ mt_createTensorView(GPUTensorEXT *tensor, uint64_t spanBytes) {
         return GPU_ERROR_BACKEND_FAILURE;
       }
 
-      if (!(nativeDesc = mt_tensorDescriptor(&tensor->desc))) {
-        return GPU_ERROR_OUT_OF_MEMORY;
+      if ((result = mt_tensorDescriptor(&tensor->desc, &nativeDesc)) != GPU_OK) {
+        return result;
       }
 
       nativeDesc.resourceOptions = buffer.resourceOptions;
