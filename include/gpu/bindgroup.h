@@ -167,8 +167,9 @@ typedef struct GPUPipelineLayoutCreateInfo {
   GPUBindGroupLayout *const *ppBindGroupLayouts;
   uint32_t                   bindGroupLayoutCount;
   /* rounded up to whole words. The caller gives at least what each entry point used with the layout reads, and
-   * all their stages: GPUGetShaderReflection has both, GPUCreateShaderLayout fills them in. A layout that is too
-   * small isn't refused: what a shader reads past it is undefined, on most backends without an error */
+   * all their stages: GPUGetShaderReflection has both, GPUCreateShaderLayout fills them in. No pipeline is
+   * made of an entry point whose push constants or stage the layout leaves out; a backend's own shader text or
+   * binary has no reflection to check them by */
   uint32_t                   pushConstantSizeBytes;
   GPUShaderStageFlags        pushConstantStages;
 } GPUPipelineLayoutCreateInfo;

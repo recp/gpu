@@ -3992,6 +3992,41 @@ pipelineLayoutMaskIsBound(GPUPipelineLayout         *pipelineLayout,
 }
 #endif
 
+/* the layout holds all these stages push and names each that does; entryPoint NULL: the whole library */
+static bool
+pipelineLayoutHoldsPushConstants(GPUPipelineLayout         *pipelineLayout,
+                                 const GPUShaderReflection *reflection,
+                                 GPUShaderStageFlags        stages,
+                                 const char                *entryPoint) {
+  GPUPipelineLayoutPriv *priv;
+
+  stages &= reflection->pushConstantStages;
+
+  if (reflection->pushConstantSizeBytes == 0u || stages == 0u)
+    return true;
+
+  if (!(priv = gpu_pipelineLayoutPriv(pipelineLayout)))
+    return false;
+
+  if (priv->pushConstantSizeBytes < reflection->pushConstantSizeBytes) {
+    pipelineDriverMessage("'%s' reads %u bytes of push constants, its layout has %u",
+                          entryPoint ? entryPoint : "the library",
+                          reflection->pushConstantSizeBytes,
+                          priv->pushConstantSizeBytes);
+    return false;
+  }
+
+  if ((stages & ~priv->pushConstantStages) != 0u) {
+    pipelineDriverMessage("'%s' reads push constants, its layout's pushConstantStages (0x%x) leave out 0x%x",
+                          entryPoint ? entryPoint : "the library",
+                          (unsigned)priv->pushConstantStages,
+                          (unsigned)(stages & ~priv->pushConstantStages));
+    return false;
+  }
+
+  return true;
+}
+
 GPU_HIDE
 int
 pipelineLayoutMatchesShaderEntries(GPUPipelineLayout      *pipelineLayout,
@@ -4062,6 +4097,9 @@ pipelineLayoutMatchesShaderEntries(GPUPipelineLayout      *pipelineLayout,
         return 0;
       }
 
+      if (!pipelineLayoutHoldsPushConstants(pipelineLayout, &entryReflection, entryStage, entryPoints[entryIndex]))
+        return 0;
+
       /* the entry alone */
       if (!shaderEntrySetInit(library, &entry)) {
         return 0;
@@ -4094,6 +4132,9 @@ pipelineLayoutMatchesShaderEntries(GPUPipelineLayout      *pipelineLayout,
   if (!reflection) {
     return 0;
   }
+
+  if (!pipelineLayoutHoldsPushConstants(pipelineLayout, reflection, fallbackStages, NULL))
+    return 0;
 
   ok = pipelineLayoutMatchesShaderResources(pipelineLayout,
                                             library,

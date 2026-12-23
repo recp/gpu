@@ -17,7 +17,8 @@
 /* push constant structs whose size isn't a multiple of 4: a layout rounds it
  * up to whole words, a push reads the bytes it names and no more, and an
  * offset off a word is refused. compute, render and tile work each push the
- * struct of every push_sizes_*.usl and give its fields back */
+ * struct of every push_sizes_*.usl and give its fields back. no pipeline is
+ * made of a layout too small for the struct or without the work's stage */
 
 #if !defined(_WIN32)
 #  define _DEFAULT_SOURCE
@@ -150,20 +151,63 @@ ps_checkLimits(PSTest *t) {
   return true;
 }
 
-static bool
-ps_pipelines(PSTest *t, uint32_t index, const char *path) {
-  GPUPipelineLayoutCreateInfo  own     = {0};
+/* the kind's compute, render or tile pipeline (work 0, 1, 2) with this layout, into made */
+static GPUResult
+ps_make(PSTest *t, const PSKind *kind, GPUPipelineLayout *layout, uint32_t work, PSKind *made) {
+  static const GPUFormat       format  = GPU_FORMAT_RGBA8_UNORM;
   GPUComputePipelineCreateInfo compute = {0};
   GPURenderPipelineCreateInfo  render  = {0};
   GPUTilePipelineCreateInfo    tile    = {0};
   GPUColorTargetState          color   = {0};
-  GPUShaderReflection          reflection;
-  const GPUFormat              format  = GPU_FORMAT_RGBA8_UNORM;
-  GPUPipelineLayout           *layout;
-  PSKind                      *kind;
-  void                        *bytecode;
-  uint64_t                     size;
-  bool                         word;
+
+  if (work == 0u) {
+    compute.chain.sType      = GPU_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    compute.chain.structSize = sizeof(compute);
+    compute.library          = kind->library;
+    compute.layout           = layout;
+    compute.entryPoint       = "from_compute";
+    return GPUCreateComputePipeline(t->device, &compute, &made->compute);
+  }
+
+  if (work == 1u) {
+    color.format                   = format;
+    color.blend.writeMask          = GPU_COLOR_WRITE_ALL;
+    render.chain.sType             = GPU_STRUCTURE_TYPE_RENDER_PIPELINE_CREATE_INFO;
+    render.chain.structSize        = sizeof(render);
+    render.library                 = kind->library;
+    render.layout                  = layout;
+    render.vertexEntry             = "cover";
+    render.fragmentEntry           = "from_draw";
+    render.pColorTargets           = &color;
+    render.colorTargetCount        = 1u;
+    render.primitiveTopology       = GPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    render.cullMode                = GPU_CULL_MODE_NONE;
+    render.multisample.sampleCount = 1u;
+    render.multisample.sampleMask  = UINT32_MAX;
+    return GPUCreateRenderPipeline(t->device, &render, &made->render);
+  }
+
+  tile.chain.sType          = GPU_STRUCTURE_TYPE_TILE_PIPELINE_CREATE_INFO;
+  tile.chain.structSize     = sizeof(tile);
+  tile.library              = kind->library;
+  tile.layout               = layout;
+  tile.entryPoint           = "from_tile";
+  tile.pColorFormats        = &format;
+  tile.colorAttachmentCount = 1u;
+  tile.sampleCount          = 1u;
+  return GPUCreateTilePipeline(t->device, &tile, &made->tile);
+}
+
+static bool
+ps_pipelines(PSTest *t, uint32_t index, const char *path) {
+  GPUPipelineLayoutCreateInfo own = {0};
+  GPUShaderReflection         reflection;
+  GPUPipelineLayout          *layout;
+  PSKind                     *kind;
+  void                       *bytecode;
+  uint64_t                    size;
+  uint32_t                    work;
+  bool                        word;
 
   kind = &t->kinds[index];
   word = index == PS_KINDS - 1u;
@@ -190,40 +234,8 @@ ps_pipelines(PSTest *t, uint32_t index, const char *path) {
     layout = kind->own;
   }
 
-  compute.chain.sType      = GPU_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-  compute.chain.structSize = sizeof(compute);
-  compute.library          = kind->library;
-  compute.layout           = layout;
-  compute.entryPoint       = "from_compute";
-  REQUIRE(GPUCreateComputePipeline(t->device, &compute, &kind->compute) == GPU_OK);
-
-  color.format                   = format;
-  color.blend.writeMask          = GPU_COLOR_WRITE_ALL;
-  render.chain.sType             = GPU_STRUCTURE_TYPE_RENDER_PIPELINE_CREATE_INFO;
-  render.chain.structSize        = sizeof(render);
-  render.library                 = kind->library;
-  render.layout                  = layout;
-  render.vertexEntry             = "cover";
-  render.fragmentEntry           = "from_draw";
-  render.pColorTargets           = &color;
-  render.colorTargetCount        = 1u;
-  render.primitiveTopology       = GPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-  render.cullMode                = GPU_CULL_MODE_NONE;
-  render.multisample.sampleCount = 1u;
-  render.multisample.sampleMask  = UINT32_MAX;
-  REQUIRE(GPUCreateRenderPipeline(t->device, &render, &kind->render) == GPU_OK);
-
-  if (t->tiles) {
-    tile.chain.sType          = GPU_STRUCTURE_TYPE_TILE_PIPELINE_CREATE_INFO;
-    tile.chain.structSize     = sizeof(tile);
-    tile.library              = kind->library;
-    tile.layout               = layout;
-    tile.entryPoint           = "from_tile";
-    tile.pColorFormats        = &format;
-    tile.colorAttachmentCount = 1u;
-    tile.sampleCount          = 1u;
-    REQUIRE(GPUCreateTilePipeline(t->device, &tile, &kind->tile) == GPU_OK);
-  }
+  for (work = 0u; work < (t->tiles ? 3u : 2u); work++)
+    REQUIRE(ps_make(t, kind, layout, work, kind) == GPU_OK);
 
   free(bytecode);
   return true;
@@ -232,6 +244,94 @@ cleanup:
   fprintf(stderr, "push sizes: %s's pipelines\n", ps_kinds[index].label);
   free(bytecode);
   return false;
+}
+
+typedef struct PSRefusal {
+  char     message[512];
+  uint32_t count;
+} PSRefusal;
+
+static void
+ps_refused(GPUDevice *device, const GPUDeviceErrorInfo *error, void *user) {
+  PSRefusal *refusal = user;
+
+  (void)device;
+  snprintf(refusal->message, sizeof(refusal->message), "%s", error->message ? error->message : "");
+  refusal->count++;
+}
+
+/* the three halves' 6 bytes with layouts of other sizes and stages: one refused says so once, with the entry point,
+ * and makes nothing; one with room is taken as it is */
+static bool
+ps_checkLayouts(PSTest *t) {
+  static const char *const entries[] = {"'from_compute'", "'from_draw'", "'from_tile'"};
+  static const struct {
+    uint32_t    size;
+    bool        stage; /* the layout names the work's stage */
+    const char *says;  /* NULL: taken */
+  } cases[] = {
+    {0u,  false, "reads 6 bytes of push constants, its layout has 0"},
+    {4u,  true,  "reads 6 bytes of push constants, its layout has 4"},
+    {8u,  false, "pushConstantStages"},
+    {5u,  true,  NULL}, /* a layout of 8 */
+    {64u, true,  NULL}
+  };
+  GPUPipelineLayoutCreateInfo info = {0};
+  GPUShaderReflection         reflection;
+  GPUPipelineLayout          *layout = NULL;
+  const PSKind               *kind   = &t->kinds[2];
+  PSKind                      made;
+  PSRefusal                   refusal;
+  GPUResult                   result;
+  uint32_t                    i, work;
+  bool                        ok = true, right;
+
+  if (GPUGetShaderReflection(kind->library, &reflection) != GPU_OK)
+    return false;
+
+  GPUSetDeviceErrorCallback(t->device, ps_refused, &refusal);
+  info.chain.sType          = GPU_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  info.chain.structSize     = sizeof(info);
+  info.ppBindGroupLayouts   = kind->layout->bindGroupLayouts;
+  info.bindGroupLayoutCount = 1u;
+
+  for (work = 0u; work < (t->tiles ? 3u : 2u); work++) {
+    for (i = 0u; i < GPU_ARRAY_LEN(cases); i++) {
+      info.pushConstantSizeBytes = cases[i].size;
+      info.pushConstantStages    = cases[i].size == 0u ? 0u : reflection.pushConstantStages;
+      if (!cases[i].stage)
+        info.pushConstantStages &= work == 1u ? ~GPU_SHADER_STAGE_FRAGMENT_BIT : GPU_SHADER_STAGE_FRAGMENT_BIT;
+
+      memset(&made, 0, sizeof(made));
+      memset(&refusal, 0, sizeof(refusal));
+      result = GPUCreatePipelineLayout(t->device, &info, &layout);
+      if (result == GPU_OK)
+        result = ps_make(t, kind, layout, work, &made);
+
+      if (cases[i].says)
+        right = result == GPU_ERROR_INVALID_ARGUMENT && !made.compute && !made.render && !made.tile
+                && refusal.count == 1u && strstr(refusal.message, entries[work])
+                && strstr(refusal.message, cases[i].says);
+      else
+        right = result == GPU_OK && refusal.count == 0u && (made.compute || made.render || made.tile);
+
+      if (!right) {
+        fprintf(stderr, "push sizes: %s with a layout of %u bytes, stages 0x%x: result %d, %u errors: %s\n",
+                entries[work], cases[i].size, (unsigned)info.pushConstantStages, (int)result,
+                refusal.count, refusal.message);
+        ok = false;
+      }
+
+      GPUDestroyTilePipeline(made.tile);
+      GPUDestroyRenderPipeline(made.render);
+      GPUDestroyComputePipeline(made.compute);
+      GPUDestroyPipelineLayout(layout);
+      layout = NULL;
+    }
+  }
+
+  GPUSetDeviceErrorCallback(t->device, ps_error, t);
+  return ok;
 }
 
 static bool
@@ -496,6 +596,7 @@ main(int argc, char **argv) {
   ok = ps_checkLimits(&t);
   for (i = 0u; i < PS_KINDS; i++)
     ok = ps_pipelines(&t, i, argv[2u + i]) && ok;
+  ok = ok && ps_checkLayouts(&t);
   ok = ok && ps_run(&t);
   printf("push sizes on %s: compute, render%s: %s\n", argv[1], t.tiles ? ", tile" : " (no tile shaders)", ok ? "pass" : "fail");
 
