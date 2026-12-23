@@ -1104,8 +1104,16 @@ executionGraphEntryInfo(const ShaderEntryInfo            *entry,
   return 1;
 }
 
+/* a read-only array of fixed size is constants to HLSL, DXIL and SPIR-V: a cbuffer, a uniform block. metal and
+ * wgsl read it from storage, as every target does an unsized array or an array of buffer views */
+static bool
+uslArrayIsUniform(GPUBackend backend, const USLRuntimeResource *resource) {
+  return (backend == GPU_BACKEND_DX12 || backend == GPU_BACKEND_VULKAN)
+         && resource->hlsl_register_class == (uint32_t)'b';
+}
+
 static int
-bindingTypeFromUSLResource(const GPUShaderLibrary   *library,
+bindingTypeFromUSLResource(GPUBackend                backend,
                            const USLRuntimeResource *resource,
                            GPUBindingType           *outType) {
   uint32_t typeKind;
@@ -1122,7 +1130,7 @@ bindingTypeFromUSLResource(const GPUShaderLibrary   *library,
     case USL_RUNTIME_RESOURCE_BUFFER:
       if (resource->access != USL_RUNTIME_IMAGE_ACCESS_READ) {
         *outType = GPU_BINDING_STORAGE_BUFFER;
-      } else if (resource->type.kind == USL_RUNTIME_TYPE_ARRAY) {
+      } else if (resource->type.kind == USL_RUNTIME_TYPE_ARRAY && !uslArrayIsUniform(backend, resource)) {
         *outType = GPU_BINDING_READ_ONLY_STORAGE_BUFFER;
       } else {
         *outType = GPU_BINDING_UNIFORM_BUFFER;
@@ -1994,7 +2002,7 @@ fillShaderPTXEntry(const GPUShaderLibrary *library,
 
     if (!resource->used || resource->entry_index != entryIndex
         || resource->binding < 0
-        || !bindingTypeFromUSLResource(library, resource, &bindingType)) {
+        || !bindingTypeFromUSLResource(GPU_BACKEND_CUDA, resource, &bindingType)) {
       continue;
     }
 
@@ -2689,7 +2697,7 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
     if (arrayCount == 0u
         || !shaderVisibilityFromUSLStage(sourceResource->stage, &resourceVisibility)
         || resourceVisibility != shaderEntry->stage
-        || !bindingTypeFromUSLResource(library, sourceResource, &bindingType)
+        || !bindingTypeFromUSLResource(backend, sourceResource, &bindingType)
         || !shaderPublicBindingFromUSLResource(sourceResource,
                                                &groupIndex,
                                                &binding)

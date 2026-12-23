@@ -1,0 +1,36 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* read-only arrays of a fixed size, a struct's and scalars' whose strides are
+ * under 16 bytes, beside an unsized array and a lone struct */
+
+struct FixedPair {
+  count: uint
+  bias:  float
+}
+
+kern(64, 1, 1) fixed_arrays(inout out: [uint4] #buffer(0),
+                            pairs:     [FixedPair; 3] #buffer(1) #dynamic_offset,
+                            weights:   [float; 7] #buffer(2),
+                            rows:      [uint4; 2] #buffer(3),
+                            words:     [uint] #buffer(4),
+                            one:       FixedPair #buffer(5),
+                            gid:       uint #global_id) {
+  out[gid] = uint4(pairs[gid % 3u].count + uint(pairs[(gid + 1u) % 3u].bias),
+                   uint(weights[gid % 7u]),
+                   rows[gid & 1u][(gid >> 1u) & 3u],
+                   words[gid] + one.count + uint(one.bias))
+}

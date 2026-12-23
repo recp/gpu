@@ -1599,6 +1599,48 @@ foreach(backend IN LISTS gpu_packed_dots_runs)
     SKIP_RETURN_CODE 77 LABELS "library;${backend}" TIMEOUT 60 RUN_SERIAL TRUE)
 endforeach()
 
+# read-only arrays of a fixed size bound as each backend's shader declares them
+
+gpu_add_usl_fixtures(GPU_FIXED_ARRAYS_FIXTURE metal api-fixed-arrays
+  "${CMAKE_CURRENT_SOURCE_DIR}/fixed_arrays.usl")
+
+add_executable(gpu-fixed-arrays-test fixed_arrays.c runner.c ${GPU_FIXED_ARRAYS_FIXTURE})
+
+set_target_properties(gpu-fixed-arrays-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-fixed-arrays-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-fixed-arrays-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-fixed-arrays-test PRIVATE gpu)
+
+set(gpu_fixed_arrays_runs)
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  list(APPEND gpu_fixed_arrays_runs metal)
+endif()
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  list(APPEND gpu_fixed_arrays_runs vulkan)
+endif()
+if(GPU_BUILD_DX12 AND WIN32)
+  list(APPEND gpu_fixed_arrays_runs dx12)
+endif()
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  list(APPEND gpu_fixed_arrays_runs webgpu)
+endif()
+
+foreach(backend IN LISTS gpu_fixed_arrays_runs)
+  add_test(NAME fixed-arrays-${backend} COMMAND gpu-fixed-arrays-test ${backend} ${GPU_FIXED_ARRAYS_FIXTURE})
+  set(env)
+  if(backend STREQUAL "vulkan")
+    set(env ${gpu_tile_kernels_env})
+  endif()
+  set_tests_properties(fixed-arrays-${backend} PROPERTIES
+    ENVIRONMENT "${env}"
+    SKIP_RETURN_CODE 77 LABELS "layout;${backend}" TIMEOUT 60 RUN_SERIAL TRUE)
+endforeach()
+
 # push constant structs of 1, 2 and 6 bytes in compute, render and tile work
 
 set(GPU_USL_FIXTURE_TARGET_CAPS imageblock,tile_shader)

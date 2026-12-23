@@ -41,6 +41,8 @@ typedef struct GPUShaderResourceReflection {
   };
   uint32_t            groupIndex;
   uint32_t            binding;
+  /* as the device's own shader declares it. a read-only array of fixed size is a uniform buffer on Vulkan and D3D12,
+   * read-only storage on the others: a buffer for one on any device takes both usages */
   GPUBindingType      bindingType;
   GPUShaderStageFlags visibility;
   uint32_t            arrayCount;
