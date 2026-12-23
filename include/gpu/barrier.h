@@ -22,9 +22,10 @@ extern "C" {
 
 #include "common.h"
 
-typedef struct GPUBuffer        GPUBuffer;
-typedef struct GPUCommandBuffer GPUCommandBuffer;
-typedef struct GPUTexture       GPUTexture;
+typedef struct GPUBuffer             GPUBuffer;
+typedef struct GPUCommandBuffer      GPUCommandBuffer;
+typedef struct GPUComputePassEncoder GPUComputePassEncoder;
+typedef struct GPUTexture            GPUTexture;
 
 typedef enum GPUAccessMask {
   GPU_ACCESS_NONE           = 0,
@@ -78,6 +79,14 @@ typedef struct GPUBarrierBatch {
 GPU_EXPORT
 void
 GPUEncodeBarriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers);
+
+/* orders dispatches of one compute pass: those after it wait for those before
+ * it, with no pass ended between them. both stages are GPU_STAGE_COMPUTE.
+ * work outside the pass is ordered by GPUEncodeBarriers alone, before the pass
+ * begins or after it ends */
+GPU_EXPORT
+void
+GPUEncodeComputeBarriers(GPUComputePassEncoder *pass, const GPUBarrierBatch *barriers);
 
 /* transitions every mip and layer of a texture. */
 GPU_EXPORT

@@ -106,6 +106,10 @@ typedef struct GPUComputeApi {
                            uint32_t               dispatchCount,
                            uint32_t               strideBytes);
 
+  /* optional: barriers inside the pass, where the command buffer's own
+   * (GPURenderPassApi.encodeBarriers) can't be recorded in it */
+  void (*encodeBarriers)(GPUComputePassEncoder *enc, const GPUBarrierBatch *barriers);
+
   void (*endEncoding)(GPUComputePassEncoder *enc);
 } GPUComputeApi;
 

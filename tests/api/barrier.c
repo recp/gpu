@@ -25,6 +25,7 @@ static const GPUBarrierBatch  *gLastBarrierBatch;
 static GPUBarrierBatch         gCapturedBarrierBatch;
 static GPUTextureBarrier       gCapturedTextureBarrier;
 static uint32_t                gBarrierForwardCount;
+static uint32_t                gPassBarrierCount;
 static uint32_t                gBarrierErrorCount;
 static const char             *gBarrierErrorMessage;
 
@@ -279,6 +280,97 @@ done:
   return ok;
 }
 
+static void
+count_pass_barriers(GPUComputePassEncoder *pass, const GPUBarrierBatch *barriers) {
+  gPassBarrierCount++;
+  count_barriers(pass->_cmdb, barriers);
+}
+
+/* barriers inside a compute pass: compute stages only, not after its end, by
+ * the backend's own way or else the command buffer's */
+static int
+check_compute_pass_barrier(GPUDevice *device) {
+  GPUBufferCreateInfo   bufferInfo = {0};
+  GPUBufferBarrier      barrier    = {0};
+  GPUBarrierBatch       batch      = {0};
+  GPUQueue              queue      = {0};
+  GPUCommandBuffer      cmdb       = {0};
+  GPUComputePassEncoder pass       = {0};
+  GPUBuffer            *buffer     = NULL;
+  GPUApi               *api;
+
+  void (*savedPass)(GPUComputePassEncoder *, const GPUBarrierBatch *);
+  void (*savedCommand)(GPUCommandBuffer *, const GPUBarrierBatch *);
+
+  int ok;
+
+  if (!(api = deviceApi(device)))
+    return 0;
+
+  bufferInfo.chain.sType      = GPU_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  bufferInfo.chain.structSize = sizeof(bufferInfo);
+  bufferInfo.sizeBytes        = 256u;
+  bufferInfo.usage            = GPU_BUFFER_USAGE_STORAGE;
+
+  if (GPUCreateBuffer(device, &bufferInfo, &buffer) != GPU_OK || !buffer)
+    return 0;
+
+  savedPass                      = api->compute.encodeBarriers;
+  savedCommand                   = api->renderPass.encodeBarriers;
+  api->compute.encodeBarriers    = count_pass_barriers;
+  api->renderPass.encodeBarriers = count_barriers;
+  gBarrierForwardCount           = 0u;
+  gPassBarrierCount              = 0u;
+
+  queue._device       = device;
+  cmdb._queue         = &queue;
+  cmdb._activeEncoder = true;
+  pass._cmdb          = &cmdb;
+
+  barrier.buffer           = buffer;
+  barrier.srcAccess        = GPU_ACCESS_SHADER_WRITE;
+  barrier.dstAccess        = GPU_ACCESS_SHADER_READ;
+  barrier.sizeBytes        = 256u;
+  batch.pBufferBarriers    = &barrier;
+  batch.bufferBarrierCount = 1u;
+  batch.srcStages          = GPU_STAGE_COMPUTE;
+  batch.dstStages          = GPU_STAGE_COMPUTE;
+
+  GPUEncodeComputeBarriers(NULL, &batch);
+  GPUEncodeBarriers(&cmdb, &batch);
+  GPUEncodeComputeBarriers(&pass, &batch);
+  ok = gBarrierForwardCount == 1u && gPassBarrierCount == 1u;
+
+  batch.dstStages = GPU_STAGE_COMPUTE | GPU_STAGE_FRAGMENT;
+  GPUEncodeComputeBarriers(&pass, &batch);
+  batch.dstStages = GPU_STAGE_COMPUTE;
+  batch.srcStages = GPU_STAGE_TRANSFER;
+  GPUEncodeComputeBarriers(&pass, &batch);
+  batch.srcStages          = GPU_STAGE_COMPUTE;
+  batch.bufferBarrierCount = 0u;
+  GPUEncodeComputeBarriers(&pass, &batch);
+  batch.bufferBarrierCount = 1u;
+  ok = ok && gBarrierForwardCount == 1u;
+
+  api->compute.encodeBarriers = NULL;
+  GPUEncodeComputeBarriers(&pass, &batch);
+  ok = ok && gBarrierForwardCount == 2u && gPassBarrierCount == 1u && gLastBarrierCmdb == &cmdb;
+
+  pass._ended = true;
+  GPUEncodeComputeBarriers(&pass, &batch);
+  ok = ok && gBarrierForwardCount == 2u;
+
+  api->compute.encodeBarriers    = savedPass;
+  api->renderPass.encodeBarriers = savedCommand;
+  GPUDestroyBuffer(buffer);
+
+  if (!ok)
+    fprintf(stderr, "compute pass barrier test failed (%u forwarded, %u by the pass)\n",
+            gBarrierForwardCount, gPassBarrierCount);
+
+  return ok;
+}
+
 static int
 check_mipmap_barrier(GPUDevice *device) {
   GPUTexture        texture = {0};
@@ -363,5 +455,5 @@ check_mipmap_barrier(GPUDevice *device) {
 
 int
 gpu_test_barrier(GPUDevice *device) {
-  return check_barrier_forwarding(device) && check_mipmap_barrier(device);
+  return check_barrier_forwarding(device) && check_mipmap_barrier(device) && check_compute_pass_barrier(device);
 }

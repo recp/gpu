@@ -651,6 +651,39 @@ mt_dispatchIndirect(GPUComputePassEncoder *enc,
 
 GPU_HIDE
 void
+mt_computeBarriers(GPUComputePassEncoder *enc, const GPUBarrierBatch *barriers) {
+  MTComputeEncoder *native;
+#if MT_HAS_METAL4
+  uint64_t          visibility;
+#endif
+
+  if (!(native = mt_computeEncoder(enc))) {
+    return;
+  }
+#if MT_HAS_METAL4
+  if (native->modern) {
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+      visibility = MTL4VisibilityOptionDevice;
+
+      if (barriers->aliasingBarrierCount) {
+        visibility |= MTL4VisibilityOptionResourceAlias;
+      }
+
+      [(id<MTL4ComputeCommandEncoder>)native->modern barrierAfterEncoderStages:MTLStageDispatch
+                                                           beforeEncoderStages:MTLStageDispatch
+                                                             visibilityOptions:visibility];
+    }
+
+    return;
+  }
+#endif
+  [native->classic memoryBarrierWithScope:barriers->textureBarrierCount || barriers->aliasingBarrierCount
+                                            ? MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+                                            : MTLBarrierScopeBuffers];
+}
+
+GPU_HIDE
+void
 mt_endComputeEncoding(GPUComputePassEncoder *enc) {
   MTComputeEncoder *native;
 
@@ -705,5 +738,6 @@ mt_initCompute(GPUComputeApi *api) {
   api->pushConstants            = mt_computePushConstants;
   api->dispatch                 = mt_dispatch;
   api->dispatchIndirect         = mt_dispatchIndirect;
+  api->encodeBarriers           = mt_computeBarriers;
   api->endEncoding              = mt_endComputeEncoding;
 }

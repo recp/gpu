@@ -280,15 +280,30 @@ barrierBatchError(GPUDevice *device, const GPUBarrierBatch *barriers) {
   return NULL;
 }
 
+/* barriers between passes: a command buffer still recorded, no pass begun */
+static inline bool
+betweenPasses(const GPUCommandBuffer *cmdb) {
+  return cmdb && !cmdb->_submitted && !cmdb->_activeEncoder;
+}
+
+/* a batch handed to the backend: inside pass if there is one */
 static void
-gpu_encodeBarriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers) {
+forwardBarriers(GPUApi                *api,
+                GPUCommandBuffer      *cmdb,
+                GPUComputePassEncoder *pass,
+                const GPUBarrierBatch *barriers) {
+  if (pass && api->compute.encodeBarriers) {
+    api->compute.encodeBarriers(pass, barriers);
+  } else if (api->renderPass.encodeBarriers) {
+    api->renderPass.encodeBarriers(cmdb, barriers);
+  }
+}
+
+static void
+gpu_encodeBarriers(GPUCommandBuffer *cmdb, GPUComputePassEncoder *pass, const GPUBarrierBatch *barriers) {
   GPUDevice  *device;
   GPUApi     *api;
   const char *error;
-
-  if (!cmdb || cmdb->_submitted || cmdb->_activeEncoder) {
-    return;
-  }
 
   device = cmdb->_queue ? cmdb->_queue->_device : NULL;
 
@@ -296,6 +311,11 @@ gpu_encodeBarriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers) {
    * without hazard tracking (Metal 4, Vulkan, DX12) then race */
   if ((error = barrierBatchError(device, barriers))) {
     deviceRecordValidationError(device, error);
+    return;
+  }
+
+  if (pass && (barriers->srcStages != GPU_STAGE_COMPUTE || barriers->dstStages != GPU_STAGE_COMPUTE)) {
+    deviceRecordValidationError(device, "GPUEncodeComputeBarriers: a stage other than GPU_STAGE_COMPUTE");
     return;
   }
 
@@ -307,8 +327,7 @@ gpu_encodeBarriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers) {
     return;
   }
 
-  if (!(api = deviceApi(device))
-      || !api->renderPass.encodeBarriers) {
+  if (!(api = deviceApi(device))) {
     return;
   }
 
@@ -323,18 +342,28 @@ gpu_encodeBarriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers) {
     allocated = NULL;
     batch     = imageBufferBarriers(barriers, &extended, storage, GPU_ARRAY_LEN(storage), &allocated);
 
-    api->renderPass.encodeBarriers(cmdb, batch ? batch : barriers);
+    forwardBarriers(api, cmdb, pass, batch ? batch : barriers);
     free(allocated);
     return;
   }
 
-  api->renderPass.encodeBarriers(cmdb, barriers);
+  forwardBarriers(api, cmdb, pass, barriers);
 }
 
 GPU_EXPORT
 void
 GPUEncodeBarriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers) {
-  gpu_encodeBarriers(cmdb, barriers);
+  if (betweenPasses(cmdb)) {
+    gpu_encodeBarriers(cmdb, NULL, barriers);
+  }
+}
+
+GPU_EXPORT
+void
+GPUEncodeComputeBarriers(GPUComputePassEncoder *pass, const GPUBarrierBatch *barriers) {
+  if (pass && !pass->_ended && pass->_cmdb) {
+    gpu_encodeBarriers(pass->_cmdb, pass, barriers);
+  }
 }
 
 GPU_EXPORT
@@ -346,7 +375,7 @@ GPUTransitionTexture(GPUCommandBuffer *cmdb,
   GPUTextureBarrier textureBarrier = {0};
   GPUBarrierBatch   barrierBatch   = {0};
 
-  if (!texture) {
+  if (!texture || !betweenPasses(cmdb)) {
     return;
   }
 
@@ -361,5 +390,5 @@ GPUTransitionTexture(GPUCommandBuffer *cmdb,
   barrierBatch.dstStages           = textureAccessStages(dstAccess, false);
   barrierBatch.textureBarrierCount = 1u;
 
-  gpu_encodeBarriers(cmdb, &barrierBatch);
+  gpu_encodeBarriers(cmdb, NULL, &barrierBatch);
 }

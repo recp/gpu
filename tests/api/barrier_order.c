@@ -21,6 +21,7 @@
  *             the reader's begins TRANSFER_WRITE -> SHADER_READ (a layer's life)
  *   direct:   the reader's begins SHADER_WRITE -> SHADER_READ
  *   same:     one command buffer, SHADER_WRITE -> SHADER_READ between
+ *   pass:     one compute pass, SHADER_WRITE -> SHADER_READ inside it
  * each submitted without a CPU wait between. any texel the reader saw before
  * the writer wrote it reads 0. 'unordered' (no barrier) is reported, not
  * checked: it shows whether this device would race at all. then
@@ -41,10 +42,11 @@ typedef enum BOOrder {
   BO_UNORDERED,
   BO_CHAIN,
   BO_DIRECT,
-  BO_SAME
+  BO_SAME,
+  BO_PASS
 } BOOrder;
 
-static const char *const bo_names[] = {"unordered", "chain", "direct", "same"};
+static const char *const bo_names[] = {"unordered", "chain", "direct", "same", "pass"};
 
 typedef struct BOTest {
   GPUDevice          *device;
@@ -104,15 +106,48 @@ bo_group(BOTest *t, uint32_t index, GPUBindingType type, GPUTextureView *view, G
 }
 
 static void
+bo_dispatchInPass(GPUComputePassEncoder *pass, GPUComputePipeline *pipeline, GPUBindGroup *group) {
+  GPUBindComputePipeline(pass, pipeline);
+  GPUBindComputeGroup(pass, 0u, group, 0u, NULL);
+  GPUDispatch(pass, BO_SIZE / 8u, BO_SIZE / 8u, 1u);
+}
+
+static void
 bo_dispatch(GPUCommandBuffer *cmdb, GPUComputePipeline *pipeline, GPUBindGroup *group) {
   GPUComputePassEncoder *pass;
 
   if (!(pass = GPUBeginComputePass(cmdb, "barrier-order")))
     return;
 
-  GPUBindComputePipeline(pass, pipeline);
-  GPUBindComputeGroup(pass, 0u, group, 0u, NULL);
-  GPUDispatch(pass, BO_SIZE / 8u, BO_SIZE / 8u, 1u);
+  bo_dispatchInPass(pass, pipeline, group);
+  GPUEndComputePass(pass);
+}
+
+/* the write and the read in one pass, ordered by the pass's own barrier */
+
+static void
+bo_dispatchBoth(BOTest *t, GPUCommandBuffer *cmdb, GPUTexture *texture, GPUBindGroup *writeGroup,
+                GPUBindGroup *readGroup) {
+  GPUTextureBarrier      edge  = {0};
+  GPUBarrierBatch        batch = {0};
+  GPUComputePassEncoder *pass;
+
+  if (!(pass = GPUBeginComputePass(cmdb, "barrier-order-pass")))
+    return;
+
+  edge.texture              = texture;
+  edge.srcAccess            = GPU_ACCESS_SHADER_WRITE;
+  edge.dstAccess            = GPU_ACCESS_SHADER_READ;
+  edge.mipCount             = 1u;
+  edge.layerCount           = 1u;
+  batch.pTextureBarriers    = &edge;
+  batch.srcStages           = GPU_STAGE_COMPUTE;
+  batch.dstStages           = GPU_STAGE_COMPUTE;
+  batch.textureBarrierCount = 1u;
+
+  bo_dispatchInPass(pass, t->write, writeGroup);
+  GPUEncodeComputeBarriers(pass, &batch);
+  bo_dispatchInPass(pass, t->read, readGroup);
   GPUEndComputePass(pass);
 }
 
@@ -179,7 +214,11 @@ bo_run(BOTest *t, BOOrder order) {
 
   if (ok) {
     GPUTransitionTexture(writer, texture, GPU_ACCESS_NONE, GPU_ACCESS_SHADER_WRITE);
-    bo_dispatch(writer, t->write, writeGroup);
+
+    if (order == BO_PASS)
+      bo_dispatchBoth(t, writer, texture, writeGroup, readGroup);
+    else
+      bo_dispatch(writer, t->write, writeGroup);
 
     if (order == BO_CHAIN)
       GPUTransitionTexture(writer, texture, GPU_ACCESS_SHADER_WRITE, GPU_ACCESS_TRANSFER_WRITE);
@@ -187,6 +226,9 @@ bo_run(BOTest *t, BOOrder order) {
     if (order == BO_SAME) {
       GPUTransitionTexture(writer, texture, GPU_ACCESS_SHADER_WRITE, GPU_ACCESS_SHADER_READ);
       bo_dispatch(writer, t->read, readGroup);
+    }
+
+    if (order == BO_SAME || order == BO_PASS) {
       ok = bo_submit(t, writer, fence) == GPU_OK;
     } else {
       ok = bo_submit(t, writer, written) == GPU_OK
@@ -213,7 +255,7 @@ bo_run(BOTest *t, BOOrder order) {
 
   /* a reader that raced ahead: the writer done before its texture goes */
 
-  if (order != BO_SAME && written)
+  if (order != BO_SAME && order != BO_PASS && written)
     (void)GPUWaitFence(written, UINT64_MAX);
 
   for (i = 0u, missing = 0u; ok && i < BO_TEXELS; i++)
@@ -296,7 +338,7 @@ main(int argc, char **argv) {
   GPUInstance        *instance = NULL;
   GPUAdapter         *adapter  = NULL;
   uint32_t            work[4] = {BO_WORK, 0u, 0u, 0u};
-  uint32_t            rounds, round, order, missing, raced[4] = {0};
+  uint32_t            rounds, round, order, missing, raced[5] = {0};
   bool                ok;
 
   if (argc < 3) {
@@ -330,7 +372,7 @@ main(int argc, char **argv) {
     fprintf(stderr, "barrier order: setup failed\n");
   } else {
     for (round = 0u; ok && round < rounds; round++) {
-      for (order = BO_UNORDERED; ok && order <= BO_SAME; order++) {
+      for (order = BO_UNORDERED; ok && order <= BO_PASS; order++) {
         if ((missing = bo_run(&t, (BOOrder)order)) == UINT32_MAX) {
           fprintf(stderr, "barrier order: %s: run failed\n", bo_names[order]);
           ok = false;
@@ -344,15 +386,15 @@ main(int argc, char **argv) {
       }
     }
 
-    for (order = BO_CHAIN; order <= BO_SAME; order++)
+    for (order = BO_CHAIN; order <= BO_PASS; order++)
       ok = ok && raced[order] == 0u;
 
     ok = bo_waitIdle(&t, false) && ok;
     ok = bo_waitIdle(&t, true) && ok;
   }
 
-  printf("barrier order (%u rounds; unordered raced %u, chain %u, direct %u, same %u): %s\n", rounds,
-         raced[BO_UNORDERED], raced[BO_CHAIN], raced[BO_DIRECT], raced[BO_SAME], ok ? "ok" : "FAILED");
+  printf("barrier order (%u rounds; unordered raced %u, chain %u, direct %u, same %u, pass %u): %s\n", rounds,
+         raced[BO_UNORDERED], raced[BO_CHAIN], raced[BO_DIRECT], raced[BO_SAME], raced[BO_PASS], ok ? "ok" : "FAILED");
 
   GPUDestroyBuffer(t.out);
   GPUDestroyBuffer(t.work);
