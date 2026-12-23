@@ -963,6 +963,23 @@ mt_poolResidencySet(GPUDeviceMT *deviceMT) {
   return deviceMT && deviceMT->resourcePool ? deviceMT->resourcePool->resident : nil;
 }
 
+/* the heaps stay mapped while nothing runs (imported.m) */
+
+GPU_HIDE
+void
+mt_askPool(GPUDeviceMT *deviceMT) {
+  MTResourcePool *pool;
+
+  if (!(pool = deviceMT->resourcePool) || !pool->resident)
+    return;
+
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    os_unfair_lock_lock(&pool->residentLock);
+    [(id<MTLResidencySet>)pool->resident requestResidency];
+    os_unfair_lock_unlock(&pool->residentLock);
+  }
+}
+
 /* whether heap is one of the pool's, resident through that set: a command
  * buffer asks once a heap */
 

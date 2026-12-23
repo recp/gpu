@@ -18,7 +18,13 @@
  * pool's heaps. once a few command buffers used it, it joins one residency set
  * every queue holds: command buffers then say nothing about it. what goes
  * unused for a while leaves the set, so two large ones taking turns needn't
- * both fit, and comes back once it's used as often again. */
+ * both fit, and comes back once it's used as often again.
+ *
+ * Metal unmaps what no work used for a second or two, the queues' sets
+ * included, and the next command buffer waits for all of it: 17-44 ms for 2 GB
+ * on M6, before its first dispatch. for a while after the device's last work
+ * the sets are asked for twice a second, 8 us each time, unless the system is
+ * short of memory. */
 
 #include "../common.h"
 
@@ -26,7 +32,9 @@
 
 enum {
   MT_IMPORT_USES  = 5,  /* joining the set costs several submissions on M6 */
-  MT_IMPORT_LEAVE = 64  /* command buffers */
+  MT_IMPORT_LEAVE = 64, /* command buffers */
+  MT_IMPORT_TURN  = 500, /* ms: one without work asks */
+  MT_IMPORT_TURNS = 240  /* two minutes after the last work */
 };
 
 @interface MTImported : NSObject {
@@ -43,9 +51,17 @@ enum {
 struct MTImports {
   id<MTLResidencySet> set; /* made with the first one to join */
   MTImported         *first;
+  GPUDeviceMT        *deviceMT; /* NULL once it goes */
+  dispatch_source_t   timer;    /* made with the set, holds the imports till its cancel handler */
+  dispatch_source_t   pressure;
   uint64_t            swept;
+  uint64_t            latest; /* the last command buffer using any of them */
+  uint64_t            turned; /* the same at the timer's last turn */
+  uint32_t            idle;   /* turns since */
+  bool                asking; /* the timer is set */
+  bool                scarce; /* memory, by the system */
   os_unfair_lock      lock;
-  atomic_uint         refs; /* the device's and one an import */
+  atomic_uint         refs; /* the device's, the timer's and one an import */
 };
 
 static void
@@ -56,6 +72,22 @@ mt__unrefImports(MTImports *imports) {
   if (@available(macOS 26.0, iOS 26.0, *))
     [imports->set release];
   free(imports);
+}
+
+/* under the lock */
+static void
+mt__setImportTimer(MTImports *imports, bool on) {
+  dispatch_time_t first;
+  uint64_t        turn;
+
+  if (!imports->timer || imports->asking == on)
+    return;
+
+  turn            = MT_IMPORT_TURN * NSEC_PER_MSEC;
+  first           = on ? dispatch_time(DISPATCH_TIME_NOW, (int64_t)turn) : DISPATCH_TIME_FOREVER;
+  imports->asking = on;
+  imports->idle   = 0u;
+  dispatch_source_set_timer(imports->timer, first, on ? turn : DISPATCH_TIME_FOREVER, turn / 10u);
 }
 
 @implementation MTImported
@@ -72,6 +104,8 @@ mt__unrefImports(MTImports *imports) {
         [imports->set removeAllocation:buffer];
         [imports->set commit];
       }
+      if (!imports->first)
+        mt__setImportTimer(imports, false);
       os_unfair_lock_unlock(&imports->lock);
       mt__unrefImports(imports);
     }
@@ -81,6 +115,61 @@ mt__unrefImports(MTImports *imports) {
   [super dealloc];
 }
 @end
+
+static void
+mt__askImports(MTImports *imports) {
+  os_unfair_lock_lock(&imports->lock);
+  if (imports->turned != imports->latest) {
+    imports->turned = imports->latest;
+    imports->idle   = 0u;
+  } else if (!imports->deviceMT || imports->scarce || ++imports->idle > MT_IMPORT_TURNS) {
+    mt__setImportTimer(imports, false);
+  } else if (@available(macOS 26.0, iOS 26.0, *)) {
+    [imports->set requestResidency];
+    mt_askPool(imports->deviceMT);
+  }
+  os_unfair_lock_unlock(&imports->lock);
+}
+
+static void
+mt__makeImportTimer(MTImports *imports) {
+  const uintptr_t   levels = DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN
+                             | DISPATCH_MEMORYPRESSURE_CRITICAL;
+  dispatch_queue_t  queue;
+  dispatch_source_t timer, pressure;
+
+  queue    = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+  timer    = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0u, 0u, queue);
+  pressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0u, levels, queue);
+  if (!timer || !pressure) {
+    if (timer)
+      dispatch_release(timer);
+    if (pressure)
+      dispatch_release(pressure);
+    return;
+  }
+
+  atomic_fetch_add_explicit(&imports->refs, 2u, memory_order_relaxed);
+  dispatch_source_set_event_handler(timer, ^{
+    mt__askImports(imports);
+  });
+  dispatch_source_set_cancel_handler(timer, ^{
+    mt__unrefImports(imports);
+  });
+  dispatch_source_set_event_handler(pressure, ^{
+    os_unfair_lock_lock(&imports->lock);
+    imports->scarce = dispatch_source_get_data(pressure) != DISPATCH_MEMORYPRESSURE_NORMAL;
+    os_unfair_lock_unlock(&imports->lock);
+  });
+  dispatch_source_set_cancel_handler(pressure, ^{
+    mt__unrefImports(imports);
+  });
+  imports->timer    = timer;
+  imports->pressure = pressure;
+  dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0u);
+  dispatch_activate(timer);
+  dispatch_activate(pressure);
+}
 
 /* the set, on every queue, with the first import to join */
 static bool
@@ -100,6 +189,7 @@ mt__openImports(GPUDeviceMT *deviceMT, MTImports *imports) API_AVAILABLE(macos(2
 
   for (i = 0u; i < deviceMT->nCreatedQueues; i++)
     [(id<MTL4CommandQueue>)mt_commandQueue(deviceMT->createdQueues[i])->modern addResidencySet:imports->set];
+  mt__makeImportTimer(imports);
   return true;
 }
 
@@ -176,6 +266,10 @@ mt_useImported(GPUDeviceMT *deviceMT, GPUBuffer *buffer, uint64_t command) {
     /* recorded side by side, an older one may come later */
     if (import->seen < command)
       import->seen = command;
+    if (imports->latest < command)
+      imports->latest = command;
+    if (!imports->asking && !imports->scarce)
+      mt__setImportTimer(imports, true);
     [import retain];
     if (command > imports->swept + MT_IMPORT_LEAVE)
       mt__sweepImports(imports, command);
@@ -199,7 +293,8 @@ mt_initImports(GPUDeviceMT *deviceMT) {
   if (deviceMT->commandMode != MTCommandMode4 || !(imports = calloc(1, sizeof(*imports))))
     return;
 
-  imports->lock = OS_UNFAIR_LOCK_INIT;
+  imports->lock     = OS_UNFAIR_LOCK_INIT;
+  imports->deviceMT = deviceMT;
   atomic_init(&imports->refs, 1u);
   deviceMT->imports = imports;
 }
@@ -208,10 +303,28 @@ mt_initImports(GPUDeviceMT *deviceMT) {
 GPU_HIDE
 void
 mt_destroyImports(GPUDeviceMT *deviceMT) {
-  if (!deviceMT->imports)
+  MTImports        *imports;
+  dispatch_source_t timer, pressure;
+
+  if (!(imports = deviceMT->imports))
     return;
 
-  mt__unrefImports(deviceMT->imports);
+  /* a turn in progress is over once the lock is here */
+  os_unfair_lock_lock(&imports->lock);
+  imports->deviceMT = NULL;
+  timer             = imports->timer;
+  pressure          = imports->pressure;
+  imports->timer    = NULL;
+  imports->pressure = NULL;
+  os_unfair_lock_unlock(&imports->lock);
+
+  if (timer) {
+    dispatch_source_cancel(timer);
+    dispatch_source_cancel(pressure);
+    dispatch_release(timer);
+    dispatch_release(pressure);
+  }
+  mt__unrefImports(imports);
   deviceMT->imports = NULL;
 }
 

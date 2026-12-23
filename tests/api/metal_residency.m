@@ -468,6 +468,35 @@ copy_imported(GPUQueue *queue, GPUFence *fence, GPUBuffer **src, GPUBuffer *read
 
 /* memory imported and used again and again is in no command buffer's own set, leaves the queues' while another import
  * is used, comes back with use, stays till the last one using it is done, and is let go then */
+/* requests for a set to stay resident, by any thread */
+static atomic_uint kAsked;
+static void      (*kAsk)(id, SEL);
+
+static void
+count_ask(id set, SEL name) {
+  atomic_fetch_add_explicit(&kAsked, 1u, memory_order_relaxed);
+  kAsk(set, name);
+}
+
+static bool
+watch_asks(GPUDevice *device) {
+  MTLResidencySetDescriptor *desc;
+  id<MTLResidencySet>        set;
+  Method                     ask;
+
+  desc = [MTLResidencySetDescriptor new];
+  set  = [((GPUDeviceMT *)device->_priv)->device newResidencySetWithDescriptor:desc error:NULL];
+  [desc release];
+  if (!set || !(ask = class_getInstanceMethod(object_getClass(set), @selector(requestResidency)))) {
+    [set release];
+    return false;
+  }
+  if (!kAsk)
+    kAsk = (void (*)(id, SEL))method_setImplementation(ask, (IMP)count_ask);
+  [set release];
+  return true;
+}
+
 static bool
 check_imported(GPUAdapter *adapter) {
   enum { USES = 8, OTHERS = 200, BYTES = 4096 };
@@ -482,7 +511,7 @@ check_imported(GPUAdapter *adapter) {
   uint8_t               *bytes       = NULL;
   size_t                 page        = (size_t)getpagesize();
   uint32_t               i;
-  bool                   correct     = false, released;
+  bool                   correct     = false, asked = true, released, quiet;
 
   if (!GPUIsFeatureSupported(adapter, GPU_FEATURE_BUFFER_HOST_MEMORY_EXT))
     return true;
@@ -528,7 +557,16 @@ check_imported(GPUAdapter *adapter) {
         goto cleanup;
     }
     finish_pending(queue);
-    correct = true;
+
+    /* used a moment ago, it's asked for while nothing runs */
+    if (((GPUDeviceMT *)device->_priv)->commandMode == MTCommandMode4) {
+      if (!watch_asks(device))
+        goto cleanup;
+      atomic_store(&kAsked, 0u);
+      usleep(2600000u);
+      asked = atomic_load(&kAsked) >= 2u;
+    }
+    correct = asked;
 
 cleanup:
     GPUDestroyBuffer(imported[0]);
@@ -540,8 +578,14 @@ cleanup:
   GPUDestroyFence(fence);
   GPUDestroyDevice(device);
   free(bytes);
-  printf("residency: imported memory=%s released=%s\n", correct ? "pass" : "fail", released ? "pass" : "fail");
-  return correct && released;
+
+  /* and by nobody once the device went */
+  atomic_store(&kAsked, 0u);
+  usleep(1000000u);
+  quiet = !atomic_load(&kAsked);
+  printf("residency: imported memory=%s asked=%s released=%s quiet=%s\n", correct ? "pass" : "fail",
+         asked ? "pass" : "fail", released ? "pass" : "fail", quiet ? "pass" : "fail");
+  return correct && released && quiet;
 }
 
 static GPUTexture*
