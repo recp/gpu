@@ -366,50 +366,10 @@ mt__addResident(MTCommandBuffer *native, id allocation) {
   }
 }
 
-/* building a set costs several submissions on M6: memory used by a few
- * command buffers goes in their own sets. one encoder builds, concurrent
- * ones never wait. */
-static id
-mt__hostResidency(id<MTLDevice> device, GPUBuffer *buffer) {
-  enum { BUILD = 5u, READY = BUILD + 1u };
-  MTLResidencySetDescriptor *desc;
-  id<MTLResidencySet>        set;
-  uint32_t                   uses;
-
-  uses = __atomic_load_n(&buffer->_residencyUses, __ATOMIC_ACQUIRE);
-  if (uses == READY)
-    return buffer->_residency;
-
-  if (uses >= BUILD
-      || !__atomic_compare_exchange_n(&buffer->_residencyUses, &uses, uses + 1u, false,
-                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)
-      || uses + 1u != BUILD)
-    return nil;
-
-  if (@available(macOS 26.0, iOS 26.0, *)) {
-    if (!(desc = [MTLResidencySetDescriptor new]))
-      return nil;
-
-    desc.initialCapacity = 1u;
-    set = [device newResidencySetWithDescriptor:desc error:NULL];
-    [desc release];
-    if (!set)
-      return nil;
-
-    [set addAllocation:(id<MTLBuffer>)buffer->_priv];
-    [set commit];
-    buffer->_residency = set;
-    __atomic_store_n(&buffer->_residencyUses, READY, __ATOMIC_RELEASE);
-    return set;
-  }
-
-  return nil;
-}
-
 GPU_HIDE
 void
 mt_meetBuffer(GPUCommandBuffer *cmdb, MTCommandBuffer *native, GPUBuffer *buffer) {
-  id set;
+  id held;
 
   /* every queue holds the pool's heaps: only the buffer's space there is kept until the GPU is done */
   if (buffer->_pooled && native->modern) {
@@ -419,18 +379,15 @@ mt_meetBuffer(GPUCommandBuffer *cmdb, MTCommandBuffer *native, GPUBuffer *buffer
     return;
   }
 
-  /* imported memory is in no heap: its own set saves adding it to every
-   * command buffer's. the buffer may go once recorded, so the set is held;
-   * room for the hold comes first, as failing leaves the other way open */
-  set = buffer->_hostImported && native->modern
-          ? mt__hostResidency(((GPUDeviceMT *)cmdb->_queue->_device->_priv)->device, buffer) : nil;
-  if (set && mt__reserveHeld(native)) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
-      if (mt__residencyFirstUse(native, set)) {
-        native->heldObjects[native->heldObjectCount++] = [set retain];
-        [native->modern useResidencySet:set];
-      }
-    }
+  /* imported memory is in no heap: every queue holds it too once it's used
+   * again and again. the buffer may go once recorded, so that is held; room
+   * for the hold comes first, as failing leaves the other way open */
+  if (buffer->_hostImported && native->modern && mt__reserveHeld(native)
+      && (held = mt_useImported((GPUDeviceMT *)cmdb->_queue->_device->_priv, buffer, native->serial))) {
+    if (mt__residencyFirstUse(native, held))
+      native->heldObjects[native->heldObjectCount++] = held;
+    else
+      [held release];
   } else {
     mt_useAllocation(cmdb, buffer->_priv);
   }

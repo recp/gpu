@@ -55,6 +55,7 @@ static ReleaseState kHeld;
 static ReleaseState kBusy;
 static ReleaseState kKept;
 static ReleaseState kApart;
+static ReleaseState kImported;
 static char         kReleaseKey;
 
 @implementation ReleaseObserver
@@ -410,6 +411,136 @@ cleanup:
   printf("residency: discarded unused pool=%u native releases=%u/%u result=%s\n",
          RESIDENCY_COMMANDS, atomic_load_explicit(&kDiscarded.count, memory_order_acquire),
          RESIDENCY_COMMANDS * 3u, correct && released ? "pass" : "fail");
+  return correct && released;
+}
+
+/* a command buffer copying 'src', whose bytes are payload(i)'s; 'apart': src is in its own set, not in the queues'.
+ * 'last': the source goes once that is recorded */
+static bool
+copy_imported(GPUQueue *queue, GPUFence *fence, GPUBuffer **src, GPUBuffer *readback, uint8_t *bytes, uint32_t size,
+              uint32_t i, bool apart, bool last) {
+  GPUQueueSubmitInfo      submit = {0};
+  GPUBufferCopyRegion     copy   = {.sizeBytes = size};
+  GPUCommandBuffer       *command;
+  GPUTransferPassEncoder *pass;
+  const uint8_t          *copied = GPUGetBufferHostAddress(readback);
+  uint32_t                j;
+
+  for (j = 0u; j < size; j++)
+    bytes[j] = payload(j, i);
+
+  if (!copied || GPUAcquireCommandBuffer(queue, "imported", &command) != GPU_OK
+      || !(pass = GPUBeginTransferPass(command, "read")))
+    return false;
+  GPUCopyBufferToBuffer(pass, *src, readback, &copy);
+  GPUEndTransferPass(pass);
+
+#if MT_HAS_METAL4
+  MTCommandBuffer *native = mt_commandBuffer(command);
+
+  if (native->mode == MTCommandMode4 && mt_commandQueue(queue)->poolResidency
+      && (native->residencyEntries != 0u) != apart) {
+    fprintf(stderr, "imported use %u: %u entries\n", i, native->residencyEntries);
+    return false;
+  }
+#endif
+
+  if (last) {
+    GPUDestroyBuffer(*src);
+    *src = NULL;
+    if (atomic_load_explicit(&kImported.count, memory_order_acquire))
+      return false;
+  }
+
+  submit.ppCommandBuffers   = &command;
+  submit.commandBufferCount = 1u;
+  submit.fence              = fence;
+  GPUResetFence(fence);
+  if (GPUQueueSubmit(queue, &submit) != GPU_OK || GPUWaitFence(fence, UINT64_C(5000000000)) != GPU_OK)
+    return false;
+
+  for (j = 0u; j < size; j++) {
+    if (copied[j] != payload(j, i))
+      return false;
+  }
+  return true;
+}
+
+/* memory imported and used again and again is in no command buffer's own set, leaves the queues' while another import
+ * is used, comes back with use, stays till the last one using it is done, and is let go then */
+static bool
+check_imported(GPUAdapter *adapter) {
+  enum { USES = 8, OTHERS = 200, BYTES = 4096 };
+  const GPUFeature       features[]  = {GPU_FEATURE_BUFFER_HOST_MEMORY_EXT};
+  GPUDeviceCreateInfo    wanted      = {0};
+  GPUBufferHostMemoryEXT host        = {0};
+  GPUBufferCreateInfo    info        = {0};
+  GPUDevice             *device      = NULL;
+  GPUBuffer             *imported[2] = {0}, *readback = NULL;
+  GPUFence              *fence       = NULL;
+  GPUQueue              *queue;
+  uint8_t               *bytes       = NULL;
+  size_t                 page        = (size_t)getpagesize();
+  uint32_t               i;
+  bool                   correct     = false, released;
+
+  if (!GPUIsFeatureSupported(adapter, GPU_FEATURE_BUFFER_HOST_MEMORY_EXT))
+    return true;
+
+  @autoreleasepool {
+    wanted.required.pFeatures    = features;
+    wanted.required.featureCount = 1u;
+    if (GPUCreateDevice(adapter, &wanted, &device) != GPU_OK || GPUCreateFence(device, NULL, &fence) != GPU_OK
+        || posix_memalign((void **)&bytes, page, 2u * page))
+      goto cleanup;
+
+    host.chain.sType      = GPU_STRUCTURE_TYPE_BUFFER_HOST_MEMORY_EXT;
+    host.chain.structSize = sizeof(host);
+    host.allocationSize   = page;
+    info.chain.sType      = GPU_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    info.chain.structSize = sizeof(info);
+    info.chain.pNext      = &host;
+    info.sizeBytes        = BYTES;
+    info.usage            = GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST;
+    for (i = 0u; i < 2u; i++) {
+      host.pData = bytes + i * page;
+      if (GPUCreateBuffer(device, &info, &imported[i]) != GPU_OK)
+        goto cleanup;
+    }
+    info.chain.pNext = NULL;
+    if (GPUCreateBuffer(device, &info, &readback) != GPU_OK)
+      goto cleanup;
+
+    observe_release((id<MTLBuffer>)imported[0]->_priv, &kImported);
+    queue = GPUGetQueue(device, GPU_QUEUE_GRAPHICS, 0u);
+
+    for (i = 0u; i < USES; i++) {
+      if (!copy_imported(queue, fence, &imported[0], readback, bytes, BYTES, i, i < 4u, false))
+        goto cleanup;
+    }
+    for (i = 0u; i < OTHERS; i++) {
+      if (!copy_imported(queue, fence, &imported[1], readback, bytes + page, BYTES, i, i < 4u, false))
+        goto cleanup;
+      finish_pending(queue);
+    }
+    for (i = 0u; i < USES; i++) {
+      if (!copy_imported(queue, fence, &imported[0], readback, bytes, BYTES, i, i < 4u, i + 1u == USES))
+        goto cleanup;
+    }
+    finish_pending(queue);
+    correct = true;
+
+cleanup:
+    GPUDestroyBuffer(imported[0]);
+    GPUDestroyBuffer(imported[1]);
+    GPUDestroyBuffer(readback);
+  }
+
+  released = wait_releases(&kImported, 1u);
+  GPUDestroyFence(fence);
+  GPUDestroyDevice(device);
+  free(bytes);
+  printf("residency: imported memory=%s released=%s\n", correct ? "pass" : "fail", released ? "pass" : "fail");
   return correct && released;
 }
 
@@ -1045,7 +1176,7 @@ main(void) {
   const char          *requested;
   GPUResult            result;
   int                  status = 1;
-  bool                 empty, completed, discarded, large, apart, mediums, trimmed, later;
+  bool                 empty, completed, discarded, large, apart, mediums, trimmed, later, imported;
 
   requested = getenv("GPU_METAL_MODE");
   atomic_init(&kCompleted.count, 0u);
@@ -1055,6 +1186,7 @@ main(void) {
   atomic_init(&kBusy.count, 0u);
   atomic_init(&kKept.count, 0u);
   atomic_init(&kApart.count, 0u);
+  atomic_init(&kImported.count, 0u);
   kCompleted.signal = dispatch_semaphore_create(0);
   kDiscarded.signal = dispatch_semaphore_create(0);
   kTrimmed.signal   = dispatch_semaphore_create(0);
@@ -1062,6 +1194,7 @@ main(void) {
   kBusy.signal      = dispatch_semaphore_create(0);
   kKept.signal      = dispatch_semaphore_create(0);
   kApart.signal     = dispatch_semaphore_create(0);
+  kImported.signal  = dispatch_semaphore_create(0);
   @autoreleasepool {
     if (GPUCreateInstance(NULL, &instance) != GPU_OK)
       goto cleanup;
@@ -1100,7 +1233,9 @@ main(void) {
     mediums   = check_mediums(device);
     trimmed   = check_trim_in_use(device);
     later     = check_resident_later(adapter, device);
-    status = empty && completed && discarded && large && apart && mediums && trimmed && later ? 0 : 1;
+    imported  = check_imported(adapter);
+    status = empty && completed && discarded && large && apart && mediums && trimmed && later && imported
+               ? 0 : 1;
 
 cleanup:
     GPUDestroyDevice(device);
@@ -1113,5 +1248,6 @@ cleanup:
   dispatch_release(kBusy.signal);
   dispatch_release(kKept.signal);
   dispatch_release(kApart.signal);
+  dispatch_release(kImported.signal);
   return status;
 }

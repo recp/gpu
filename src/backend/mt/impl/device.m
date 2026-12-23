@@ -1339,6 +1339,9 @@ mt_createDevice(GPUAdapter   *__restrict adapter,
   deviceMT->commandMode         = commandMode;
   deviceMT->textureViewPoolLock = OS_UNFAIR_LOCK_INIT;
   mt_initResourcePool(deviceMT);
+#if MT_HAS_METAL4
+  mt_initImports(deviceMT);
+#endif
 
   if (mt_initPipelineCompiler(deviceMT) != GPU_OK) {
     free(deviceMT);
@@ -1464,6 +1467,9 @@ mt_destroyDevice(GPUDevice *__restrict device) {
 
     mt_destroyTextureViewPools(deviceMT);
     mt_destroyPipelineCompiler(deviceMT);
+#if MT_HAS_METAL4
+    mt_destroyImports(deviceMT);
+#endif
     mt_destroyResourcePool(deviceMT);
     free(deviceMT);
   }

@@ -1008,8 +1008,8 @@ mt_copyBufferToBuffer(GPUTransferPassEncoder    *pass,
 #if MT_HAS_METAL4
   if (mt_copyEncoder(pass)->modern) {
     if (@available(macOS 26.0, iOS 26.0, *)) {
-      mt_useAllocation(pass->_cmdb, srcBuffer);
-      mt_useAllocation(pass->_cmdb, dstBuffer);
+      mt_useBuffer(pass->_cmdb, src);
+      mt_useBuffer(pass->_cmdb, dst);
       [mt_copyEncoder(pass)->modern copyFromBuffer:srcBuffer
                                       sourceOffset:(NSUInteger)region->srcOffset
                                           toBuffer:dstBuffer

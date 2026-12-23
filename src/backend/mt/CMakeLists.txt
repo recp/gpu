@@ -12,6 +12,7 @@ target_sources(gpu PRIVATE
   impl/device.m
   impl/frame.m
   impl/format.m
+  impl/imported.m
   impl/library.m
   impl/memory.m
   impl/multigpu.m

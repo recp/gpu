@@ -129,6 +129,7 @@ typedef struct GPUSwapchainMetal {
 } GPUSwapchainMetal;
 
 typedef struct MTResourcePool MTResourcePool;
+typedef struct MTImports      MTImports;
 
 typedef struct GPUDeviceMT {
   id<MTLDevice>          device;
@@ -139,6 +140,7 @@ typedef struct GPUDeviceMT {
   MTTextureViewPoolPage *textureViewPools;
   GPUQueue             **createdQueues;
   MTResourcePool        *resourcePool; /* NULL: every resource its own allocation */
+  MTImports             *imports;      /* NULL: command buffers name imported memory */
   os_unfair_lock         textureViewPoolLock;
   uint32_t               nCreatedQueues;
   MTCommandMode          commandMode;
@@ -157,6 +159,14 @@ GPU_HIDE id<MTLTexture> mt_poolTexture(GPUDeviceMT *deviceMT, MTLTextureDescript
 GPU_HIDE id             mt_poolResidencySet(GPUDeviceMT *deviceMT);
 GPU_HIDE bool           mt_poolHolds(GPUDeviceMT *deviceMT, id heap);
 GPU_HIDE void           mt_poolResident(GPUDeviceMT *deviceMT);
+
+/* imported memory kept resident on every queue (impl/imported.m) */
+
+#if MT_HAS_METAL4
+GPU_HIDE void           mt_initImports(GPUDeviceMT *deviceMT);
+GPU_HIDE void           mt_destroyImports(GPUDeviceMT *deviceMT);
+GPU_HIDE id             mt_useImported(GPUDeviceMT *deviceMT, GPUBuffer *buffer, uint64_t command);
+#endif
 
 typedef struct MTShaderFunction {
   id<MTLFunction>           function;
