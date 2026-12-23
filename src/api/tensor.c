@@ -41,6 +41,7 @@ tensorDesc(const GPUDevice        *device,
   GPUResult                   result;
   uint32_t                    bits;
   uint32_t                    i;
+  bool                        packed;
 
   if (!device || !desc) {
     return GPU_ERROR_INVALID_ARGUMENT;
@@ -71,7 +72,9 @@ tensorDesc(const GPUDevice        *device,
     }
   }
 
-  if (desc->pStrides[0] != 1u || (bits < 8u && desc->pDimensions[0] % GPU_TENSOR_PACKED_RUN != 0u)) {
+  packed = tensorDataTypePacked(desc->dataType);
+
+  if (desc->pStrides[0] != 1u || (packed && desc->pDimensions[0] % GPU_TENSOR_PACKED_RUN != 0u)) {
     return GPU_ERROR_UNSUPPORTED;
   }
 
@@ -88,7 +91,7 @@ tensorDesc(const GPUDevice        *device,
       return GPU_ERROR_INVALID_ARGUMENT;
     }
 
-    if (bits < 8u && desc->pStrides[i] * bits % GPU_TENSOR_PACKED_BITS != 0u) {
+    if (packed && desc->pStrides[i] * bits % GPU_TENSOR_PACKED_BITS != 0u) {
       return GPU_ERROR_UNSUPPORTED;
     }
 
@@ -184,8 +187,8 @@ GPUCreateTensorViewEXT(GPUDevice                        *device,
     return GPU_ERROR_UNSUPPORTED;
   }
 
-  alignment = tensorDataTypeBits(info->pDesc->dataType);
-  alignment = alignment < 8u ? GPU_TENSOR_PACKED_BITS / 8u : alignment / 8u;
+  alignment = (tensorDataTypePacked(info->pDesc->dataType)
+                 ? GPU_TENSOR_PACKED_BITS : tensorDataTypeBits(info->pDesc->dataType)) / 8u;
 
   if (!info->buffer || info->buffer->device != device
       || !bufferHasUsage(info->buffer, GPU_BUFFER_USAGE_STORAGE)

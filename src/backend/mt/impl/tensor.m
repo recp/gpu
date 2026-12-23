@@ -52,6 +52,24 @@ mt_tensorDataType(GPUTensorDataTypeEXT type, MTLTensorDataType *outNative) {
       }
 #endif
       return false;
+    case GPU_TENSOR_DATA_TYPE_I2_EXT:
+    case GPU_TENSOR_DATA_TYPE_U2_EXT:
+    case GPU_TENSOR_DATA_TYPE_F8E4M3_EXT:
+    case GPU_TENSOR_DATA_TYPE_F8E5M2_EXT:
+    case GPU_TENSOR_DATA_TYPE_F4E2M1_EXT:
+#if defined(__MAC_27_0) && defined(__IPHONE_27_0)
+      if (@available(macOS 27.0, iOS 27.0, *)) {
+        switch (type) {
+          case GPU_TENSOR_DATA_TYPE_I2_EXT:     *outNative = MTLTensorDataTypeInt2;             break;
+          case GPU_TENSOR_DATA_TYPE_U2_EXT:     *outNative = MTLTensorDataTypeUInt2;            break;
+          case GPU_TENSOR_DATA_TYPE_F8E4M3_EXT: *outNative = MTLTensorDataTypeMetalFloat8E4M3; break;
+          case GPU_TENSOR_DATA_TYPE_F8E5M2_EXT: *outNative = MTLTensorDataTypeMetalFloat8E5M2; break;
+          default:                              *outNative = MTLTensorDataTypeMetalFloat4E2M1; break;
+        }
+        return true;
+      }
+#endif
+      return false;
     default:
       return false;
   }
@@ -63,7 +81,7 @@ mt_tensorElement(MTLTensorDataType native, GPUTensorDataTypeEXT *outType) {
   MTLTensorDataType known;
   uint32_t          type;
 
-  for (type = GPU_TENSOR_DATA_TYPE_F32_EXT; type <= GPU_TENSOR_DATA_TYPE_U4_EXT; type++) {
+  for (type = GPU_TENSOR_DATA_TYPE_F32_EXT; type <= GPU_TENSOR_DATA_TYPE_F4E2M1_EXT; type++) {
     if (mt_tensorDataType((GPUTensorDataTypeEXT)type, &known) && known == native) {
       *outType = (GPUTensorDataTypeEXT)type;
       return true;

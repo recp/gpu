@@ -31,6 +31,8 @@ typedef struct TensorCase {
 #define F16     GPU_TENSOR_DATA_TYPE_F16_EXT
 #define I8      GPU_TENSOR_DATA_TYPE_I8_EXT
 #define I4      GPU_TENSOR_DATA_TYPE_I4_EXT
+#define I2      GPU_TENSOR_DATA_TYPE_I2_EXT
+#define F8      GPU_TENSOR_DATA_TYPE_F8E4M3_EXT
 #define COMPUTE GPU_TENSOR_USAGE_COMPUTE_EXT
 #define RENDER  GPU_TENSOR_USAGE_RENDER_EXT
 #define ML      GPU_TENSOR_USAGE_ML_EXT
@@ -69,9 +71,13 @@ static const TensorCase cases[] = {
   {{4u, 3u, 2u},       {1u, 16u, 47u},         F32, COMPUTE,  3u,  NONE},
   {{4u, 3u, 1u << 30}, {1u, 1ull << 34, 1ull << 36}, F32, COMPUTE, 3u, INVALID},
 
-  /* 4-bit elements: runs of 32 and strides of 128 bytes. */
+  /* packed elements, 8-bit floats too: runs of 32 and strides of 128 bytes. */
   {{31u, 3u},          {1u, 256u},             I4,  COMPUTE,  2u,  NONE},
-  {{32u, 3u},          {1u, 128u},             I4,  COMPUTE,  2u,  NONE}
+  {{32u, 3u},          {1u, 128u},             I4,  COMPUTE,  2u,  NONE},
+  {{31u, 3u},          {1u, 512u},             I2,  COMPUTE,  2u,  NONE},
+  {{32u, 3u},          {1u, 256u},             I2,  COMPUTE,  2u,  NONE},
+  {{31u, 3u},          {1u, 128u},             F8,  COMPUTE,  2u,  NONE},
+  {{32u, 3u},          {1u, 64u},              F8,  COMPUTE,  2u,  NONE}
 };
 
 static const GPUTensorUsageFlagsEXT tensor_usages[] = {
@@ -284,8 +290,8 @@ check_view(GPUDevice              *device,
   ok            = 0;
   phase         = "buffer";
   bits          = tensorDataTypeBits(dataType);
-  width         = (bits < 8u ? 1024u : 512u) / bits;
-  narrow        = padded ? (bits < 8u ? 32u : 7u) : width;
+  width         = (tensorDataTypePacked(dataType) ? 1024u : 512u) / bits;
+  narrow        = padded ? (tensorDataTypePacked(dataType) ? 32u : 7u) : width;
   dimensions[0] = narrow;
   dimensions[1] = rank > 1u ? 3u : 1u;
   dimensions[2] = rank > 2u ? 2u : 1u;
@@ -410,7 +416,7 @@ gpu_test_tensor(GPUDevice *baseDevice) {
   const uint64_t             dimensions[] = {4u, 3u};
   const uint64_t             strides[]    = {1u, 16u};
   const uint64_t             packed[]     = {32u, 3u};
-  const uint64_t             packedStrides[] = {1u, 256u};
+  const uint64_t             packedStrides[] = {1u, 512u};
   GPUTensorBufferRequirementsEXT requirements;
   GPUDevice                 *device       = NULL;
   uint64_t                   offset;
@@ -476,12 +482,17 @@ gpu_test_tensor(GPUDevice *baseDevice) {
     ok = GPUGetProcAddr(device, tensor_procs[i]) != NULL && ok;
   }
 
-  /* older systems have no 4-bit tensors. */
+  /* older systems have no packed tensors, or only those of 4-bit integers. */
   desc.pDimensions = packed;
   desc.pStrides    = packedStrides;
-  desc.dataType    = GPU_TENSOR_DATA_TYPE_I4_EXT;
-  types            = GPUGetTensorBufferRequirementsEXT(device, &desc, &requirements) == GPU_ERROR_UNSUPPORTED
-                       ? GPU_TENSOR_DATA_TYPE_I4_EXT : GPU_TENSOR_DATA_TYPE_U4_EXT + 1u;
+
+  for (types = GPU_TENSOR_DATA_TYPE_I4_EXT; types <= GPU_TENSOR_DATA_TYPE_F4E2M1_EXT; types++) {
+    desc.dataType = (GPUTensorDataTypeEXT)types;
+
+    if (GPUGetTensorBufferRequirementsEXT(device, &desc, &requirements) == GPU_ERROR_UNSUPPORTED) {
+      break;
+    }
+  }
 
   for (type = GPU_TENSOR_DATA_TYPE_F32_EXT; type < types; type++) {
     for (rank = 1u; rank <= 3u; rank++) {

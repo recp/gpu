@@ -36,6 +36,11 @@ native_type(GPUTensorDataTypeEXT type) {
     case GPU_TENSOR_DATA_TYPE_U32_EXT:  return MTLTensorDataTypeUInt32;
     case GPU_TENSOR_DATA_TYPE_I4_EXT:   return (MTLTensorDataType)143;
     case GPU_TENSOR_DATA_TYPE_U4_EXT:   return (MTLTensorDataType)144;
+    case GPU_TENSOR_DATA_TYPE_I2_EXT:   return (MTLTensorDataType)150;
+    case GPU_TENSOR_DATA_TYPE_U2_EXT:   return (MTLTensorDataType)149;
+    case GPU_TENSOR_DATA_TYPE_F8E4M3_EXT: return (MTLTensorDataType)142;
+    case GPU_TENSOR_DATA_TYPE_F8E5M2_EXT: return (MTLTensorDataType)141;
+    case GPU_TENSOR_DATA_TYPE_F4E2M1_EXT: return (MTLTensorDataType)148;
     default:                            return MTLTensorDataTypeNone;
   }
 }

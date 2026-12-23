@@ -20,7 +20,7 @@
 #include "../common.h"
 
 #define GPU_TENSOR_MAX_RANK    16u
-#define GPU_TENSOR_PACKED_RUN  32u  /* elements smaller than a byte come in runs of so many */
+#define GPU_TENSOR_PACKED_RUN  32u  /* packed elements come in runs of so many */
 #define GPU_TENSOR_PACKED_BITS 1024u
 
 struct GPUTensorEXT {
@@ -41,17 +41,29 @@ tensorDataTypeBits(GPUTensorDataTypeEXT type) {
   switch (type) {
     case GPU_TENSOR_DATA_TYPE_F32_EXT:
     case GPU_TENSOR_DATA_TYPE_I32_EXT:
-    case GPU_TENSOR_DATA_TYPE_U32_EXT:  return 32u;
+    case GPU_TENSOR_DATA_TYPE_U32_EXT:    return 32u;
     case GPU_TENSOR_DATA_TYPE_F16_EXT:
     case GPU_TENSOR_DATA_TYPE_BF16_EXT:
     case GPU_TENSOR_DATA_TYPE_I16_EXT:
-    case GPU_TENSOR_DATA_TYPE_U16_EXT:  return 16u;
+    case GPU_TENSOR_DATA_TYPE_U16_EXT:    return 16u;
     case GPU_TENSOR_DATA_TYPE_I8_EXT:
-    case GPU_TENSOR_DATA_TYPE_U8_EXT:   return 8u;
+    case GPU_TENSOR_DATA_TYPE_U8_EXT:
+    case GPU_TENSOR_DATA_TYPE_F8E4M3_EXT:
+    case GPU_TENSOR_DATA_TYPE_F8E5M2_EXT: return 8u;
     case GPU_TENSOR_DATA_TYPE_I4_EXT:
-    case GPU_TENSOR_DATA_TYPE_U4_EXT:   return 4u;
-    default:                            return 0u;
+    case GPU_TENSOR_DATA_TYPE_U4_EXT:
+    case GPU_TENSOR_DATA_TYPE_F4E2M1_EXT: return 4u;
+    case GPU_TENSOR_DATA_TYPE_I2_EXT:
+    case GPU_TENSOR_DATA_TYPE_U2_EXT:     return 2u;
+    default:                              return 0u;
   }
+}
+
+/* elements under a byte, and the 8-bit floats, which keep the same layout. */
+GPU_INLINE
+bool
+tensorDataTypePacked(GPUTensorDataTypeEXT type) {
+  return type >= GPU_TENSOR_DATA_TYPE_I4_EXT && type <= GPU_TENSOR_DATA_TYPE_F4E2M1_EXT;
 }
 
 #endif /* gpu_tensor_internal_h */
