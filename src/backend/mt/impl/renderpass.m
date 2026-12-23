@@ -940,11 +940,12 @@ mt_beginTransferPass(GPUCommandBuffer *cmdb, const char *label) {
 #if MT_HAS_METAL4
   if (commandState->mode == MTCommandMode4) {
     if (@available(macOS 26.0, iOS 26.0, *)) {
-      mt_flushPendingBarrier(cmdb);
+      mt_closeOpenEncoder(commandState);
       @autoreleasepool {
         native->modern = [[commandState->modern computeCommandEncoder] retain];
       }
 
+      mt_orderEncoder(commandState, native->modern, MTLStageBlit);
       mt_applyPendingBarrier(cmdb, native->modern, MT_ENCODER_STAGES(MTLStageBlit));
       commandState->refreshModern |= commandState->owner->shaderValidation;
       if (cmdb->_orderedUploads) {
@@ -1446,18 +1447,12 @@ mt_encodeBarriers(GPUCommandBuffer *cmdb, const GPUBarrierBatch *barriers) {
 
       afterStages = mt_chainBarrierStages(native->owner, afterStages, beforeStages);
 
-      if (((barriers->srcStages | barriers->dstStages) & GPU_STAGE_ML_EXT) != 0u) {
-        /* apply the queue dependency on its actual destination encoder. */
-        native->pendingMLAfterStages  |= afterStages;
-        native->pendingMLBeforeStages |= beforeStages;
-        native->pendingMLVisibility   |= visibility;
-        return;
-      }
-
       /* recorded once, as one, when the next pass begins or at commit: on the
-       * encoder a compute pass left open, else on an empty one of their own
-       * (mt_flushPendingBarrier; an encoder costs the driver far more than a
-       * barrier) */
+       * encoder a compute pass left open, else on that of a compute, transfer
+       * or network pass that begins (mt_orderEncoder), else on an empty one of
+       * their own (mt_flushPendingBarrier; an encoder costs the driver far
+       * more than a barrier). none waits for a pass recorded after them, like
+       * a network that runs beside later dispatches */
       native->openOrdered |= native->openCompute && (afterStages & beforeStages & MTLStageDispatch) != 0u;
 
       native->groupAfterStages  |= afterStages;

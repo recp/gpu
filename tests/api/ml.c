@@ -661,6 +661,19 @@ run_profile(GPUDevice          *device,
 
       GPUEndTransferPass(transfer);
       transfer = NULL;
+    } else if (shape.round == 2u) {
+      /* a barrier that ends a command buffer orders the next one. */
+      submit.ppCommandBuffers   = &cmdb;
+      submit.commandBufferCount = 1u;
+
+      if (GPUQueueSubmit(queue, &submit) != GPU_OK) {
+        goto cleanup;
+      }
+
+      cmdb = NULL;
+      if (GPUAcquireCommandBuffer(queue, "ml in the buffer before", &cmdb) != GPU_OK) {
+        goto cleanup;
+      }
     }
 
     if (!(pass = GPUBeginComputePass(cmdb, "consume"))) {

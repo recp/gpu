@@ -325,6 +325,7 @@ mt_computeCommandEncoder(GPUCommandBuffer               *cmdb,
           nativeState->modern = [[commandState->modern computeCommandEncoder] retain];
         }
         [nativeState->modern setArgumentTable:commandState->computeArguments.table];
+        mt_orderEncoder(commandState, nativeState->modern, MTLStageDispatch);
         commandState->waitedAfterStages  = 0u;
         commandState->waitedBeforeStages = 0u;
         commandState->waitedVisibility   = 0u;

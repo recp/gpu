@@ -434,9 +434,6 @@ struct MTCommandBuffer {
   uint64_t                               pendingAfterStages;
   uint64_t                               pendingBeforeStages;
   uint64_t                               pendingVisibility;
-  uint64_t                               pendingMLAfterStages;
-  uint64_t                               pendingMLBeforeStages;
-  uint64_t                               pendingMLVisibility;
   uint64_t                               groupAfterStages;  /* Metal 4: barriers since the last pass */
   uint64_t                               groupBeforeStages;
   uint64_t                               groupVisibility;
@@ -716,6 +713,14 @@ mt_reuseOpenEncoder(GPUCommandBuffer *cmdb, bool labelled);
 GPU_HIDE
 void
 mt_closeOpenEncoder(MTCommandBuffer *native);
+
+#if MT_HAS_METAL4
+/* the barriers since the last pass, on a new encoder before its work: its
+ * stages wait, as do later encoders, which don't wait for this one's work */
+GPU_HIDE
+void
+mt_orderEncoder(MTCommandBuffer *native, id encoder, uint64_t stages);
+#endif
 
 GPU_HIDE
 void

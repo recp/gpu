@@ -567,7 +567,7 @@ encode(GPUCommandBuffer *cmdb, GPUMLBindingsEXT *bindings) {
       return GPU_ERROR_UNSUPPORTED;
     }
 
-    mt_flushPendingBarrier(cmdb);
+    mt_closeOpenEncoder(command);
 
     if (!(encoder = [(id<MTL4CommandBuffer>)command->modern machineLearningCommandEncoder])) {
       return GPU_ERROR_BACKEND_FAILURE;
@@ -577,6 +577,7 @@ encode(GPUCommandBuffer *cmdb, GPUMLBindingsEXT *bindings) {
       mt_useAllocation(cmdb, native->allocations[i]);
     }
 
+    mt_orderEncoder(command, encoder, MTLStageMachineLearning);
     mt_applyPendingBarrier(cmdb, encoder, MT_ENCODER_STAGES(MTLStageMachineLearning));
     [encoder setPipelineState:bindings->pipeline->profile->_priv];
     [encoder setArgumentTable:native->table];

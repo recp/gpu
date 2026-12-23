@@ -857,14 +857,32 @@ mt_carryPendingBarrier(GPUCommandBuffer *cmdb) {
 static void
 mt__orderLaterEncoders(MTCommandBuffer *native, id encoder) API_AVAILABLE(macos(26.0), ios(26.0)) {
   if (native->groupBeforeStages) {
-    [(id<MTL4ComputeCommandEncoder>)encoder barrierAfterStages:native->groupAfterStages
-                                             beforeQueueStages:native->groupBeforeStages
-                                             visibilityOptions:native->groupVisibility];
+    [(id<MTL4CommandEncoder>)encoder barrierAfterStages:native->groupAfterStages
+                                      beforeQueueStages:native->groupBeforeStages
+                                      visibilityOptions:native->groupVisibility];
   }
 
   native->groupAfterStages  = 0u;
   native->groupBeforeStages = 0u;
   native->groupVisibility   = 0u;
+}
+#endif
+
+#if MT_HAS_METAL4
+GPU_HIDE
+void
+mt_orderEncoder(MTCommandBuffer *native, id encoder, uint64_t stages) {
+  uint64_t inside;
+
+  if (@available(macOS 26.0, iOS 26.0, *)) {
+    if ((inside = native->groupBeforeStages & stages)) {
+      [(id<MTL4CommandEncoder>)encoder barrierAfterQueueStages:native->groupAfterStages
+                                                  beforeStages:inside
+                                             visibilityOptions:native->groupVisibility];
+    }
+
+    mt__orderLaterEncoders(native, encoder);
+  }
 }
 #endif
 
@@ -982,7 +1000,6 @@ mt_applyPendingBarrier(GPUCommandBuffer *cmdb,
   uint64_t         applyStages;
 #if MT_HAS_METAL4
   MTCommandQueue  *queue;
-  uint64_t         destinationStages;
 #endif
 #endif
 
@@ -1002,26 +1019,6 @@ mt_applyPendingBarrier(GPUCommandBuffer *cmdb,
       native->pendingAfterStages  |= MTLStageResourceState;
       native->pendingBeforeStages |= MTLStageAll;
       native->pendingVisibility   |= MTL4VisibilityOptionDevice;
-    }
-  }
-#endif
-#if MT_HAS_METAL4
-  if (@available(macOS 26.0, iOS 26.0, *)) {
-    if (native->mode == MTCommandMode4 && native->pendingMLBeforeStages != 0u) {
-      destinationStages = native->pendingMLBeforeStages & encoderStages;
-
-      if (destinationStages != 0u) {
-        [(id<MTL4CommandEncoder>)encoder
-          barrierAfterQueueStages:native->pendingMLAfterStages
-                     beforeStages:destinationStages
-                visibilityOptions:native->pendingMLVisibility];
-        native->pendingMLBeforeStages &= ~destinationStages;
-
-        if (native->pendingMLBeforeStages == 0u) {
-          native->pendingMLAfterStages = 0u;
-          native->pendingMLVisibility  = 0u;
-        }
-      }
     }
   }
 #endif
@@ -1106,7 +1103,7 @@ mt_reuseOpenEncoder(GPUCommandBuffer *cmdb, bool labelled) {
    * own do), labelled ones (debug markers: one encoder a pass, as captures
    * show them) or GPU_METAL_FULL_BARRIERS' (every encoder waits whole) */
   if (!native->openCompute || !native->openOrdered || labelled || mt__fullBarriers()) {
-    mt_flushPendingBarrier(cmdb);
+    mt_closeOpenEncoder(native);
     return nil;
   }
 
@@ -1120,7 +1117,7 @@ mt_reuseOpenEncoder(GPUCommandBuffer *cmdb, bool labelled) {
 
   return encoder;
 #else
-  mt_flushPendingBarrier(cmdb);
+  GPU__UNUSED(cmdb);
   GPU__UNUSED(labelled);
   return nil;
 #endif
@@ -1278,9 +1275,6 @@ mt_recycleCommandBuffer(GPUCommandBuffer *cmdb) {
   native->pendingAfterStages    = 0u;
   native->pendingBeforeStages   = 0u;
   native->pendingVisibility     = 0u;
-  native->pendingMLAfterStages  = 0u;
-  native->pendingMLBeforeStages = 0u;
-  native->pendingMLVisibility   = 0u;
   native->groupAfterStages      = 0u;
   native->groupBeforeStages     = 0u;
   native->groupVisibility       = 0u;
