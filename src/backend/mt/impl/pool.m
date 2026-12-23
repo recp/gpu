@@ -883,7 +883,7 @@ mt_tryNewest(GPUDeviceMT *deviceMT, uint32_t kind, MTLTextureDescriptor *desc, G
 
 GPU_HIDE
 id<MTLBuffer>
-mt_poolBuffer(GPUDeviceMT *deviceMT, NSUInteger length) {
+mt_poolBuffer(GPUDeviceMT *deviceMT, NSUInteger length, bool *outHeld) {
   MTLSizeAndAlign sizeAndAlign;
   id<MTLBuffer>   buffer;
   NSUInteger      page;
@@ -909,6 +909,14 @@ mt_poolBuffer(GPUDeviceMT *deviceMT, NSUInteger length) {
   if (buffer && kind == MT_POOL_PAGE_BUFFERS && ((uintptr_t)buffer.contents & (page - 1u))) {
     [buffer release];
     buffer = nil;
+  }
+
+  /* one alone in its heap (mt_placeLarge) may have found the pool's list full */
+  if (buffer) {
+    @autoreleasepool {
+      *outHeld = sizeAndAlign.size < MT_POOL_MEDIUM ? deviceMT->resourcePool->resident != nil
+                                                    : mt_poolHolds(deviceMT, buffer.heap);
+    }
   }
 
   return buffer;

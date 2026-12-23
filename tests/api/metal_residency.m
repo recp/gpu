@@ -1008,6 +1008,86 @@ probe_read(GPUBuffer *readback, uint32_t epoch, const char *what) {
   return true;
 }
 
+enum { MANY_LARGE = 18 }; /* past the heaps one kind lists (MT_POOL_MAX_HEAPS) */
+
+/* large buffers alive past the heaps the pool lists: one whose heap it doesn't hold is in the set of each command
+ * buffer that uses it, every other in the queues', and what the GPU writes in each is read back */
+static bool
+check_many_large(GPUDevice *device) {
+  GPUQueueSubmitInfo submit  = {0};
+  GPUCommandBuffer  *command = NULL;
+  GPUBuffer         *large[MANY_LARGE] = {0}, *source = NULL, *readback = NULL;
+  GPUQueue          *queue;
+  GPUFence          *fence = NULL;
+  id<MTLHeap>        heap;
+  id                 set;
+  uint32_t           i, own = 0u, missing = 0u;
+  bool               alone[MANY_LARGE] = {false}, read = true, correct = false;
+
+  if (!((GPUDeviceMT *)device->_priv)->resourcePool) {
+    printf("residency: many large skipped (no pool)\n");
+    return true;
+  }
+
+  queue = GPUGetQueue(device, GPU_QUEUE_GRAPHICS, 0u);
+  @autoreleasepool {
+    if (!(source = probe_buffer(device, LARGE_PROBE)) || !(readback = probe_buffer(device, LARGE_PROBE)))
+      goto cleanup;
+
+    for (i = 0u; i < MANY_LARGE; i++) {
+      if (!(large[i] = probe_buffer(device, 5u << 20)))
+        goto cleanup;
+    }
+
+    for (i = 0u; i < MANY_LARGE; i++) {
+      if (GPUCreateFence(device, NULL, &fence) != GPU_OK || !probe_filled(source, readback, i)
+          || !encode_through(queue, source, large[i], readback, 4u << 20, &command))
+        goto cleanup;
+
+      if (!(heap = buffer_heap(large[i])))
+        goto cleanup;
+      alone[i] = [(id<MTLResidencySet>)mt_commandBuffer(command)->residency containsAllocation:heap];
+
+      submit.ppCommandBuffers   = &command;
+      submit.commandBufferCount = 1u;
+      submit.fence              = fence;
+      if (GPUQueueSubmit(queue, &submit) != GPU_OK)
+        goto cleanup;
+      command = NULL;
+      if (GPUWaitFence(fence, UINT64_C(5000000000)) != GPU_OK)
+        goto cleanup;
+      GPUDestroyFence(fence);
+      fence = NULL;
+      read  = probe_read(readback, i, "many large") && read;
+    }
+
+    /* read once its last commit is done: each submit above waited for it */
+    set = mt_commandQueue(queue)->poolResidency;
+    for (i = 0u; i < MANY_LARGE; i++) {
+      own += alone[i];
+      if (!alone[i] && ![(id<MTLResidencySet>)set containsAllocation:buffer_heap(large[i])])
+        missing++;
+    }
+    correct = own != 0u && !missing && read;
+
+cleanup:
+    if (command)
+      GPUDiscardCommandBuffer(command);
+    finish_pending(queue);
+    for (i = 0u; i < MANY_LARGE; i++)
+      GPUDestroyBuffer(large[i]);
+    GPUDestroyBuffer(source);
+    GPUDestroyBuffer(readback);
+    GPUDestroyFence(fence);
+    GPUTrimDevice(device, GPU_TRIM_ALL);
+  }
+
+  printf("residency: %u large alive, %u in a heap of their own past the pool's, %u of them not resident, read=%s"
+         " result=%s\n",
+         MANY_LARGE, own, missing, read ? "yes" : "no", correct ? "pass" : "fail");
+  return correct;
+}
+
 /* a full trim with large pooled resources alive: their heaps stay resident while they live, and go with them, no
  * later trim needed (kept, they'd wait empty for a next one that may never come); one the GPU is still on only once
  * it's done. one made after the trim is kept when it goes, for the next that fits */
@@ -1220,7 +1300,7 @@ main(void) {
   const char          *requested;
   GPUResult            result;
   int                  status = 1;
-  bool                 empty, completed, discarded, large, apart, mediums, trimmed, later, imported;
+  bool                 empty, completed, discarded, large, apart, mediums, many, trimmed, later, imported;
 
   requested = getenv("GPU_METAL_MODE");
   atomic_init(&kCompleted.count, 0u);
@@ -1275,11 +1355,12 @@ main(void) {
     large     = check_large(device);
     apart     = check_formats_apart(device);
     mediums   = check_mediums(device);
+    many      = check_many_large(device);
     trimmed   = check_trim_in_use(device);
     later     = check_resident_later(adapter, device);
     imported  = check_imported(adapter);
-    status = empty && completed && discarded && large && apart && mediums && trimmed && later && imported
-               ? 0 : 1;
+    status = empty && completed && discarded && large && apart && mediums && many && trimmed && later
+               && imported ? 0 : 1;
 
 cleanup:
     GPUDestroyDevice(device);
