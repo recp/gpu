@@ -45,6 +45,8 @@ struct GPUFence {
   bool              signaled;
 };
 
+/* waiters wake after the lock is let go: one woken under it would only sleep again for it. they may destroy the fence
+ * as soon as they see it signaled, so this holds it until they are woken */
 static void
 gpu_signalFence(GPUFence *fence, GPUResult result) {
   GPUFenceObserver  *completion;
@@ -71,14 +73,16 @@ gpu_signalFence(GPUFence *fence, GPUResult result) {
   }
   fence->result   = result;
   fence->signaled = true;
+  retainFence(fence);
 
 #if defined(_WIN32) || defined(WIN32)
-  WakeAllConditionVariable(&fence->cond);
   LeaveCriticalSection(&fence->lock);
+  WakeAllConditionVariable(&fence->cond);
 #else
-  pthread_cond_broadcast(&fence->cond);
   pthread_mutex_unlock(&fence->mutex);
+  pthread_cond_broadcast(&fence->cond);
 #endif
+  GPUDestroyFence(fence);
 
   if (completion)
     completion->ready(completion->user);
