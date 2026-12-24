@@ -41,12 +41,17 @@
 enum {
   CUDA_COMMAND_SLOT_COUNT            = 16u,
   CUDA_INITIAL_DISPATCH_CAPACITY     = 64u,
+  CUDA_INITIAL_COPY_CAPACITY         = 16u,
   CUDA_INLINE_PARAM_BYTES            = 64u,
   CUDA_INLINE_TEXTURE_CACHE_CAPACITY = 4u,
   CUDA_TEXTURE_CACHE_CAPACITY        = 64u,
   CUDA_MAX_QUEUE_COUNT               = 64u,
   CUDA_PARAM_MASK_WORD_COUNT         = GPU_SHADER_PTX_MAX_PARAM_COUNT / 64u
 };
+
+typedef struct GPUCudaStage       GPUCudaStage;
+typedef struct GPUCudaTimeline    GPUCudaTimeline;
+typedef struct GPUDeviceGroupCuda GPUDeviceGroupCuda;
 
 typedef struct GPUAdapterCuda {
   GPUCUDA *driver;
@@ -72,6 +77,8 @@ typedef struct GPUBufferCuda {
   uint64_t            poolOffset;
   uint64_t            poolSize;
   GPURetired          retired; /* a pooled range waits here for the work using it */
+  GPUDeviceGroupCuda *group;   /* a handle to the memory of the group's device owner, or NULL: its own */
+  uint32_t            owner;
 } GPUBufferCuda;
 
 typedef struct GPUTextureCuda {
@@ -116,9 +123,12 @@ typedef struct GPUCudaTextureMetadata {
 _Static_assert(sizeof(GPUCudaTextureMetadata) == 16u,
                "CUDA texture metadata ABI drift");
 
+/* one of the two: another API's semaphore, or a timeline of this one's events */
 typedef struct GPUSemaphoreCuda {
   GPUCUDA            *driver;
   CUexternalSemaphore semaphore;
+  GPUCudaTimeline    *timeline;
+  uint32_t            timelineDevice;
 } GPUSemaphoreCuda;
 
 typedef struct GPUCudaModule {
@@ -157,6 +167,14 @@ typedef struct GPUDispatchCuda {
   uint8_t             inlineParams[CUDA_INLINE_PARAM_BYTES];
 } GPUDispatchCuda;
 
+typedef struct GPUCopyCuda {
+  GPUCudaStage *stage; /* host memory it goes through, or NULL */
+  CUdeviceptr   dst;
+  CUdeviceptr   src;
+  uint64_t      size;
+  uint32_t      dispatchIndex; /* the dispatches recorded before it */
+} GPUCopyCuda;
+
 typedef struct GPUCommandCuda GPUCommandCuda;
 
 typedef struct GPUQueueCuda {
@@ -164,6 +182,7 @@ typedef struct GPUQueueCuda {
   GPUCUDA        *driver;
   CUcontext       context;
   CUstream        stream;
+  CUevent         order; /* recorded for another stream to wait on */
   GPUCommandCuda *freeCommands;
   GPUCommandCuda *pendingHead;
   GPUCommandCuda *pendingTail;
@@ -185,10 +204,12 @@ typedef struct GPUQueueCuda {
 struct GPUCommandCuda {
   GPUCommandBuffer        command;
   GPUComputePassEncoder   compute;
+  GPUTransferPassEncoder  transfer;
   GPUCommandCuda         *next;
   GPUCommandCuda         *allNext;
   GPUQueueCuda           *owner;
   GPUDispatchCuda        *dispatches;
+  GPUCopyCuda            *copies;
   GPUComputePipelineCuda *pipeline;
   uint8_t                *paramData;
   CUevent                 completion;
@@ -196,6 +217,8 @@ struct GPUCommandCuda {
   uint64_t                boundParamMask[CUDA_PARAM_MASK_WORD_COUNT];
   uint32_t                dispatchCount;
   uint32_t                dispatchCapacity;
+  uint32_t                copyCount;
+  uint32_t                copyCapacity;
   uint32_t                paramDataCount;
   uint32_t                paramDataCapacity;
   GPUResult               recordResult;
@@ -282,6 +305,10 @@ void
 cuda_initCompute(GPUComputeApi *api);
 void
 cuda_initMultiGPU(GPUMultiGPUApi *api);
+void
+cuda_initDeviceGroup(GPUDeviceGroupApi *api);
+void
+cuda_initTransfer(GPURenderPassApi *api);
 
 GPUResult
 cuda_getTextureObject(GPUTextureView          *view,

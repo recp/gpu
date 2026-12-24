@@ -8,15 +8,19 @@ target_sources(gpu PRIVATE
   impl/device.c
   impl/driver.c
   impl/format.c
+  impl/group.c
   impl/instance.c
   impl/library.c
   impl/module.c
   impl/multigpu.c
+  impl/peer_link.c
   impl/pool.c
   impl/sampler.c
   impl/sampler_plan.c
   impl/texture.c
   impl/texture_plan.c
+  impl/timeline.c
+  impl/transfer.c
 )
 
 if(CMAKE_DL_LIBS)

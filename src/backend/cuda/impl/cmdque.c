@@ -14,12 +14,33 @@
  * limitations under the License.
  */
 
-#include "../common.h"
+#include "../group.h"
 
 enum {
   CUDA_SUBMIT_STACK_COUNT    = 64u,
   CUDA_SEMAPHORE_BATCH_COUNT = 16u
 };
+
+/* the copies recorded before the dispatch, from copyIndex on */
+static CUresult
+cuda__launchCopies(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t dispatchIndex, uint32_t *copyIndex) {
+  GPUCudaLane        lane;
+  const GPUCopyCuda *copy;
+  CUresult           result;
+
+  lane.context = queue->context;
+  lane.stream  = queue->stream;
+  lane.order   = queue->order;
+  result       = CUDA_SUCCESS;
+
+  while (result == CUDA_SUCCESS && *copyIndex < command->copyCount
+         && command->copies[*copyIndex].dispatchIndex <= dispatchIndex) {
+    copy   = &command->copies[(*copyIndex)++];
+    result = cuda_copy(queue->driver, &lane, copy->stage, copy->dst, copy->src, copy->size);
+  }
+
+  return result;
+}
 
 static CUresult
 cuda__launchCommand(GPUQueueCuda *queue, GPUCommandCuda *command) {
@@ -32,10 +53,17 @@ cuda__launchCommand(GPUQueueCuda *queue, GPUCommandCuda *command) {
   uint32_t                     i;
   uint32_t                     j;
   uint32_t                     size;
+  uint32_t                     copyIndex;
 
-  result = CUDA_SUCCESS;
+  result    = CUDA_SUCCESS;
+  copyIndex = 0u;
 
   for (i = 0u; i < command->dispatchCount; i++) {
+    if (copyIndex < command->copyCount
+        && (result = cuda__launchCopies(queue, command, i, &copyIndex)) != CUDA_SUCCESS) {
+      return result;
+    }
+
     dispatch = &command->dispatches[i];
     pipeline = dispatch->pipeline->_state;
 
@@ -81,11 +109,11 @@ cuda__launchCommand(GPUQueueCuda *queue, GPUCommandCuda *command) {
                                          NULL);
 
     if (result != CUDA_SUCCESS) {
-      break;
+      return result;
     }
   }
 
-  return result;
+  return copyIndex < command->copyCount ? cuda__launchCopies(queue, command, i, &copyIndex) : CUDA_SUCCESS;
 }
 
 static void
@@ -123,8 +151,10 @@ cuda__finishCommands(uint32_t count, GPUCommandBuffer *const *commands, GPUResul
   }
 }
 
-static bool
-cuda__validSemaphores(GPUQueueCuda                  *queue,
+/* checked before anything is launched. GPU_ERROR_INVALID_ARGUMENT: a timeline
+ * would go back, or a wait has no signal submitted before it to wait for */
+static GPUResult
+cuda__checkSemaphores(GPUQueueCuda                  *queue,
                       const GPUQueueSemaphoreWait   *waits,
                       uint32_t                       waitCount,
                       const GPUQueueSemaphoreSignal *signals,
@@ -135,20 +165,32 @@ cuda__validSemaphores(GPUQueueCuda                  *queue,
   for (i = 0u; i < waitCount; i++) {
     native = waits[i].semaphore->_priv;
 
-    if (!native || native->driver != queue->driver || !native->semaphore) {
-      return false;
+    if (!native || native->driver != queue->driver || (!native->semaphore && !native->timeline))
+      return GPU_ERROR_BACKEND_FAILURE;
+
+    if (native->timeline) {
+      if (!cuda_timelineSubmitted(native->timeline, waits[i].value))
+        return GPU_ERROR_INVALID_ARGUMENT;
+    } else if (!queue->driver->waitExternalSemaphoresAsync) {
+      return GPU_ERROR_UNSUPPORTED;
     }
   }
 
   for (i = 0u; i < signalCount; i++) {
     native = signals[i].semaphore->_priv;
 
-    if (!native || native->driver != queue->driver || !native->semaphore) {
-      return false;
+    if (!native || native->driver != queue->driver || (!native->semaphore && !native->timeline))
+      return GPU_ERROR_BACKEND_FAILURE;
+
+    if (native->timeline) {
+      if (cuda_timelineSubmitted(native->timeline, signals[i].value))
+        return GPU_ERROR_INVALID_ARGUMENT;
+    } else if (!queue->driver->signalExternalSemaphoresAsync) {
+      return GPU_ERROR_UNSUPPORTED;
     }
   }
 
-  return true;
+  return GPU_OK;
 }
 
 static CUresult
@@ -159,39 +201,36 @@ cuda__waitSemaphores(GPUQueueCuda                *queue,
   CUexternalSemaphore             native[CUDA_SEMAPHORE_BATCH_COUNT];
   GPUSemaphoreCuda               *semaphore;
   CUresult                        result;
-  uint32_t                        offset;
+  uint32_t                        batchCount;
   uint32_t                        i;
 
-  for (offset = 0u; offset < count;) {
-    uint32_t batchCount;
+  batchCount = 0u;
 
-    batchCount = count - offset;
+  for (i = 0u; i < count; i++) {
+    semaphore = waits[i].semaphore->_priv;
 
-    if (batchCount > CUDA_SEMAPHORE_BATCH_COUNT) {
-      batchCount = CUDA_SEMAPHORE_BATCH_COUNT;
+    if (semaphore->timeline) {
+      if ((result = cuda_waitTimeline(semaphore->timeline, queue->stream, waits[i].value)) != CUDA_SUCCESS)
+        return result;
+      continue;
     }
 
-    memset(params, 0, batchCount * sizeof(params[0]));
+    memset(&params[batchCount], 0, sizeof(params[0]));
+    params[batchCount].params.fence.value = waits[i].value;
+    native[batchCount++]                  = semaphore->semaphore;
 
-    for (i = 0u; i < batchCount; i++) {
-      semaphore                    = waits[offset + i].semaphore->_priv;
-      native[i]                    = semaphore->semaphore;
-      params[i].params.fence.value = waits[offset + i].value;
+    if (batchCount == CUDA_SEMAPHORE_BATCH_COUNT) {
+      if ((result = queue->driver->waitExternalSemaphoresAsync(native,
+                                                               params,
+                                                               batchCount,
+                                                               queue->stream)) != CUDA_SUCCESS)
+        return result;
+      batchCount = 0u;
     }
-
-    result = queue->driver->waitExternalSemaphoresAsync(native,
-                                                        params,
-                                                        batchCount,
-                                                        queue->stream);
-
-    if (result != CUDA_SUCCESS) {
-      return result;
-    }
-
-    offset += batchCount;
   }
 
-  return CUDA_SUCCESS;
+  return batchCount > 0u ? queue->driver->waitExternalSemaphoresAsync(native, params, batchCount, queue->stream)
+                         : CUDA_SUCCESS;
 }
 
 static CUresult
@@ -202,39 +241,39 @@ cuda__signalSemaphores(GPUQueueCuda                  *queue,
   CUexternalSemaphore               native[CUDA_SEMAPHORE_BATCH_COUNT];
   GPUSemaphoreCuda                 *semaphore;
   CUresult                          result;
-  uint32_t                          offset;
+  uint32_t                          batchCount;
   uint32_t                          i;
 
-  for (offset = 0u; offset < count;) {
-    uint32_t batchCount;
+  batchCount = 0u;
 
-    batchCount = count - offset;
+  for (i = 0u; i < count; i++) {
+    semaphore = signals[i].semaphore->_priv;
 
-    if (batchCount > CUDA_SEMAPHORE_BATCH_COUNT) {
-      batchCount = CUDA_SEMAPHORE_BATCH_COUNT;
+    if (semaphore->timeline) {
+      if ((result = cuda_signalTimeline(semaphore->timeline,
+                                        semaphore->timelineDevice,
+                                        queue->stream,
+                                        signals[i].value)) != CUDA_SUCCESS)
+        return result;
+      continue;
     }
 
-    memset(params, 0, batchCount * sizeof(params[0]));
+    memset(&params[batchCount], 0, sizeof(params[0]));
+    params[batchCount].params.fence.value = signals[i].value;
+    native[batchCount++]                  = semaphore->semaphore;
 
-    for (i = 0u; i < batchCount; i++) {
-      semaphore                    = signals[offset + i].semaphore->_priv;
-      native[i]                    = semaphore->semaphore;
-      params[i].params.fence.value = signals[offset + i].value;
+    if (batchCount == CUDA_SEMAPHORE_BATCH_COUNT) {
+      if ((result = queue->driver->signalExternalSemaphoresAsync(native,
+                                                                 params,
+                                                                 batchCount,
+                                                                 queue->stream)) != CUDA_SUCCESS)
+        return result;
+      batchCount = 0u;
     }
-
-    result = queue->driver->signalExternalSemaphoresAsync(native,
-                                                          params,
-                                                          batchCount,
-                                                          queue->stream);
-
-    if (result != CUDA_SUCCESS) {
-      return result;
-    }
-
-    offset += batchCount;
   }
 
-  return CUDA_SUCCESS;
+  return batchCount > 0u ? queue->driver->signalExternalSemaphoresAsync(native, params, batchCount, queue->stream)
+                         : CUDA_SUCCESS;
 }
 
 static GPUQueue*
@@ -300,6 +339,7 @@ cuda_newCommandBuffer(GPUQueue         *__restrict queue,
   command->command._onComplete       = onComplete;
   command->pipeline                  = NULL;
   command->dispatchCount             = 0u;
+  command->copyCount                 = 0u;
   command->paramDataCount            = 0u;
   command->recordResult              = GPU_OK;
   command->pending                   = false;
@@ -389,10 +429,22 @@ static GPUResult
 cuda_createSemaphore(GPUDevice                    *device,
                      const GPUSemaphoreCreateInfo *info,
                      GPUSemaphore                 *semaphore) {
-  GPU__UNUSED(device);
-  GPU__UNUSED(info);
-  GPU__UNUSED(semaphore);
-  return GPU_ERROR_UNSUPPORTED;
+  GPUSemaphoreCuda *native;
+
+  if (!(native = calloc(1, sizeof(*native))))
+    return GPU_ERROR_OUT_OF_MEMORY;
+
+  native->driver   = cuda_device(device)->driver;
+  native->timeline = cuda_createTimeline(native->driver, 1u, info ? info->initialValue : 0u);
+
+  if (!native->timeline) {
+    free(native);
+    return GPU_ERROR_OUT_OF_MEMORY;
+  }
+
+  semaphore->_priv = native;
+
+  return GPU_OK;
 }
 
 static void
@@ -402,6 +454,9 @@ cuda_destroySemaphore(GPUSemaphore *semaphore) {
 
   native = semaphore ? semaphore->_priv : NULL;
   device = semaphore ? cuda_device(semaphore->_device) : NULL;
+
+  if (native && native->timeline)
+    cuda_releaseTimeline(native->timeline, device, native->timelineDevice);
 
   if (native && native->semaphore && native->driver && device
       && cuda_push(native->driver, device->context) == GPU_OK) {
@@ -442,14 +497,6 @@ cuda_submitEx(GPUQueue                   *queueHandle,
     return GPU_ERROR_UNSUPPORTED;
   }
 
-  if ((info->waitCount > 0u
-       && !queue->driver->waitExternalSemaphoresAsync)
-      || (info->signalCount > 0u
-          && !queue->driver->signalExternalSemaphoresAsync)) {
-    cuda__finishCommands(info->commandBufferCount, info->ppCommandBuffers, GPU_ERROR_UNSUPPORTED);
-    return GPU_ERROR_UNSUPPORTED;
-  }
-
   for (i = 0u; i < info->commandBufferCount; i++) {
     commands[i] = cuda_command(info->ppCommandBuffers[i]);
 
@@ -465,13 +512,15 @@ cuda_submitEx(GPUQueue                   *queueHandle,
     }
   }
 
-  if (!cuda__validSemaphores(queue,
-                             info->pWaits,
-                             info->waitCount,
-                             info->pSignals,
-                             info->signalCount)) {
-    cuda__finishCommands(info->commandBufferCount, info->ppCommandBuffers, GPU_ERROR_BACKEND_FAILURE);
-    return GPU_ERROR_BACKEND_FAILURE;
+  recordResult = cuda__checkSemaphores(queue,
+                                       info->pWaits,
+                                       info->waitCount,
+                                       info->pSignals,
+                                       info->signalCount);
+
+  if (recordResult != GPU_OK) {
+    cuda__finishCommands(info->commandBufferCount, info->ppCommandBuffers, recordResult);
+    return recordResult;
   }
 
   cuda_queueLock(queue);

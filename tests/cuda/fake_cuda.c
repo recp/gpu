@@ -1,0 +1,1651 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "fake_cuda.h"
+#include "../../src/backend/cuda/driver.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define FAKE_API __attribute__((visibility("default")))
+
+enum {
+  FAKE_MAX_STREAMS    = 1024,
+  FAKE_MAX_FLOWS      = FAKE_MAX_ACCESSES,
+  FAKE_MAX_KERNELS    = 64,
+  FAKE_CONTEXT_STACK  = 16,
+  FAKE_ERROR_NOT_INIT = 3,
+  FAKE_INVALID_DEVICE = 101,
+  FAKE_INVALID_HANDLE = 400,
+  FAKE_NOT_FOUND      = 500,
+  FAKE_NOT_READY      = 600,
+  FAKE_TOO_MANY_PEERS = 711,
+  FAKE_NOT_SUPPORTED  = 801
+};
+
+/* directed pairs, then each device's way out of and into its switch, the bus,
+ * and its own memory */
+enum {
+  FAKE_PAIRS      = FAKE_MAX_DEVICES * FAKE_MAX_DEVICES,
+  FAKE_SWITCH_OUT = FAKE_PAIRS,
+  FAKE_SWITCH_IN  = FAKE_SWITCH_OUT + FAKE_MAX_DEVICES,
+  FAKE_BUS_OUT    = FAKE_SWITCH_IN + FAKE_MAX_DEVICES,
+  FAKE_BUS_IN     = FAKE_BUS_OUT + FAKE_MAX_DEVICES,
+  FAKE_MEMORY     = FAKE_BUS_IN + FAKE_MAX_DEVICES,
+  FAKE_RESOURCES  = FAKE_MEMORY + FAKE_MAX_DEVICES
+};
+
+static const double kMemoryBytesPerNs = 2000.0;
+static const double kCopyNs           = 1000.0;
+static const double kCallNs           = 300.0;
+
+typedef struct CUctx_st {
+  int      device;
+  uint32_t retained;
+  uint64_t peers; /* devices whose memory it reaches */
+} FakeContext;
+
+typedef struct FakeStreamOp FakeStreamOp;
+
+typedef struct CUstream_st {
+  FakeContext  *context;
+  FakeStreamOp *last; /* of the batch */
+  uint32_t     *clock;
+  uint32_t      index;
+} FakeStream;
+
+typedef struct CUevent_st {
+  FakeContext  *context;
+  FakeStreamOp *op; /* its last record in the batch, or NULL: done, or none yet */
+} FakeEvent;
+
+typedef struct FakeAllocation {
+  struct FakeAllocation *next;
+  uint8_t               *base;
+  size_t                 size;
+  int                    device;
+  bool                   portable;
+} FakeAllocation;
+
+typedef struct FakeEntry {
+  struct FakeEntry *next;
+  char              name[128];
+  uint32_t          paramSizes[FAKE_MAX_PARAMS];
+  uint32_t          paramAligns[FAKE_MAX_PARAMS];
+  uint32_t          paramCount;
+  uint32_t          cluster[3];
+} FakeEntry;
+
+typedef struct CUmod_st {
+  FakeEntry *entries;
+} FakeModule;
+
+typedef struct FakeFlow {
+  double   remaining;
+  double   rate;
+  uint32_t resources[2];
+  uint32_t resourceCount;
+} FakeFlow;
+
+struct FakeStreamOp {
+  FakeStreamOp     *next;
+  FakeStreamOp     *previous; /* on its stream */
+  FakeStreamOp     *after;    /* a wait's record */
+  FakeStream       *stream;
+  const FakeKernel *kernel;
+  void             *paramData;
+  uint32_t         *clock; /* what came before it, by stream */
+  FakeCall          call;
+  FakeFlow          flows[FAKE_MAX_FLOWS];
+  double            submitted;
+  double            minEnd;
+  uint32_t          flowCount;
+  uint32_t          logIndex;
+  uint32_t          streamIndex;
+  bool              started;
+  bool              done;
+};
+
+typedef struct FakeTouch {
+  uint64_t begin;
+  uint64_t end;
+  uint32_t stream;
+  uint32_t clock;
+  bool     write;
+} FakeTouch;
+
+static struct {
+  FakeTopology    topology;
+  FakeContext     contexts[FAKE_MAX_DEVICES];
+  FakeKernel      kernels[FAKE_MAX_KERNELS];
+  uint32_t        streamClocks[FAKE_MAX_STREAMS];
+  bool            streamUsed[FAKE_MAX_STREAMS];
+  double          capacity[FAKE_RESOURCES];
+  uint32_t        copying[FAKE_MAX_DEVICES];
+  FakeAllocation *allocations;
+  FakeStreamOp   *head;
+  FakeStreamOp   *tail;
+  FakeStreamOp   *first;   /* the first not done yet */
+  FakeStreamOp  **running;
+  FakeEvent     **events;
+  FakeOp         *log;
+  FakeTouch      *touches;
+  double          now;     /* the devices' */
+  double          hostNow; /* the thread's that gives them work */
+  pthread_mutex_t lock;
+  pthread_cond_t  done;
+  uint32_t        kernelCount;
+  uint32_t        runningCount;
+  uint32_t        runningCapacity;
+  uint32_t        eventCount;
+  uint32_t        eventCapacity;
+  uint32_t        logCount;
+  uint32_t        logCapacity;
+  uint32_t        touchCount;
+  uint32_t        touchCapacity;
+  uint32_t        errors;
+  uint32_t        slowCalls;
+  uint32_t        live;
+  bool            initialized;
+  bool            hold;
+} fake = {.lock = PTHREAD_MUTEX_INITIALIZER, .done = PTHREAD_COND_INITIALIZER};
+
+static __thread FakeContext *contextStack[FAKE_CONTEXT_STACK];
+static __thread uint32_t     contextDepth;
+
+static void
+fakeError(const char *format, ...) {
+  va_list args;
+
+  if (fake.errors++ > 0u)
+    return;
+
+  fputs("fake CUDA: ", stderr);
+  va_start(args, format);
+  vfprintf(stderr, format, args);
+  va_end(args);
+  fputc('\n', stderr);
+}
+
+static FakeContext*
+fakeCurrent(void) {
+  return contextDepth > 0u ? contextStack[contextDepth - 1u] : NULL;
+}
+
+/* topology */
+
+FAKE_API
+void
+fakeTopologySwitch(FakeTopology *topology, uint32_t deviceCount, uint32_t switchLinks) {
+  uint32_t i;
+  uint32_t j;
+
+  memset(topology, 0, sizeof(*topology));
+  topology->deviceCount    = deviceCount;
+  topology->switchLinks    = switchLinks;
+  topology->linkBytesPerNs = 25.0;
+  topology->busBytesPerNs  = 50.0;
+
+  for (i = 0u; i < deviceCount; i++) {
+    for (j = 0u; j < deviceCount; j++) {
+      topology->peer[i][j]     = i != j;
+      topology->distance[i][j] = 40u;
+    }
+  }
+}
+
+FAKE_API
+void
+fakeTopologyBus(FakeTopology *topology, uint32_t deviceCount, bool peers) {
+  uint32_t i;
+  uint32_t j;
+
+  fakeTopologySwitch(topology, deviceCount, 0u);
+
+  for (i = 0u; i < deviceCount; i++) {
+    for (j = 0u; j < deviceCount; j++) {
+      topology->peer[i][j]     = peers && i != j;
+      topology->distance[i][j] = 10u;
+    }
+  }
+}
+
+FAKE_API
+const FakeTopology*
+fakeCudaTopology(void) {
+  return &fake.topology;
+}
+
+FAKE_API
+void
+fakeCudaSetTopology(const FakeTopology *topology) {
+  uint32_t i;
+  uint32_t j;
+
+  pthread_mutex_lock(&fake.lock);
+  fake.topology = *topology;
+
+  if (fake.topology.copyEngines == 0u)
+    fake.topology.copyEngines = 4u;
+
+  if (fake.topology.computeMajor == 0)
+    fake.topology.computeMajor = 9;
+
+  for (i = 0u; i < FAKE_MAX_DEVICES; i++) {
+    fake.contexts[i].device            = (int)i;
+    fake.contexts[i].peers             = 0u;
+    fake.capacity[FAKE_SWITCH_OUT + i] = topology->switchLinks * topology->linkBytesPerNs;
+    fake.capacity[FAKE_SWITCH_IN + i]  = topology->switchLinks * topology->linkBytesPerNs;
+    fake.capacity[FAKE_BUS_OUT + i]    = topology->busBytesPerNs;
+    fake.capacity[FAKE_BUS_IN + i]     = topology->busBytesPerNs;
+    fake.capacity[FAKE_MEMORY + i]     = kMemoryBytesPerNs;
+
+    for (j = 0u; j < FAKE_MAX_DEVICES; j++) {
+      fake.capacity[i * FAKE_MAX_DEVICES + j] = topology->links[i][j] * topology->linkBytesPerNs;
+    }
+  }
+
+  pthread_mutex_unlock(&fake.lock);
+}
+
+FAKE_API
+void
+fakeCudaAddKernel(const FakeKernel *kernel) {
+  if (fake.kernelCount < FAKE_MAX_KERNELS)
+    fake.kernels[fake.kernelCount++] = *kernel;
+}
+
+/* memory */
+
+static FakeAllocation*
+fakeFind(uint64_t address, uint64_t size) {
+  FakeAllocation *allocation;
+  uint64_t        base;
+
+  for (allocation = fake.allocations; allocation; allocation = allocation->next) {
+    base = (uint64_t)(uintptr_t)allocation->base;
+
+    if (address >= base && address - base <= allocation->size && size <= allocation->size - (address - base))
+      return allocation;
+  }
+
+  return NULL;
+}
+
+static bool
+fakeReaches(const FakeContext *context, const FakeAllocation *allocation) {
+  if (allocation->device == FAKE_HOST)
+    return true;
+
+  return allocation->device == context->device || (context->peers >> allocation->device & 1u) != 0u;
+}
+
+static void*
+fakeAllocate(size_t size, int device, bool portable) {
+  FakeAllocation *allocation;
+
+  if (!(allocation = calloc(1, sizeof(*allocation))) || posix_memalign((void **)&allocation->base, 4096u, size) != 0) {
+    free(allocation);
+    return NULL;
+  }
+
+  memset(allocation->base, 0xcd, size);
+  allocation->size     = size;
+  allocation->device   = device;
+  allocation->portable = portable;
+
+  pthread_mutex_lock(&fake.lock);
+  allocation->next = fake.allocations;
+  fake.allocations = allocation;
+  fake.live++;
+  fake.slowCalls++;
+  pthread_mutex_unlock(&fake.lock);
+
+  return allocation->base;
+}
+
+static void
+fakeRunLocked(void);
+
+static CUresult
+fakeFree(const void *base) {
+  FakeAllocation **link;
+  FakeAllocation  *allocation;
+
+  pthread_mutex_lock(&fake.lock);
+  fakeRunLocked();
+  fake.slowCalls++;
+
+  for (link = &fake.allocations; (allocation = *link); link = &allocation->next) {
+    if (allocation->base == base) {
+      *link = allocation->next;
+      fake.live--;
+      pthread_mutex_unlock(&fake.lock);
+      free(allocation->base);
+      free(allocation);
+      return CUDA_SUCCESS;
+    }
+  }
+
+  fakeError("freed memory it never gave");
+  pthread_mutex_unlock(&fake.lock);
+
+  return CUDA_ERROR_INVALID_VALUE;
+}
+
+/* virtual time */
+
+static void
+fakeAddFlow(FakeStreamOp *op, int src, int dst, uint64_t bytes) {
+  const FakeTopology *topology;
+  FakeFlow           *flow;
+
+  if (bytes == 0u || op->flowCount == FAKE_MAX_FLOWS)
+    return;
+
+  topology        = &fake.topology;
+  flow            = &op->flows[op->flowCount++];
+  flow->remaining = (double)bytes;
+
+  if (src == dst) {
+    flow->resourceCount = src == FAKE_HOST ? 0u : 1u;
+    flow->resources[0]  = src == FAKE_HOST ? 0u : FAKE_MEMORY + (uint32_t)src;
+  } else if (src == FAKE_HOST || dst == FAKE_HOST) {
+    flow->resourceCount = 1u;
+    flow->resources[0]  = src == FAKE_HOST ? FAKE_BUS_IN + (uint32_t)dst : FAKE_BUS_OUT + (uint32_t)src;
+  } else if (topology->links[src][dst] > 0u) {
+    flow->resourceCount = 1u;
+    flow->resources[0]  = (uint32_t)(src * FAKE_MAX_DEVICES + dst);
+  } else {
+    flow->resourceCount = 2u;
+    flow->resources[0]  = (topology->switchLinks > 0u ? FAKE_SWITCH_OUT : FAKE_BUS_OUT) + (uint32_t)src;
+    flow->resources[1]  = (topology->switchLinks > 0u ? FAKE_SWITCH_IN : FAKE_BUS_IN) + (uint32_t)dst;
+  }
+}
+
+/* a fair share for every flow in flight: the tightest link first */
+static void
+fakeShareLinks(void) {
+  double        left[FAKE_RESOURCES];
+  uint32_t      users[FAKE_RESOURCES];
+  FakeStreamOp *op;
+  FakeFlow     *flow;
+  double        share;
+  uint32_t      i;
+  uint32_t      o;
+  uint32_t      r;
+  uint32_t      tightest;
+
+  memcpy(left, fake.capacity, sizeof(left));
+  memset(users, 0, sizeof(users));
+
+  for (o = 0u; o < fake.runningCount; o++) {
+    op = fake.running[o];
+
+    for (i = 0u; i < op->flowCount; i++) {
+      flow       = &op->flows[i];
+      flow->rate = flow->remaining > 0.0 ? -1.0 : 0.0;
+
+      if (flow->rate < 0.0 && flow->resourceCount == 0u)
+        flow->rate = kMemoryBytesPerNs;
+
+      for (r = 0u; flow->rate < 0.0 && r < flow->resourceCount; r++) {
+        users[flow->resources[r]]++;
+      }
+    }
+  }
+
+  for (;;) {
+    share    = INFINITY;
+    tightest = FAKE_RESOURCES;
+
+    for (r = 0u; r < FAKE_RESOURCES; r++) {
+      if (users[r] > 0u && left[r] / users[r] < share) {
+        share    = left[r] / users[r];
+        tightest = r;
+      }
+    }
+
+    if (tightest == FAKE_RESOURCES)
+      return;
+
+    for (o = 0u; o < fake.runningCount; o++) {
+      op = fake.running[o];
+
+      for (i = 0u; i < op->flowCount; i++) {
+        flow = &op->flows[i];
+
+        if (flow->rate >= 0.0
+            || (flow->resources[0] != tightest && (flow->resourceCount < 2u || flow->resources[1] != tightest))) {
+          continue;
+        }
+
+        flow->rate = share;
+
+        for (r = 0u; r < flow->resourceCount; r++) {
+          left[flow->resources[r]] -= share;
+          users[flow->resources[r]]--;
+        }
+      }
+    }
+  }
+}
+
+static bool
+fakeFlowing(const FakeStreamOp *op) {
+  uint32_t i;
+
+  for (i = 0u; i < op->flowCount; i++) {
+    if (op->flows[i].remaining > 0.0)
+      return true;
+  }
+
+  return false;
+}
+
+static void
+fakeStartOp(FakeStreamOp *op) {
+  op->started                  = true;
+  op->minEnd                   = fake.now + op->call.nanoseconds;
+  fake.log[op->logIndex].start = fake.now;
+
+  if (fake.log[op->logIndex].kind == FAKE_OP_COPY)
+    fake.copying[op->stream->context->device]++;
+
+  if (fake.runningCount == fake.runningCapacity) {
+    fake.runningCapacity = fake.runningCapacity ? fake.runningCapacity * 2u : 64u;
+    fake.running         = realloc(fake.running, fake.runningCapacity * sizeof(*fake.running));
+  }
+
+  fake.running[fake.runningCount++] = op;
+}
+
+static void
+fakeFinishOp(uint32_t index) {
+  FakeStreamOp *op;
+
+  op                         = fake.running[index];
+  fake.running[index]        = fake.running[--fake.runningCount];
+  op->done                   = true;
+  fake.log[op->logIndex].end = fake.now;
+
+  if (fake.log[op->logIndex].kind == FAKE_OP_COPY) {
+    fake.copying[op->stream->context->device]--;
+    memcpy((void *)(uintptr_t)op->call.accesses[1].address,
+           (const void *)(uintptr_t)op->call.accesses[0].address,
+           op->call.accesses[0].size);
+  } else if (op->kernel) {
+    op->kernel->run(&op->call);
+  }
+}
+
+/* starts and ends everything that can at this moment */
+static void
+fakeSettle(void) {
+  FakeStreamOp *op;
+  uint32_t      i;
+  bool          moved;
+
+  do {
+    moved = false;
+
+    while (fake.first && fake.first->done) {
+      fake.first = fake.first->next;
+    }
+
+    for (op = fake.first; op && op->submitted <= fake.now; op = op->next) {
+      if (op->started || (op->previous && !op->previous->done) || (op->after && !op->after->done)
+          || (fake.log[op->logIndex].kind == FAKE_OP_COPY
+              && fake.copying[op->stream->context->device] == fake.topology.copyEngines)) {
+        continue;
+      }
+
+      fakeStartOp(op);
+      moved = true;
+    }
+
+    for (i = 0u; i < fake.runningCount;) {
+      op = fake.running[i];
+
+      if (op->minEnd <= fake.now && !fakeFlowing(op)) {
+        fakeFinishOp(i);
+        moved = true;
+      } else {
+        i++;
+      }
+    }
+  } while (moved);
+}
+
+/* to the next moment something changes; false: nothing is left to */
+static bool
+fakeAdvance(void) {
+  FakeStreamOp *op;
+  double        next;
+  double        end;
+  double        step;
+  uint32_t      i;
+  uint32_t      o;
+
+  next = INFINITY;
+  fakeShareLinks();
+
+  for (op = fake.first; op && op->submitted <= fake.now; op = op->next) {}
+
+  if (op)
+    next = op->submitted;
+
+  for (o = 0u; o < fake.runningCount; o++) {
+    op = fake.running[o];
+
+    if (op->minEnd > fake.now && op->minEnd < next)
+      next = op->minEnd;
+
+    for (i = 0u; i < op->flowCount; i++) {
+      if (op->flows[i].remaining > 0.0) {
+        end  = fake.now + op->flows[i].remaining / op->flows[i].rate;
+        next = end < next ? end : next;
+      }
+    }
+  }
+
+  if (next == INFINITY)
+    return false;
+
+  step = next - fake.now;
+
+  for (o = 0u; o < fake.runningCount; o++) {
+    op = fake.running[o];
+
+    for (i = 0u; i < op->flowCount; i++) {
+      op->flows[i].remaining -= op->flows[i].rate * step;
+
+      if (op->flows[i].remaining < 1e-3)
+        op->flows[i].remaining = 0.0;
+    }
+  }
+
+  fake.now = next;
+
+  return true;
+}
+
+static void
+fakeRunLocked(void) {
+  FakeStreamOp *op;
+  FakeStreamOp *next;
+  uint32_t      i;
+
+  if (!fake.head)
+    return;
+
+  fake.first = fake.head;
+
+  do {
+    fakeSettle();
+  } while (fakeAdvance());
+
+  for (i = 0u; i < fake.eventCount; i++) {
+    fake.events[i]->op = NULL;
+  }
+
+  for (op = fake.head; op; op = next) {
+    next = op->next;
+
+    if (!op->done)
+      fakeError("a stream never gets past its wait");
+
+    if (op->stream)
+      op->stream->last = NULL;
+
+    free(op->paramData);
+    free(op->clock);
+    free(op);
+  }
+
+  /* what comes after was given by a host that saw all of this done */
+  fake.head         = NULL;
+  fake.tail         = NULL;
+  fake.runningCount = 0u;
+  fake.touchCount   = 0u;
+  pthread_cond_broadcast(&fake.done);
+}
+
+FAKE_API
+void
+fakeCudaRun(void) {
+  pthread_mutex_lock(&fake.lock);
+  fakeRunLocked();
+  pthread_mutex_unlock(&fake.lock);
+}
+
+FAKE_API
+void
+fakeCudaHold(bool hold) {
+  pthread_mutex_lock(&fake.lock);
+  fake.hold = hold;
+
+  if (!hold)
+    fakeRunLocked();
+
+  pthread_cond_broadcast(&fake.done);
+  pthread_mutex_unlock(&fake.lock);
+}
+
+FAKE_API
+const FakeOp*
+fakeCudaOps(uint32_t *outCount) {
+  *outCount = fake.logCount;
+  return fake.log;
+}
+
+FAKE_API
+void
+fakeCudaClearOps(void) {
+  pthread_mutex_lock(&fake.lock);
+  fakeRunLocked();
+  fake.logCount  = 0u;
+  fake.slowCalls = 0u;
+  pthread_mutex_unlock(&fake.lock);
+}
+
+FAKE_API
+uint32_t
+fakeCudaErrors(void) {
+  return fake.errors;
+}
+
+FAKE_API
+uint32_t
+fakeCudaSlowCalls(void) {
+  return fake.slowCalls;
+}
+
+FAKE_API
+uint32_t
+fakeCudaLive(void) {
+  return fake.live;
+}
+
+/* order: an access and an earlier one to the same bytes, one of them a write,
+ * need a path of streams and events between them */
+static void
+fakeTouch(FakeStreamOp *op, const FakeAccess *access) {
+  FakeTouch *touch;
+  uint64_t   begin;
+  uint64_t   end;
+  uint32_t   i;
+
+  begin = access->address;
+  end   = begin + access->size;
+
+  for (i = 0u; i < fake.touchCount; i++) {
+    touch = &fake.touches[i];
+
+    if (touch->begin < end && begin < touch->end && (touch->write || access->write)
+        && touch->stream != op->streamIndex && op->clock[touch->stream] < touch->clock) {
+      fakeError("%s of %llu bytes on stream %u races a %s on stream %u",
+                access->write ? "a write" : "a read",
+                (unsigned long long)access->size,
+                op->streamIndex,
+                touch->write ? "write" : "read",
+                touch->stream);
+      return;
+    }
+  }
+
+  if (fake.touchCount == fake.touchCapacity) {
+    fake.touchCapacity = fake.touchCapacity ? fake.touchCapacity * 2u : 1024u;
+    fake.touches       = realloc(fake.touches, fake.touchCapacity * sizeof(*fake.touches));
+  }
+
+  touch         = &fake.touches[fake.touchCount++];
+  touch->begin  = begin;
+  touch->end    = end;
+  touch->stream = op->streamIndex;
+  touch->clock  = op->clock[op->streamIndex];
+  touch->write  = access->write;
+}
+
+/* locked. after: a wait's record */
+static FakeStreamOp*
+fakeGive(FakeStream *stream, FakeOpKind kind, FakeStreamOp *after) {
+  FakeStreamOp *op;
+  FakeOp       *log;
+  uint32_t      i;
+
+  op        = calloc(1, sizeof(*op));
+  op->clock = malloc(FAKE_MAX_STREAMS * sizeof(*op->clock));
+
+  if (stream->last) {
+    memcpy(op->clock, stream->last->clock, FAKE_MAX_STREAMS * sizeof(*op->clock));
+  } else {
+    memset(op->clock, 0, FAKE_MAX_STREAMS * sizeof(*op->clock));
+  }
+
+  for (i = 0u; after && i < FAKE_MAX_STREAMS; i++) {
+    if (after->clock[i] > op->clock[i])
+      op->clock[i] = after->clock[i];
+  }
+
+  op->clock[stream->index] = ++fake.streamClocks[stream->index];
+
+  if (fake.hostNow < fake.now)
+    fake.hostNow = fake.now;
+
+  fake.hostNow   += kCallNs;
+  op->submitted   = fake.hostNow;
+  op->stream      = stream;
+  op->streamIndex = stream->index;
+  op->previous    = stream->last;
+  op->after       = after;
+  stream->last    = op;
+
+  if (fake.tail) {
+    fake.tail->next = op;
+  } else {
+    fake.head = op;
+  }
+
+  fake.tail = op;
+
+  if (fake.logCount == fake.logCapacity) {
+    fake.logCapacity = fake.logCapacity ? fake.logCapacity * 2u : 1024u;
+    fake.log         = realloc(fake.log, fake.logCapacity * sizeof(*fake.log));
+  }
+
+  op->logIndex = fake.logCount++;
+  log          = &fake.log[op->logIndex];
+  memset(log, 0, sizeof(*log));
+  log->kind      = kind;
+  log->device    = stream->context->device;
+  log->stream    = stream->index;
+  log->srcDevice = FAKE_HOST;
+  log->dstDevice = FAKE_HOST;
+
+  return op;
+}
+
+static bool
+fakeStreamValid(const FakeStream *stream, const char *call) {
+  if (!stream || fakeCurrent() != stream->context) {
+    fakeError("%s on a stream of another context", call);
+    return false;
+  }
+
+  return true;
+}
+
+/* driver */
+
+FAKE_API
+CUresult
+cuInit(unsigned int flags) {
+  (void)flags;
+  fake.initialized = true;
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuDriverGetVersion(int *version) {
+  *version = 12080;
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuDeviceGetCount(int *count) {
+  *count = (int)fake.topology.deviceCount;
+  return fake.initialized ? CUDA_SUCCESS : FAKE_ERROR_NOT_INIT;
+}
+
+FAKE_API
+CUresult
+cuDeviceGet(CUdevice *device, int ordinal) {
+  *device = ordinal;
+  return ordinal >= 0 && ordinal < (int)fake.topology.deviceCount ? CUDA_SUCCESS : FAKE_INVALID_DEVICE;
+}
+
+FAKE_API
+CUresult
+cuDeviceGetName(char *name, int length, CUdevice device) {
+  snprintf(name, (size_t)length, "fake device %d", device);
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuDeviceGetUuid_v2(CUuuid *uuid, CUdevice device) {
+  memset(uuid, 0, sizeof(*uuid));
+  uuid->bytes[0]  = 0xfa;
+  uuid->bytes[15] = (uint8_t)device;
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuDeviceGetAttribute(int *value, int attribute, CUdevice device) {
+  (void)device;
+
+  switch (attribute) {
+    case CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK:
+    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X:
+    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y:
+      *value = 1024;
+      break;
+    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z:
+      *value = 64;
+      break;
+    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X:
+      *value = INT32_MAX;
+      break;
+    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y:
+    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z:
+      *value = 65535;
+      break;
+    case CU_DEVICE_ATTRIBUTE_WARP_SIZE:
+      *value = 32;
+      break;
+    case CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING:
+      *value = 1;
+      break;
+    case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR:
+      *value = fake.topology.computeMajor;
+      break;
+    case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR:
+      *value = fake.topology.computeMinor;
+      break;
+    default:
+      return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuDeviceCanAccessPeer(int *canAccess, CUdevice device, CUdevice peer) {
+  *canAccess = fake.topology.peer[device][peer];
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuDeviceGetP2PAttribute(int *value, int attribute, CUdevice device, CUdevice peer) {
+  *value = 0;
+
+  if (device == peer)
+    return FAKE_INVALID_DEVICE;
+
+  if (attribute == CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK) {
+    *value = (int)fake.topology.rank[device][peer];
+  } else if (attribute == CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC) {
+    *value = fake.topology.switchLinks > 0u || fake.topology.links[device][peer] > 0u;
+  }
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice device) {
+  pthread_mutex_lock(&fake.lock);
+  fake.contexts[device].retained++;
+  fake.live++;
+  pthread_mutex_unlock(&fake.lock);
+  *context = &fake.contexts[device];
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuDevicePrimaryCtxRelease_v2(CUdevice device) {
+  pthread_mutex_lock(&fake.lock);
+
+  if (fake.contexts[device].retained == 0u) {
+    fakeError("released a context it doesn't hold");
+  } else {
+    fake.live--;
+
+    if (--fake.contexts[device].retained == 0u)
+      fake.contexts[device].peers = 0u;
+  }
+
+  pthread_mutex_unlock(&fake.lock);
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuCtxPushCurrent_v2(CUcontext context) {
+  if (contextDepth == FAKE_CONTEXT_STACK) {
+    fakeError("contexts pushed without a pop");
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  contextStack[contextDepth++] = context;
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuCtxPopCurrent_v2(CUcontext *context) {
+  if (contextDepth == 0u) {
+    fakeError("popped a context it never pushed");
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  *context = contextStack[--contextDepth];
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuCtxEnablePeerAccess(CUcontext peer, unsigned int flags) {
+  FakeContext *current;
+  CUresult     result;
+
+  (void)flags;
+  current = fakeCurrent();
+
+  if (!current || !peer || !fake.topology.peer[current->device][peer->device])
+    return 217;
+
+  pthread_mutex_lock(&fake.lock);
+  result = CUDA_SUCCESS;
+
+  if ((current->peers >> peer->device & 1u) != 0u) {
+    result = CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED;
+  } else if (fake.topology.peerLimit > 0u
+             && (uint32_t)__builtin_popcountll(current->peers) >= fake.topology.peerLimit) {
+    result = FAKE_TOO_MANY_PEERS;
+  } else {
+    current->peers |= UINT64_C(1) << peer->device;
+  }
+
+  pthread_mutex_unlock(&fake.lock);
+
+  return result;
+}
+
+FAKE_API
+CUresult
+cuStreamCreate(CUstream *stream, unsigned int flags) {
+  FakeStream *native;
+  uint32_t    index;
+
+  (void)flags;
+
+  if (!fakeCurrent() || !(native = calloc(1, sizeof(*native))))
+    return CUDA_ERROR_INVALID_VALUE;
+
+  pthread_mutex_lock(&fake.lock);
+
+  for (index = 0u; index < FAKE_MAX_STREAMS && fake.streamUsed[index]; index++) {}
+
+  if (index == FAKE_MAX_STREAMS) {
+    pthread_mutex_unlock(&fake.lock);
+    free(native);
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+
+  fake.streamUsed[index] = true;
+  fake.live++;
+  fake.slowCalls++;
+  pthread_mutex_unlock(&fake.lock);
+
+  native->context = fakeCurrent();
+  native->index   = index;
+  *stream         = native;
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuStreamDestroy_v2(CUstream stream) {
+  pthread_mutex_lock(&fake.lock);
+  fakeRunLocked();
+  fake.streamUsed[stream->index] = false;
+  fake.live--;
+  pthread_mutex_unlock(&fake.lock);
+  free(stream);
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuStreamSynchronize(CUstream stream) {
+  (void)stream;
+  pthread_mutex_lock(&fake.lock);
+  fake.slowCalls++;
+  fakeRunLocked();
+  pthread_mutex_unlock(&fake.lock);
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuStreamWaitEvent(CUstream stream, CUevent event, unsigned int flags) {
+  (void)flags;
+
+  if (!stream || !event) {
+    fakeError("a wait without a stream or an event");
+    return FAKE_INVALID_HANDLE;
+  }
+
+  /* only what is recorded now counts: nothing yet, or done, is no wait */
+  pthread_mutex_lock(&fake.lock);
+
+  if (event->op)
+    (void)fakeGive(stream, FAKE_OP_WAIT, event->op);
+
+  pthread_mutex_unlock(&fake.lock);
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuEventCreate(CUevent *event, unsigned int flags) {
+  FakeEvent *native;
+
+  (void)flags;
+
+  if (!fakeCurrent() || !(native = calloc(1, sizeof(*native))))
+    return CUDA_ERROR_INVALID_VALUE;
+
+  native->context = fakeCurrent();
+  pthread_mutex_lock(&fake.lock);
+
+  if (fake.eventCount == fake.eventCapacity) {
+    fake.eventCapacity = fake.eventCapacity ? fake.eventCapacity * 2u : 256u;
+    fake.events        = realloc(fake.events, fake.eventCapacity * sizeof(*fake.events));
+  }
+
+  fake.events[fake.eventCount++] = native;
+  fake.live++;
+  fake.slowCalls++;
+  pthread_mutex_unlock(&fake.lock);
+  *event = native;
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuEventDestroy_v2(CUevent event) {
+  uint32_t i;
+
+  pthread_mutex_lock(&fake.lock);
+
+  for (i = 0u; i < fake.eventCount && fake.events[i] != event; i++) {}
+
+  if (i == fake.eventCount) {
+    fakeError("destroyed an event it never made");
+    pthread_mutex_unlock(&fake.lock);
+    return FAKE_INVALID_HANDLE;
+  }
+
+  fake.events[i] = fake.events[--fake.eventCount];
+  fake.live--;
+  pthread_mutex_unlock(&fake.lock);
+  free(event);
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuEventRecord(CUevent event, CUstream stream) {
+  if (!event || !stream || event->context != stream->context) {
+    fakeError("an event recorded on a stream of another context");
+    return FAKE_INVALID_HANDLE;
+  }
+
+  pthread_mutex_lock(&fake.lock);
+  event->op = fakeGive(stream, FAKE_OP_RECORD, NULL);
+  pthread_mutex_unlock(&fake.lock);
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuEventSynchronize(CUevent event) {
+  pthread_mutex_lock(&fake.lock);
+
+  while (event->op) {
+    if (fake.hold) {
+      pthread_cond_wait(&fake.done, &fake.lock);
+    } else {
+      fakeRunLocked();
+    }
+  }
+
+  pthread_mutex_unlock(&fake.lock);
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuEventQuery(CUevent event) {
+  CUresult result;
+
+  pthread_mutex_lock(&fake.lock);
+  result = event->op ? FAKE_NOT_READY : CUDA_SUCCESS;
+  pthread_mutex_unlock(&fake.lock);
+
+  return result;
+}
+
+FAKE_API
+CUresult
+cuMemAlloc_v2(CUdeviceptr *address, size_t size) {
+  void *base;
+
+  if (!fakeCurrent() || !(base = fakeAllocate(size, fakeCurrent()->device, false)))
+    return CUDA_ERROR_OUT_OF_MEMORY;
+
+  *address = (CUdeviceptr)(uintptr_t)base;
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuMemFree_v2(CUdeviceptr address) {
+  return fakeFree((const void *)(uintptr_t)address);
+}
+
+FAKE_API
+CUresult
+cuMemHostAlloc(void **host, size_t size, unsigned int flags) {
+  if (!fakeCurrent() || !(*host = fakeAllocate(size, FAKE_HOST, (flags & CU_MEMHOSTALLOC_PORTABLE) != 0u)))
+    return CUDA_ERROR_OUT_OF_MEMORY;
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuMemFreeHost(void *host) {
+  return fakeFree(host);
+}
+
+FAKE_API
+CUresult
+cuMemHostGetDevicePointer_v2(CUdeviceptr *address, void *host, unsigned int flags) {
+  (void)flags;
+  *address = (CUdeviceptr)(uintptr_t)host;
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t size) {
+  FakeAllocation *allocation;
+
+  pthread_mutex_lock(&fake.lock);
+  fakeRunLocked();
+  allocation = fakeFind(dst, size);
+
+  if (!allocation || !fakeCurrent() || !fakeReaches(fakeCurrent(), allocation)) {
+    fakeError("a host write outside what the context reaches");
+    pthread_mutex_unlock(&fake.lock);
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  memcpy((void *)(uintptr_t)dst, src, size);
+  pthread_mutex_unlock(&fake.lock);
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t size) {
+  FakeAllocation *allocation;
+
+  pthread_mutex_lock(&fake.lock);
+  fakeRunLocked();
+  allocation = fakeFind(src, size);
+
+  if (!allocation || !fakeCurrent() || !fakeReaches(fakeCurrent(), allocation)) {
+    fakeError("a host read outside what the context reaches");
+    pthread_mutex_unlock(&fake.lock);
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  memcpy(dst, (const void *)(uintptr_t)src, size);
+  pthread_mutex_unlock(&fake.lock);
+
+  return CUDA_SUCCESS;
+}
+
+/* checks op's accesses, and makes their transfers its flows */
+static bool
+fakePlace(FakeStreamOp *op, const char *what) {
+  const FakeAccess     *access;
+  const FakeAllocation *allocation;
+  FakeContext          *context;
+  uint32_t              i;
+
+  context = op->stream->context;
+
+  for (i = 0u; i < op->call.accessCount; i++) {
+    access = &op->call.accesses[i];
+
+    if (access->size == 0u)
+      continue;
+
+    if (!(allocation = fakeFind(access->address, access->size))) {
+      fakeError("%s touches %llu bytes that aren't all in one allocation",
+                what,
+                (unsigned long long)access->size);
+      return false;
+    }
+
+    if (!fakeReaches(context, allocation)) {
+      fakeError("%s on device %d touches device %d's memory without access to it",
+                what,
+                context->device,
+                allocation->device);
+      return false;
+    }
+
+    fakeTouch(op, access);
+  }
+
+  return true;
+}
+
+FAKE_API
+CUresult
+cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t size, CUstream stream) {
+  const FakeAllocation *from;
+  const FakeAllocation *to;
+  FakeStreamOp         *op;
+  CUresult              result;
+
+  pthread_mutex_lock(&fake.lock);
+
+  if (!fakeStreamValid(stream, "a copy")) {
+    pthread_mutex_unlock(&fake.lock);
+    return FAKE_INVALID_HANDLE;
+  }
+
+  op                   = fakeGive(stream, FAKE_OP_COPY, NULL);
+  op->call.accessCount = 2u;
+  op->call.accesses[0] = (FakeAccess){.address = src, .size = size};
+  op->call.accesses[1] = (FakeAccess){.address = dst, .size = size, .write = true};
+  op->call.nanoseconds = kCopyNs;
+  result               = CUDA_SUCCESS;
+
+  if (fakePlace(op, "a copy")) {
+    from                               = fakeFind(src, size);
+    to                                 = fakeFind(dst, size);
+    fake.log[op->logIndex].srcDevice   = from->device;
+    fake.log[op->logIndex].dstDevice   = to->device;
+    fake.log[op->logIndex].bytes       = size;
+    fakeAddFlow(op, from->device, to->device, size);
+  } else {
+    op->call.accesses[0].size = 0u;
+    result                    = CUDA_ERROR_INVALID_VALUE;
+  }
+
+  pthread_mutex_unlock(&fake.lock);
+
+  return result;
+}
+
+/* modules: the entries' names, parameters and clusters, read from the PTX */
+
+static const char*
+fakeSkipSpace(const char *text) {
+  while (*text && isspace((unsigned char)*text)) {
+    text++;
+  }
+
+  return text;
+}
+
+static uint32_t
+fakeTypeSize(const char *type) {
+  const char *digits;
+
+  digits = type;
+
+  while (*digits && !isdigit((unsigned char)*digits)) {
+    digits++;
+  }
+
+  return (uint32_t)strtoul(digits, NULL, 10) / 8u;
+}
+
+/* .param [.align n] .type [.ptr ...] name[size] */
+static bool
+fakeParseParam(const char *text, const char *end, FakeEntry *entry) {
+  const char *type;
+  const char *bracket;
+  uint32_t    size;
+  uint32_t    align;
+
+  if (entry->paramCount == FAKE_MAX_PARAMS || strncmp(text, ".param", 6u) != 0)
+    return false;
+
+  text  = fakeSkipSpace(text + 6u);
+  align = 0u;
+
+  if (strncmp(text, ".align", 6u) == 0) {
+    align = (uint32_t)strtoul(text + 6u, (char **)&text, 10);
+    text  = fakeSkipSpace(text);
+  }
+
+  type    = text;
+  size    = fakeTypeSize(type);
+  bracket = memchr(text, '[', (size_t)(end - text));
+
+  if (bracket)
+    size *= (uint32_t)strtoul(bracket + 1, NULL, 10);
+
+  entry->paramSizes[entry->paramCount]  = size;
+  entry->paramAligns[entry->paramCount] = align ? align : fakeTypeSize(type);
+  entry->paramCount++;
+
+  return size > 0u;
+}
+
+static FakeEntry*
+fakeParseEntry(const char *text) {
+  FakeEntry  *entry;
+  const char *end;
+  const char *close;
+  const char *body;
+  const char *cluster;
+  size_t      length;
+
+  if (!(entry = calloc(1, sizeof(*entry))))
+    return NULL;
+
+  text   = fakeSkipSpace(text);
+  length = strcspn(text, " \t\r\n({");
+  snprintf(entry->name, sizeof(entry->name), "%.*s", (int)length, text);
+  text   = fakeSkipSpace(text + length);
+
+  if (*text == '(') {
+    close = strchr(text, ')');
+    text  = fakeSkipSpace(text + 1);
+
+    while (close && text < close) {
+      end = memchr(text, ',', (size_t)(close - text));
+      end = end ? end : close;
+
+      if (!fakeParseParam(text, end, entry)) {
+        fakeError("%s has a parameter this can't read: %.*s", entry->name, (int)(end - text), text);
+        break;
+      }
+
+      text = fakeSkipSpace(end + (end < close));
+    }
+
+    text = close ? close : text;
+  }
+
+  body    = strchr(text, '{');
+  cluster = strstr(text, ".reqnctapercluster");
+
+  if (cluster && body && cluster < body) {
+    entry->cluster[0] = entry->cluster[1] = entry->cluster[2] = 1u;
+    sscanf(cluster + 18, "%u , %u , %u", &entry->cluster[0], &entry->cluster[1], &entry->cluster[2]);
+  }
+
+  return entry;
+}
+
+FAKE_API
+CUresult
+cuModuleLoadDataEx(CUmodule    *module,
+                   const void  *image,
+                   unsigned int optionCount,
+                   int         *options,
+                   void       **optionValues) {
+  FakeModule *native;
+  FakeEntry  *entry;
+  const char *text;
+
+  (void)optionCount;
+  (void)options;
+  (void)optionValues;
+
+  if (!(native = calloc(1, sizeof(*native))))
+    return CUDA_ERROR_OUT_OF_MEMORY;
+
+  if (getenv("FAKE_CUDA_PRINT"))
+    puts(image);
+
+  for (text = image; (text = strstr(text, ".entry")); text += 6u) {
+    if ((entry = fakeParseEntry(text + 6u))) {
+      entry->next     = native->entries;
+      native->entries = entry;
+    }
+  }
+
+  pthread_mutex_lock(&fake.lock);
+  fake.live++;
+  fake.slowCalls++;
+  pthread_mutex_unlock(&fake.lock);
+  *module = native;
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuModuleUnload(CUmodule module) {
+  FakeEntry *entry;
+  FakeEntry *next;
+
+  pthread_mutex_lock(&fake.lock);
+  fakeRunLocked();
+  fake.live--;
+  pthread_mutex_unlock(&fake.lock);
+
+  for (entry = module->entries; entry; entry = next) {
+    next = entry->next;
+    free(entry);
+  }
+
+  free(module);
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuModuleGetFunction(CUfunction *function, CUmodule module, const char *name) {
+  FakeEntry *entry;
+
+  for (entry = module->entries; entry && strcmp(entry->name, name) != 0; entry = entry->next) {}
+
+  *function = (CUfunction)entry;
+
+  return entry ? CUDA_SUCCESS : FAKE_NOT_FOUND;
+}
+
+/* the owner of what a launch touches, for its flows */
+static void
+fakeKernelFlows(FakeStreamOp *op) {
+  const FakeAllocation *allocation;
+  const FakeAccess     *access;
+  uint32_t              i;
+  int                   device;
+
+  device = op->stream->context->device;
+
+  for (i = 0u; i < op->call.accessCount; i++) {
+    access = &op->call.accesses[i];
+
+    if (access->size == 0u || !(allocation = fakeFind(access->address, access->size)))
+      continue;
+
+    if (access->write) {
+      fakeAddFlow(op, device, allocation->device, access->size);
+    } else {
+      fakeAddFlow(op, allocation->device, device, access->size);
+    }
+
+    fake.log[op->logIndex].bytes += access->size;
+  }
+}
+
+static CUresult
+fakeLaunch(const FakeEntry *entry,
+           const uint32_t  *grid,
+           const uint32_t  *block,
+           const uint32_t  *cluster,
+           CUstream         stream,
+           void           **params) {
+  const FakeKernel *kernel;
+  FakeStreamOp     *op;
+  uint8_t          *data;
+  size_t            size;
+  uint32_t          i;
+
+  pthread_mutex_lock(&fake.lock);
+
+  if (!entry || !fakeStreamValid(stream, "a launch")) {
+    pthread_mutex_unlock(&fake.lock);
+    return FAKE_INVALID_HANDLE;
+  }
+
+  if (grid[0] == 0u || grid[1] == 0u || grid[2] == 0u || block[0] * block[1] * block[2] > 1024u) {
+    fakeError("%s launched with an empty grid or too large a block", entry->name);
+    pthread_mutex_unlock(&fake.lock);
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  for (i = 0u; i < 3u; i++) {
+    if ((entry->cluster[i] != 0u && entry->cluster[i] != cluster[i])
+        || (cluster[i] != 0u && (grid[i] % cluster[i] != 0u || cluster[0] * cluster[1] * cluster[2] > 8u))) {
+      fakeError("%s launched with a cluster its grid or entry doesn't allow", entry->name);
+      pthread_mutex_unlock(&fake.lock);
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+  }
+
+  kernel = NULL;
+
+  for (i = 0u; i < fake.kernelCount; i++) {
+    if (strcmp(fake.kernels[i].name, entry->name) == 0)
+      kernel = &fake.kernels[i];
+  }
+
+  if (!kernel) {
+    fakeError("no stand-in for kernel %s", entry->name);
+    pthread_mutex_unlock(&fake.lock);
+    return FAKE_NOT_FOUND;
+  }
+
+  op         = fakeGive(stream, FAKE_OP_KERNEL, NULL);
+  op->kernel = kernel;
+  size       = 0u;
+
+  for (i = 0u; i < entry->paramCount; i++) {
+    size += (entry->paramSizes[i] + 15u) & ~15u;
+  }
+
+  op->paramData       = data = calloc(1, size + 16u);
+  op->call.paramCount = entry->paramCount;
+
+  for (i = 0u; i < entry->paramCount; i++) {
+    op->call.params[i]     = data;
+    op->call.paramSizes[i] = entry->paramSizes[i];
+    memcpy(data, params[i], entry->paramSizes[i]);
+    data += (entry->paramSizes[i] + 15u) & ~15u;
+  }
+
+  memcpy(op->call.grid, grid, sizeof(op->call.grid));
+  memcpy(op->call.block, block, sizeof(op->call.block));
+  memcpy(op->call.cluster, cluster, sizeof(op->call.cluster));
+  fake.log[op->logIndex].name = kernel->name;
+  op->call.nanoseconds        = kCopyNs;
+  kernel->describe(&op->call);
+
+  if (!fakePlace(op, entry->name)) {
+    op->kernel = NULL;
+    pthread_mutex_unlock(&fake.lock);
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  fakeKernelFlows(op);
+  pthread_mutex_unlock(&fake.lock);
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuLaunchKernel(CUfunction   function,
+               unsigned int gridX,
+               unsigned int gridY,
+               unsigned int gridZ,
+               unsigned int blockX,
+               unsigned int blockY,
+               unsigned int blockZ,
+               unsigned int sharedMemoryBytes,
+               CUstream     stream,
+               void       **kernelParams,
+               void       **extra) {
+  const uint32_t grid[3]    = {gridX, gridY, gridZ};
+  const uint32_t block[3]   = {blockX, blockY, blockZ};
+  const uint32_t cluster[3] = {0u, 0u, 0u};
+
+  (void)sharedMemoryBytes;
+  (void)extra;
+
+  return fakeLaunch((const FakeEntry *)function, grid, block, cluster, stream, kernelParams);
+}
+
+/* what the backend loads and these tests don't use */
+
+#define FAKE_UNSUPPORTED(name)                                                \
+  FAKE_API CUresult name(void);                                               \
+  FAKE_API CUresult name(void) { return FAKE_NOT_SUPPORTED; }
+
+FAKE_UNSUPPORTED(cuArray3DCreate_v2)
+FAKE_UNSUPPORTED(cuArrayDestroy)
+FAKE_UNSUPPORTED(cuMipmappedArrayCreate)
+FAKE_UNSUPPORTED(cuMipmappedArrayDestroy)
+FAKE_UNSUPPORTED(cuMipmappedArrayGetLevel)
+FAKE_UNSUPPORTED(cuMemcpy3D_v2)
+FAKE_UNSUPPORTED(cuSurfObjectCreate)
+FAKE_UNSUPPORTED(cuSurfObjectDestroy)
+FAKE_UNSUPPORTED(cuTexObjectCreate)
+FAKE_UNSUPPORTED(cuTexObjectDestroy)

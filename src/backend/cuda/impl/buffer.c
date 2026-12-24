@@ -34,7 +34,10 @@ cuda__allocHostRead(GPUDeviceCuda *device, uint64_t sizeBytes, GPUBufferCuda *na
     return false;
   }
 
-  if (driver->memHostAlloc(&host, (size_t)sizeBytes, CU_MEMHOSTALLOC_DEVICEMAP) == CUDA_SUCCESS
+  /* portable: the other devices of a group reach it too */
+  if (driver->memHostAlloc(&host,
+                           (size_t)sizeBytes,
+                           CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP) == CUDA_SUCCESS
       && driver->memHostGetDevicePointer(&native->address, host, 0u) != CUDA_SUCCESS) {
     (void)driver->memFreeHost(host);
     host = NULL;
@@ -134,6 +137,12 @@ cuda_destroyBuffer(GPUBuffer *__restrict buffer) {
 
   native = buffer ? buffer->_priv : NULL;
   device = buffer ? cuda_device(buffer->device) : NULL;
+
+  if (native && native->group) {
+    free(native);
+    free(buffer);
+    return;
+  }
 
   if (native && device && native->poolBlock) {
     cuda_poolRelease(device, native);

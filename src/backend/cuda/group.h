@@ -1,0 +1,158 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef gpu_cuda_group_h
+#define gpu_cuda_group_h
+
+#include "common.h"
+#include "../../api/device_group_internal.h"
+
+enum {
+  CUDA_STAGE_SLOT_COUNT = 4u,
+  CUDA_STAGE_SLOT_BYTES = 4u << 20
+};
+
+#if defined(_WIN32) || defined(WIN32)
+typedef CRITICAL_SECTION GPUCudaLock;
+#else
+typedef pthread_mutex_t  GPUCudaLock;
+#endif
+
+/* a stream work is given to, and an event of its own that other streams wait
+ * on to come after it */
+typedef struct GPUCudaLane {
+  CUcontext context;
+  CUstream  stream;
+  CUevent   order;
+} GPUCudaLane;
+
+/* copies between two devices no path joins: out of one into a ring of pinned
+ * host slots, and from them into the other, both at once. events order the two
+ * and the slots' reuse, so the host never waits */
+struct GPUCudaStage {
+  GPUCUDA    *driver;
+  CUcontext   srcContext;
+  CUcontext   dstContext;
+  void       *host;
+  CUstream    outStream;
+  CUstream    inStream;
+  CUevent     out[CUDA_STAGE_SLOT_COUNT];
+  CUevent     in[CUDA_STAGE_SLOT_COUNT];
+  GPUCudaLock lock;
+  uint32_t    next;
+  bool        ready;
+};
+
+typedef struct GPUCudaPeer {
+  GPUPeerPropertiesEXT properties;
+  GPUCudaStage         stage; /* from the first device's memory to the second's */
+} GPUCudaPeer;
+
+struct GPUDeviceGroupCuda {
+  GPUCUDA           *driver;
+  GPUDeviceGroupEXT *group;
+  GPUCudaLock        lock; /* the making of stages */
+  uint32_t           deviceCount;
+  GPUCudaPeer        peers[]; /* [device * deviceCount + peer] */
+};
+
+typedef struct GPUCudaPeerLink {
+  GPUPeerLinkEXT        link;
+  GPUPeerBusDistanceEXT busDistance;
+  uint32_t              linkCount;
+} GPUCudaPeerLink;
+
+static GPU_INLINE bool
+cuda_lockInit(GPUCudaLock *lock) {
+#if defined(_WIN32) || defined(WIN32)
+  InitializeCriticalSection(lock);
+  return true;
+#else
+  return pthread_mutex_init(lock, NULL) == 0;
+#endif
+}
+
+static GPU_INLINE void
+cuda_lockDestroy(GPUCudaLock *lock) {
+#if defined(_WIN32) || defined(WIN32)
+  DeleteCriticalSection(lock);
+#else
+  pthread_mutex_destroy(lock);
+#endif
+}
+
+static GPU_INLINE void
+cuda_lock(GPUCudaLock *lock) {
+#if defined(_WIN32) || defined(WIN32)
+  EnterCriticalSection(lock);
+#else
+  pthread_mutex_lock(lock);
+#endif
+}
+
+static GPU_INLINE void
+cuda_unlock(GPUCudaLock *lock) {
+#if defined(_WIN32) || defined(WIN32)
+  LeaveCriticalSection(lock);
+#else
+  pthread_mutex_unlock(lock);
+#endif
+}
+
+static GPU_INLINE GPUDeviceGroupCuda*
+cuda_group(const GPUDeviceGroupEXT *group) {
+  return group->_priv;
+}
+
+static GPU_INLINE bool
+cuda_reaches(const GPUDeviceGroupCuda *group, uint32_t device, uint32_t peer) {
+  return device == peer || group->peers[device * group->deviceCount + peer].properties.directAccess;
+}
+
+/* what joins each pair of physical devices, links[first * count + second];
+ * left unknown where the system's management library isn't there */
+void
+cuda_peerLinks(const CUuuid *uuids, uint32_t count, GPUCudaPeerLink *links);
+
+/* the stage from one device's memory to another's, made at the first call */
+GPUResult
+cuda_groupStage(GPUDeviceGroupCuda *group, uint32_t src, uint32_t dst, GPUCudaStage **outStage);
+
+/* gives lane's stream a copy, through stage or (NULL) straight. the lane's
+ * context is current */
+CUresult
+cuda_copy(GPUCUDA           *driver,
+          const GPUCudaLane *lane,
+          GPUCudaStage      *stage,
+          CUdeviceptr        dst,
+          CUdeviceptr        src,
+          uint64_t           size);
+
+/* a timeline over count devices, with a reference for each */
+GPUCudaTimeline*
+cuda_createTimeline(GPUCUDA *driver, uint32_t count, uint64_t initialValue);
+/* releases device's reference, its context current */
+void
+cuda_releaseTimeline(GPUCudaTimeline *timeline, GPUDeviceCuda *device, uint32_t index);
+/* a value a submit signals or one already reached */
+bool
+cuda_timelineSubmitted(GPUCudaTimeline *timeline, uint64_t value);
+CUresult
+cuda_waitTimeline(GPUCudaTimeline *timeline, CUstream stream, uint64_t value);
+CUresult
+cuda_signalTimeline(GPUCudaTimeline *timeline, uint32_t device, CUstream stream, uint64_t value);
+
+#endif /* gpu_cuda_group_h */

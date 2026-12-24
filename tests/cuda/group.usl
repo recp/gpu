@@ -1,0 +1,11 @@
+struct Scale {
+  factor: float
+  bias:   float
+}
+
+kern(256) scaled(values: [float] #buffer(0) #group(1),
+                 inout output: [float] #buffer(1) #group(1),
+                 params: Scale #buffer(0) #group(0) #dynamic_offset,
+                 globalId: uint #global_id) {
+  output[globalId] = values[globalId] * params.factor + params.bias
+}

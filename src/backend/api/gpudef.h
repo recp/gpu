@@ -29,6 +29,7 @@ extern "C" {
 #include "buffer.h"
 #include "memory.h"
 #include "multigpu.h"
+#include "device-group.h"
 #include "texture.h"
 #include "commandbuffer.h"
 #include "commandqueue.h"
@@ -68,6 +69,7 @@ typedef struct GPUApi {
   GPUBufferApi          buf;
   GPUMemoryApi          memory;
   GPUMultiGPUApi        multigpu;
+  GPUDeviceGroupApi     deviceGroup;
   GPUTextureApi         texture;
   GPUCommandBufferApi   cmdbuf;
   GPUCommandQueueApi    cmdque;

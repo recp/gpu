@@ -75,6 +75,10 @@ if(GPU_BUILD_TESTS)
   add_subdirectory(api)
   add_subdirectory(common)
 
+  if(GPU_BUILD_CUDA AND NOT WIN32)
+    add_subdirectory(cuda)
+  endif()
+
   get_property(GPU_GENERATOR_IS_MULTI_CONFIG GLOBAL
                PROPERTY GENERATOR_IS_MULTI_CONFIG)
 

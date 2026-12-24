@@ -34,6 +34,8 @@ cuda__setup(void) {
   cuda_initSampler(&cuda.sampler);
   cuda_initDescriptor(&cuda.descriptor);
   cuda_initMultiGPU(&cuda.multigpu);
+  cuda_initDeviceGroup(&cuda.deviceGroup);
+  cuda_initTransfer(&cuda.renderPass);
   cuda_initLibrary(&cuda.library);
   cuda_initCompute(&cuda.compute);
 

@@ -37,6 +37,7 @@ extern "C" {
 #include "ml.h"
 #include "memory.h"
 #include "multigpu.h"
+#include "device-group.h"
 #include "cmd-enc.h"
 #include "query.h"
 #include "barrier.h"

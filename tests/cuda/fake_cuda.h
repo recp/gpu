@@ -1,0 +1,136 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef fake_cuda_h
+#define fake_cuda_h
+
+/* a CUDA driver without a GPU: devices, links, streams and events in virtual
+ * time. copies move real memory and kernels are C functions the test gives,
+ * so results can be checked; the driver itself checks what a real one leaves
+ * to luck: two steps on the same bytes with no order between them, a peer's
+ * memory touched without access, a stream used outside its context.
+ *
+ * its times come from the links' widths and say what overlaps what. they are
+ * not a prediction of any device's speed.
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+
+enum {
+  FAKE_MAX_DEVICES  = 16,
+  FAKE_MAX_PARAMS   = 32,
+  FAKE_MAX_ACCESSES = 20,
+  FAKE_HOST         = -1 /* pinned host memory, as a device */
+};
+
+typedef struct FakeTopology {
+  uint32_t deviceCount;
+  uint32_t links[FAKE_MAX_DEVICES][FAKE_MAX_DEVICES];    /* fabric links that join a pair directly */
+  uint32_t switchLinks;                                  /* each device's links to one switch */
+  bool     peer[FAKE_MAX_DEVICES][FAKE_MAX_DEVICES];     /* the pair can reach each other */
+  uint32_t rank[FAKE_MAX_DEVICES][FAKE_MAX_DEVICES];     /* the driver's performance rank */
+  uint32_t distance[FAKE_MAX_DEVICES][FAKE_MAX_DEVICES]; /* NVML's topology level */
+  double   linkBytesPerNs;                               /* a fabric link's, each way */
+  double   busBytesPerNs;                                /* a device's bus, each way */
+  uint32_t peerLimit;                                    /* 0: none */
+  uint32_t copyEngines;                                  /* copies at once on a device, 0: 4 */
+  int      computeMajor;                                 /* 0: 9.0 */
+  int      computeMinor;
+  bool     noManagement; /* NVML isn't there */
+} FakeTopology;
+
+typedef struct FakeAccess {
+  uint64_t address;
+  uint64_t size;
+  bool     write;
+} FakeAccess;
+
+/* one launch: its parameters by value, as the PTX entry declares them */
+typedef struct FakeCall {
+  const void *params[FAKE_MAX_PARAMS];
+  uint32_t    paramSizes[FAKE_MAX_PARAMS];
+  uint32_t    paramCount;
+  uint32_t    grid[3];
+  uint32_t    block[3];
+  uint32_t    cluster[3]; /* 0: launched without one */
+  FakeAccess  accesses[FAKE_MAX_ACCESSES];
+  uint32_t    accessCount;
+  double      nanoseconds; /* its time beside its transfers */
+} FakeCall;
+
+/* describe names what the launch reads and writes, before it runs; run does it */
+typedef struct FakeKernel {
+  const char *name;
+  void (*describe)(FakeCall *call);
+  void (*run)(FakeCall *call);
+} FakeKernel;
+
+typedef enum FakeOpKind {
+  FAKE_OP_COPY   = 0,
+  FAKE_OP_KERNEL = 1,
+  FAKE_OP_RECORD = 2,
+  FAKE_OP_WAIT   = 3
+} FakeOpKind;
+
+typedef struct FakeOp {
+  FakeOpKind  kind;
+  int         device; /* the stream's */
+  uint32_t    stream;
+  int         srcDevice; /* a copy's */
+  int         dstDevice;
+  uint64_t    bytes;
+  double      start; /* ns, virtual */
+  double      end;
+  const char *name; /* a kernel's */
+} FakeOp;
+
+void
+fakeCudaSetTopology(const FakeTopology *topology);
+void
+fakeCudaAddKernel(const FakeKernel *kernel);
+/* held, what streams are given runs only at fakeCudaRun (or when the host
+ * asks for a result), so a test sees one timeline of all of it */
+void
+fakeCudaHold(bool hold);
+void
+fakeCudaRun(void);
+/* what ran since the last clear, in the order it was given */
+const FakeOp*
+fakeCudaOps(uint32_t *outCount);
+void
+fakeCudaClearOps(void);
+/* rules broken so far; the first is printed when it happens */
+uint32_t
+fakeCudaErrors(void);
+/* driver calls that allocate, make objects or wait for the device */
+uint32_t
+fakeCudaSlowCalls(void);
+/* objects not destroyed and memory not freed yet */
+uint32_t
+fakeCudaLive(void);
+
+/* the management library's view of the same devices (fake_nvml.c) */
+const FakeTopology*
+fakeCudaTopology(void);
+
+/* helpers for topologies */
+void
+fakeTopologySwitch(FakeTopology *topology, uint32_t deviceCount, uint32_t switchLinks);
+void
+fakeTopologyBus(FakeTopology *topology, uint32_t deviceCount, bool peers);
+
+#endif /* fake_cuda_h */

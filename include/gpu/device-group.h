@@ -1,0 +1,111 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef gpu_device_group_h
+#define gpu_device_group_h
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#include "buffer.h"
+#include "cmdqueue.h"
+#include "device.h"
+
+/* devices of one backend that work on the same data: what lies between each
+ * pair, buffers in another device's memory, and one timeline over all of
+ * them. a device's place in the group is its index in ppDevices.
+ */
+typedef struct GPUDeviceGroupEXT GPUDeviceGroupEXT;
+
+typedef enum GPUPeerLinkEXT {
+  GPU_PEER_LINK_UNKNOWN_EXT = 0, /* the system doesn't say what lies between them */
+  GPU_PEER_LINK_SAME_EXT    = 1, /* one physical device */
+  GPU_PEER_LINK_BUS_EXT     = 2, /* the machine's I/O bus */
+  GPU_PEER_LINK_FABRIC_EXT  = 3  /* links between devices, direct or through a switch */
+} GPUPeerLinkEXT;
+
+typedef enum GPUPeerBusDistanceEXT {
+  GPU_PEER_BUS_SAME_BOARD_EXT  = 0,
+  GPU_PEER_BUS_ONE_SWITCH_EXT  = 1,
+  GPU_PEER_BUS_SWITCHES_EXT    = 2,
+  GPU_PEER_BUS_HOST_BRIDGE_EXT = 3,
+  GPU_PEER_BUS_HOST_NODE_EXT   = 4, /* host bridges of one NUMA node */
+  GPU_PEER_BUS_HOST_NODES_EXT  = 5, /* across NUMA nodes */
+  GPU_PEER_BUS_UNKNOWN_EXT     = 6
+} GPUPeerBusDistanceEXT;
+
+/* how one device of a group reaches another's memory */
+typedef struct GPUPeerPropertiesEXT {
+  GPUPeerLinkEXT        link;
+  GPUPeerBusDistanceEXT busDistance;
+  uint32_t              linkCount;       /* fabric links the pair can use, 0: none or unknown */
+  uint32_t              performanceRank; /* the driver's own order of the pairs, 0 is the fastest */
+  bool                  directAccess;    /* shaders and copies reach the memory itself; otherwise copies only, which
+                                          * go through host memory */
+  bool                  atomics;         /* shader atomics on the peer's memory are atomic to every device */
+} GPUPeerPropertiesEXT;
+
+typedef struct GPUDeviceGroupCreateInfoEXT {
+  GPUChainedStruct  chain;
+  const char       *label;
+  GPUDevice *const *ppDevices;
+  uint32_t          deviceCount;
+} GPUDeviceGroupCreateInfoEXT;
+
+/* GPU_ERROR_UNSUPPORTED: devices of more than one backend, or of one without
+ * groups. the devices outlive the group, and the group what is made from it. */
+GPU_EXPORT
+GPUResult
+GPUCreateDeviceGroupEXT(const GPUDeviceGroupCreateInfoEXT *info, GPUDeviceGroupEXT **outGroup);
+
+GPU_EXPORT
+void
+GPUDestroyDeviceGroupEXT(GPUDeviceGroupEXT *group);
+
+GPU_EXPORT
+GPUResult
+GPUGetPeerPropertiesEXT(const GPUDeviceGroupEXT *group,
+                        uint32_t                 deviceIndex,
+                        uint32_t                 peerIndex,
+                        GPUPeerPropertiesEXT    *outProperties);
+
+/* a handle of the group's device deviceIndex to a buffer that lives in
+ * another device's memory: recorded, bound and destroyed like any buffer of
+ * that device, and never copied by itself. without directAccess it takes
+ * copies only (its usage is COPY_SRC and COPY_DST). the buffer outlives its
+ * peer handles and the work that uses them. */
+GPU_EXPORT
+GPUResult
+GPUCreatePeerBufferEXT(GPUDeviceGroupEXT *group,
+                       GPUBuffer         *buffer,
+                       uint32_t           deviceIndex,
+                       GPUBuffer        **outBuffer);
+
+/* one timeline, a handle per device: outSemaphores takes the group's device
+ * count, each for that device's queues. destroy each once the work that uses
+ * the timeline has finished. submit the work that signals a value before the
+ * work that waits for it: a wait for a value nothing submitted yet signals is
+ * refused where a device can't hold it. */
+GPU_EXPORT
+GPUResult
+GPUCreateGroupSemaphoreEXT(GPUDeviceGroupEXT            *group,
+                           const GPUSemaphoreCreateInfo *info,
+                           GPUSemaphore                **outSemaphores);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* gpu_device_group_h */

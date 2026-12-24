@@ -101,19 +101,24 @@ cuda__load(void) {
   CUDA_LOAD_REQUIRED2(deviceGetUuid, "cuDeviceGetUuid_v2", "cuDeviceGetUuid");
   CUDA_LOAD_OPTIONAL(deviceGetLuid, "cuDeviceGetLuid");
   CUDA_LOAD_REQUIRED(deviceGetAttribute, "cuDeviceGetAttribute");
+  CUDA_LOAD_OPTIONAL(deviceCanAccessPeer, "cuDeviceCanAccessPeer");
+  CUDA_LOAD_OPTIONAL(deviceGetP2PAttribute, "cuDeviceGetP2PAttribute");
   CUDA_LOAD_REQUIRED(primaryCtxRetain, "cuDevicePrimaryCtxRetain");
   CUDA_LOAD_REQUIRED2(primaryCtxRelease,
                       "cuDevicePrimaryCtxRelease_v2",
                       "cuDevicePrimaryCtxRelease");
   CUDA_LOAD_REQUIRED2(ctxPushCurrent, "cuCtxPushCurrent_v2", "cuCtxPushCurrent");
   CUDA_LOAD_REQUIRED2(ctxPopCurrent, "cuCtxPopCurrent_v2", "cuCtxPopCurrent");
+  CUDA_LOAD_OPTIONAL(ctxEnablePeerAccess, "cuCtxEnablePeerAccess");
   CUDA_LOAD_REQUIRED(streamCreate, "cuStreamCreate");
   CUDA_LOAD_REQUIRED2(streamDestroy, "cuStreamDestroy_v2", "cuStreamDestroy");
   CUDA_LOAD_REQUIRED(streamSynchronize, "cuStreamSynchronize");
+  CUDA_LOAD_REQUIRED(streamWaitEvent, "cuStreamWaitEvent");
   CUDA_LOAD_REQUIRED(eventCreate, "cuEventCreate");
   CUDA_LOAD_REQUIRED2(eventDestroy, "cuEventDestroy_v2", "cuEventDestroy");
   CUDA_LOAD_REQUIRED(eventRecord, "cuEventRecord");
   CUDA_LOAD_REQUIRED(eventSynchronize, "cuEventSynchronize");
+  CUDA_LOAD_REQUIRED(eventQuery, "cuEventQuery");
   CUDA_LOAD_OPTIONAL(importExternalMemory, "cuImportExternalMemory");
   CUDA_LOAD_OPTIONAL(externalMemoryGetMappedBuffer,
                      "cuExternalMemoryGetMappedBuffer");
@@ -136,6 +141,7 @@ cuda__load(void) {
                                                        "cuMemHostGetDevicePointer");
   CUDA_LOAD_REQUIRED2(memcpyHtoD, "cuMemcpyHtoD_v2", "cuMemcpyHtoD");
   CUDA_LOAD_REQUIRED2(memcpyDtoH, "cuMemcpyDtoH_v2", "cuMemcpyDtoH");
+  CUDA_LOAD_REQUIRED(memcpyAsync, "cuMemcpyAsync");
   CUDA_LOAD_REQUIRED(array3DCreate, "cuArray3DCreate_v2");
   CUDA_LOAD_REQUIRED(arrayDestroy, "cuArrayDestroy");
   CUDA_LOAD_REQUIRED(mipmappedArrayCreate, "cuMipmappedArrayCreate");

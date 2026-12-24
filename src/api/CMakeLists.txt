@@ -8,6 +8,7 @@ target_sources(gpu PRIVATE
   constants.c
   descr/descriptor.c
   device.c
+  device_group.c
   execution_graph.c
   sampler_feedback.c
   format.c

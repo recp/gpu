@@ -1,0 +1,52 @@
+# the CUDA backend over a driver of the tests' own: devices, links and streams
+# in virtual time (fake_cuda.h). the backend loads it by the real one's name.
+set(fakeDriverDir "${CMAKE_CURRENT_BINARY_DIR}/driver")
+
+add_library(gpu-fake-cuda SHARED fake_cuda.c)
+add_library(gpu-fake-nvml SHARED fake_nvml.c)
+target_link_libraries(gpu-fake-nvml PRIVATE gpu-fake-cuda)
+target_link_libraries(gpu-fake-cuda PRIVATE Threads::Threads)
+
+if(NOT APPLE)
+  target_link_libraries(gpu-fake-cuda PRIVATE m)
+endif()
+
+set_target_properties(gpu-fake-cuda PROPERTIES OUTPUT_NAME cuda.so.1)
+set_target_properties(gpu-fake-nvml PROPERTIES OUTPUT_NAME nvidia-ml.so.1)
+set_target_properties(gpu-fake-cuda gpu-fake-nvml PROPERTIES
+  SUFFIX ""
+  LIBRARY_OUTPUT_DIRECTORY "${fakeDriverDir}"
+  C_STANDARD 11
+  C_STANDARD_REQUIRED YES
+  C_VISIBILITY_PRESET hidden
+)
+target_compile_options(gpu-fake-cuda PRIVATE -Wall -Wextra -Werror)
+target_compile_options(gpu-fake-nvml PRIVATE -Wall -Wextra -Werror)
+
+gpu_add_usl_fixtures(GPU_CUDA_GROUP_USL_FIXTURES ptx group
+  "${CMAKE_CURRENT_SOURCE_DIR}/group.usl"
+)
+add_custom_target(gpu-cuda-group-fixtures DEPENDS ${GPU_CUDA_GROUP_USL_FIXTURES})
+
+# gpu_add_fake_cuda_test(name source fixture)
+function(gpu_add_fake_cuda_test name source fixture)
+  set(target "gpu-${name}-test")
+  add_executable(${target} "${source}" group_test.c)
+  add_dependencies(${target} gpu-cuda-group-fixtures gpu-fake-nvml)
+  target_link_libraries(${target} PRIVATE gpu gpu-fake-cuda)
+  set_target_properties(${target} PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED YES
+    C_EXTENSIONS NO
+  )
+  target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME ${name} COMMAND ${target} "${fixture}")
+  set_tests_properties(${name} PROPERTIES
+    ENVIRONMENT "LD_LIBRARY_PATH=${fakeDriverDir};DYLD_LIBRARY_PATH=${fakeDriverDir}"
+    LABELS "cuda;fake"
+    TIMEOUT 60
+  )
+endfunction()
+
+list(GET GPU_CUDA_GROUP_USL_FIXTURES 0 groupFixture)
+gpu_add_fake_cuda_test(cuda-device-group device_group.c "${groupFixture}")

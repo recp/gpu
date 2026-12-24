@@ -323,6 +323,7 @@ enum {
   CUDA_SUCCESS                                 = 0,
   CUDA_ERROR_INVALID_VALUE                     = 1,
   CUDA_ERROR_OUT_OF_MEMORY                     = 2,
+  CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED       = 704,
   CUDA_EXTERNAL_MEMORY_DEDICATED               = 1u,
   CUDA_ARRAY3D_LAYERED                         = 0x01u,
   CUDA_ARRAY3D_SURFACE_LDST                    = 0x02u,
@@ -335,6 +336,7 @@ enum {
   CUDA_JIT_ERROR_LOG_BUFFER                    = 5, /* CUjit_option */
   CUDA_JIT_ERROR_LOG_BUFFER_SIZE_BYTES         = 6,
   CU_STREAM_NON_BLOCKING                       = 1,
+  CU_MEMHOSTALLOC_PORTABLE                     = 0x01u,
   CU_MEMHOSTALLOC_DEVICEMAP                    = 0x02u,
   CU_EVENT_DISABLE_TIMING                      = 2,
   CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK    = 1,
@@ -347,7 +349,9 @@ enum {
   CU_DEVICE_ATTRIBUTE_WARP_SIZE                = 10,
   CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING       = 41,
   CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75,
-  CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76
+  CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76,
+  CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK     = 1,
+  CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC        = 3
 };
 
 typedef struct GPUCUDA {
@@ -361,17 +365,22 @@ typedef struct GPUCUDA {
   CUresult (CUDA_CALL *deviceGetUuid)(CUuuid *uuid, CUdevice device);
   CUresult (CUDA_CALL *deviceGetLuid)(char *luid, unsigned int *nodeMask, CUdevice device);
   CUresult (CUDA_CALL *deviceGetAttribute)(int *value, int attribute, CUdevice device);
+  CUresult (CUDA_CALL *deviceCanAccessPeer)(int *canAccess, CUdevice device, CUdevice peer);
+  CUresult (CUDA_CALL *deviceGetP2PAttribute)(int *value, int attribute, CUdevice device, CUdevice peer);
   CUresult (CUDA_CALL *primaryCtxRetain)(CUcontext *context, CUdevice device);
   CUresult (CUDA_CALL *primaryCtxRelease)(CUdevice device);
   CUresult (CUDA_CALL *ctxPushCurrent)(CUcontext context);
   CUresult (CUDA_CALL *ctxPopCurrent)(CUcontext *context);
+  CUresult (CUDA_CALL *ctxEnablePeerAccess)(CUcontext peer, unsigned int flags);
   CUresult (CUDA_CALL *streamCreate)(CUstream *stream, unsigned int flags);
   CUresult (CUDA_CALL *streamDestroy)(CUstream stream);
   CUresult (CUDA_CALL *streamSynchronize)(CUstream stream);
+  CUresult (CUDA_CALL *streamWaitEvent)(CUstream stream, CUevent event, unsigned int flags);
   CUresult (CUDA_CALL *eventCreate)(CUevent *event, unsigned int flags);
   CUresult (CUDA_CALL *eventDestroy)(CUevent event);
   CUresult (CUDA_CALL *eventRecord)(CUevent event, CUstream stream);
   CUresult (CUDA_CALL *eventSynchronize)(CUevent event);
+  CUresult (CUDA_CALL *eventQuery)(CUevent event);
   CUresult (CUDA_CALL *importExternalMemory)(CUexternalMemory                   *externalMemory,
                                              const CUDAExternalMemoryHandleDesc *desc);
   CUresult (CUDA_CALL *externalMemoryGetMappedBuffer)(CUdeviceptr                        *address,
@@ -399,6 +408,7 @@ typedef struct GPUCUDA {
   CUresult (CUDA_CALL *memHostGetDevicePointer)(CUdeviceptr *address, void *host, unsigned int flags);
   CUresult (CUDA_CALL *memcpyHtoD)(CUdeviceptr dst, const void *src, size_t sizeBytes);
   CUresult (CUDA_CALL *memcpyDtoH)(void *dst, CUdeviceptr src, size_t sizeBytes);
+  CUresult (CUDA_CALL *memcpyAsync)(CUdeviceptr dst, CUdeviceptr src, size_t sizeBytes, CUstream stream);
   CUresult (CUDA_CALL *array3DCreate)(CUarray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc);
   CUresult (CUDA_CALL *arrayDestroy)(CUarray array);
   CUresult (CUDA_CALL *mipmappedArrayCreate)(CUmipmappedArray              *array,

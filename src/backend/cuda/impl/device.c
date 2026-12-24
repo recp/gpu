@@ -137,7 +137,12 @@ cuda__destroyQueue(GPUQueueCuda *queue) {
 
       free(command->paramData);
       free(command->dispatches);
+      free(command->copies);
       free(command);
+    }
+
+    if (queue->order) {
+      (void)queue->driver->eventDestroy(queue->order);
     }
 
     if (queue->stream) {
@@ -185,6 +190,11 @@ cuda__initQueue(GPUDevice     *device,
 
   result = native->driver->streamCreate(&queue->stream,
                                         CU_STREAM_NON_BLOCKING);
+
+  if (result == CUDA_SUCCESS) {
+    result = native->driver->eventCreate(&queue->order,
+                                         CU_EVENT_DISABLE_TIMING);
+  }
 
   if (result != CUDA_SUCCESS) {
     cuda__destroyQueue(queue);
