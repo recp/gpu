@@ -25,6 +25,7 @@ typedef struct GPUCudaPart {
   uint32_t command;
   uint32_t dispatch; /* of the command, as the copies are */
   uint32_t copy;
+  bool     shared; /* the submit has another queue of the device, and their shaders can wait for each other */
 } GPUCudaPart;
 
 /* a submit at a time takes the locks of more than one queue */
@@ -54,51 +55,59 @@ cuda__launchCopies(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t dispat
   return result;
 }
 
-static CUresult
-cuda__launch(GPUQueueCuda                 *queue,
-             const GPUComputePipelineCuda *pipeline,
-             const GPUDispatchCuda        *dispatch,
-             void                        **parameters) {
-  CUlaunchConfig    config;
-  CUlaunchAttribute attribute;
+CUresult
+cuda_launch(GPUCUDA        *driver,
+            CUlaunchConfig *config,
+            const uint32_t *cluster,
+            CUfunction      function,
+            void          **parameters,
+            bool            remote) {
+  CUlaunchAttribute attributes[2];
+  uint32_t          count;
 
-  if (pipeline->cluster[0] == 0u) {
-    return queue->driver->launchKernel(pipeline->function,
-                                       dispatch->grid[0],
-                                       dispatch->grid[1],
-                                       dispatch->grid[2],
-                                       dispatch->block[0],
-                                       dispatch->block[1],
-                                       dispatch->block[2],
-                                       0u,
-                                       queue->stream,
-                                       parameters,
-                                       NULL);
+  count = 0u;
+
+  if (cluster && cluster[0] > 0u) {
+    memset(&attributes[count], 0, sizeof(attributes[count]));
+    attributes[count].id                 = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+    attributes[count].value.clusterDim.x = cluster[0];
+    attributes[count].value.clusterDim.y = cluster[1];
+    attributes[count].value.clusterDim.z = cluster[2];
+    count++;
   }
 
-  memset(&attribute, 0, sizeof(attribute));
-  attribute.id                 = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
-  attribute.value.clusterDim.x = pipeline->cluster[0];
-  attribute.value.clusterDim.y = pipeline->cluster[1];
-  attribute.value.clusterDim.z = pipeline->cluster[2];
+  if (remote) {
+    memset(&attributes[count], 0, sizeof(attributes[count]));
+    attributes[count].id                  = CU_LAUNCH_ATTRIBUTE_MEM_SYNC_DOMAIN;
+    attributes[count].value.memSyncDomain = CU_LAUNCH_MEM_SYNC_DOMAIN_REMOTE;
+    count++;
+  }
 
-  config.gridDimX       = dispatch->grid[0];
-  config.gridDimY       = dispatch->grid[1];
-  config.gridDimZ       = dispatch->grid[2];
-  config.blockDimX      = dispatch->block[0];
-  config.blockDimY      = dispatch->block[1];
-  config.blockDimZ      = dispatch->block[2];
-  config.sharedMemBytes = 0u;
-  config.stream         = queue->stream;
-  config.attributes     = &attribute;
-  config.attributeCount = 1u;
+  if (count == 0u) {
+    return driver->launchKernel(function,
+                                config->gridDimX,
+                                config->gridDimY,
+                                config->gridDimZ,
+                                config->blockDimX,
+                                config->blockDimY,
+                                config->blockDimZ,
+                                config->sharedMemBytes,
+                                config->stream,
+                                parameters,
+                                NULL);
+  }
 
-  return queue->driver->launchKernelEx(&config, pipeline->function, parameters, NULL);
+  config->attributes     = attributes;
+  config->attributeCount = count;
+
+  return driver->launchKernelEx(config, function, parameters, NULL);
 }
 
+/* alone: what else runs on the device doesn't wait for its stores */
 static CUresult
-cuda__launchDispatch(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t index) {
+cuda__launchDispatch(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t index, bool alone) {
   GPUCudaTensorMapParam   maps;
+  CUlaunchConfig          config;
   void                   *parameters[GPU_SHADER_PTX_MAX_PARAM_COUNT + 1u];
   GPUComputePipelineCuda *pipeline;
   GPUDispatchCuda        *dispatch;
@@ -134,7 +143,21 @@ cuda__launchDispatch(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t inde
     parameters[i] = &maps;
   }
 
-  return cuda__launch(queue, pipeline, dispatch, pipeline->paramCount > 0u ? parameters : NULL);
+  config.gridDimX       = dispatch->grid[0];
+  config.gridDimY       = dispatch->grid[1];
+  config.gridDimZ       = dispatch->grid[2];
+  config.blockDimX      = dispatch->block[0];
+  config.blockDimY      = dispatch->block[1];
+  config.blockDimZ      = dispatch->block[2];
+  config.sharedMemBytes = 0u;
+  config.stream         = queue->stream;
+
+  return cuda_launch(queue->driver,
+                     &config,
+                     pipeline->cluster,
+                     pipeline->function,
+                     pipeline->paramCount > 0u ? parameters : NULL,
+                     dispatch->remote && alone);
 }
 
 static CUresult
@@ -147,7 +170,7 @@ cuda__launchCommand(GPUQueueCuda *queue, GPUCommandCuda *command) {
 
   for (i = 0u; i < command->dispatchCount; i++) {
     if ((result = cuda__launchCopies(queue, command, i, &copyIndex)) != CUDA_SUCCESS
-        || (result = cuda__launchDispatch(queue, command, i)) != CUDA_SUCCESS) {
+        || (result = cuda__launchDispatch(queue, command, i, true)) != CUDA_SUCCESS) {
       return result;
     }
   }
@@ -694,7 +717,7 @@ cuda__launchNext(GPUQueueCuda *queue, const GPUQueueSubmitExInfo *info, GPUCudaP
   do {
     if ((*result = cuda__launchCopies(queue, command, part->dispatch, &part->copy)) == CUDA_SUCCESS
         && part->dispatch < command->dispatchCount) {
-      *result = cuda__launchDispatch(queue, command, part->dispatch++);
+      *result = cuda__launchDispatch(queue, command, part->dispatch++, !part->shared);
       break;
     }
   } while (*result == CUDA_SUCCESS && (command = cuda__nextCommand(info, part)));
@@ -713,10 +736,18 @@ cuda__launchTurns(const GPUDeviceGroupSubmitInfoEXT *info, uint32_t *outFailed) 
   GPUCudaPart parts[GPU_DEVICE_GROUP_MAX_QUEUES];
   CUresult    result;
   uint32_t    i;
+  uint32_t    j;
   bool        given;
 
   memset(parts, 0, info->queueCount * sizeof(parts[0]));
   result = CUDA_SUCCESS;
+
+  for (i = 1u; i < info->queueCount; i++) {
+    for (j = 0u; j < i; j++) {
+      if (info->ppQueues[j]->_device == info->ppQueues[i]->_device)
+        parts[i].shared = parts[j].shared = true;
+    }
+  }
 
   do {
     given = false;

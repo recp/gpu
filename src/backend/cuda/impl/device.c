@@ -326,6 +326,9 @@ cuda_getAvailableAdapters(GPUInstance *__restrict inst,
     (void)driver->deviceGetAttribute(&candidate.tensorMaps,
                                      CU_DEVICE_ATTRIBUTE_TENSOR_MAP_ACCESS,
                                      candidate.device);
+    (void)driver->deviceGetAttribute(&candidate.syncDomains,
+                                     CU_DEVICE_ATTRIBUTE_MEM_SYNC_DOMAIN_COUNT,
+                                     candidate.device);
 
     adapter = calloc(1, sizeof(*adapter));
     native  = malloc(sizeof(*native));
@@ -707,6 +710,7 @@ cuda_createDevice(GPUAdapter   *__restrict adapter,
   native->clusterLaunch      = adapterNative->clusterLaunch != 0 && adapterNative->driver->launchKernelEx
                                && adapterNative->driver->functionGetAttribute;
   native->tensorMaps         = adapterNative->tensorMaps != 0 && adapterNative->driver->tensorMapEncodeTiled;
+  native->remoteDomain       = adapterNative->syncDomains > 1 && adapterNative->driver->launchKernelEx;
 
   for (uint32_t i = 0u; i < 3u; i++) {
     native->maxBlockDim[i] = (uint32_t)adapterNative->maxBlockDim[i];

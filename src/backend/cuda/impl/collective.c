@@ -390,7 +390,9 @@ cuda__launchReduce(GPUCUDA                 *driver,
                    const GPUCudaCollective *native,
                    const GPUCollectiveStep *step,
                    CUfunction               function,
-                   CUstream                 stream) {
+                   CUstream                 stream,
+                   bool                     remote) {
+  CUlaunchConfig    config;
   void             *parameters[CUDA_REDUCE_PARAM_COUNT];
   GPUCudaReducePush push;
   CUdeviceptr      *addresses;
@@ -410,18 +412,17 @@ cuda__launchReduce(GPUCUDA                 *driver,
 
   parameters[GPU_COLLECTIVE_FAN * 2u] = &push;
 
-  return driver->launchKernel(function,
-                              (push.count + CUDA_REDUCE_BLOCK_SIZE * CUDA_REDUCE_VECTOR - 1u)
-                                / (CUDA_REDUCE_BLOCK_SIZE * CUDA_REDUCE_VECTOR),
-                              1u,
-                              1u,
-                              CUDA_REDUCE_BLOCK_SIZE,
-                              1u,
-                              1u,
-                              0u,
-                              stream,
-                              parameters,
-                              NULL);
+  config.gridDimX       = (push.count + CUDA_REDUCE_BLOCK_SIZE * CUDA_REDUCE_VECTOR - 1u)
+                          / (CUDA_REDUCE_BLOCK_SIZE * CUDA_REDUCE_VECTOR);
+  config.gridDimY       = 1u;
+  config.gridDimZ       = 1u;
+  config.blockDimX      = CUDA_REDUCE_BLOCK_SIZE;
+  config.blockDimY      = 1u;
+  config.blockDimZ      = 1u;
+  config.sharedMemBytes = 0u;
+  config.stream         = stream;
+
+  return cuda_launch(driver, &config, NULL, function, parameters, remote);
 }
 
 static CUresult
@@ -481,7 +482,12 @@ cuda__runSteps(GPUCollectiveEXT *collective) {
     }
 
     if (result == CUDA_SUCCESS) {
-      result = step->kernel ? cuda__launchReduce(driver, native, step, native->functions[rank], stream)
+      result = step->kernel ? cuda__launchReduce(driver,
+                                                  native,
+                                                  step,
+                                                  native->functions[rank],
+                                                  stream,
+                                                  cuda_device(collective->group->devices[rank])->remoteDomain)
                : stage      ? cuda_stageCopy(driver, lane->stream, stage, addresses[1], addresses[0], step->size)
                             : driver->memcpyAsync(addresses[1], addresses[0], (size_t)step->size, stream);
     }

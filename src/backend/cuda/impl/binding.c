@@ -441,8 +441,14 @@ cuda_setComputeBuffer(GPUComputePassEncoder *encoder,
          sizeof(address));
   command->boundParamMask[index / 64u] |= UINT64_C(1) << (index % 64u);
 
-  if (param->bindingType == GPU_BINDING_STORAGE_BUFFER)
+  command->peerParamMask[index / 64u] &= ~(UINT64_C(1) << (index % 64u));
+
+  if (param->bindingType == GPU_BINDING_STORAGE_BUFFER) {
     cuda_forgetContents(native);
+
+    if (native->group)
+      command->peerParamMask[index / 64u] |= UINT64_C(1) << (index % 64u);
+  }
 
   if (!(maps = command->pipeline->tensorMaps))
     return;

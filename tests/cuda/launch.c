@@ -65,8 +65,13 @@ pushedRun(FakeCall *call) {
   }
 }
 
+/* where the first device's shader reads and writes */
 static bool
-checkLaunch(const char *artifact, const char *entry, const uint32_t *cluster) {
+checkLaunch(const char     *artifact,
+            const char     *entry,
+            const uint32_t *cluster,
+            uint32_t        inputDevice,
+            uint32_t        outputDevice) {
   GPUBindGroupCreateInfo groupInfo  = {0};
   GPUBindGroupEntry      entries[2] = {0};
   GPUQueueSubmitInfo     submitInfo = {0};
@@ -80,28 +85,35 @@ checkLaunch(const char *artifact, const char *entry, const uint32_t *cluster) {
   GPUBindGroup          *group;
   GPUBuffer             *input;
   GPUBuffer             *output;
+  GPUBuffer             *bound[2];
+  const FakeOp          *ops;
+  uint32_t               count;
   uint32_t               x;
   uint32_t               i;
 
-  fakeTopologySwitch(&topology, 1u, 0u);
+  fakeTopologySwitch(&topology, 2u, 18u);
   CHECK(groupTestCreate(&test, &topology, artifact, entry));
 
   device = &test.devices[0];
-  CHECK(input = groupTestBuffer(&test, 0u, sizeof(values), GPU_BUFFER_USAGE_STORAGE));
-  CHECK(output = groupTestBuffer(&test, 0u, sizeof(values), GPU_BUFFER_USAGE_STORAGE));
+  CHECK(input = groupTestBuffer(&test, inputDevice, sizeof(values), GPU_BUFFER_USAGE_STORAGE));
+  CHECK(output = groupTestBuffer(&test, outputDevice, sizeof(values), GPU_BUFFER_USAGE_STORAGE));
+  bound[0] = input;
+  bound[1] = output;
+  CHECK(inputDevice == 0u || GPUCreatePeerBufferEXT(test.group, input, 0u, &bound[0]) == GPU_OK);
+  CHECK(outputDevice == 0u || GPUCreatePeerBufferEXT(test.group, output, 0u, &bound[1]) == GPU_OK);
 
   for (i = 0u; i < VALUE_COUNT; i++) {
     values[i] = (float)i;
   }
 
-  CHECK(groupTestWrite(&test, 0u, input, values, sizeof(values)));
+  CHECK(groupTestWrite(&test, inputDevice, input, values, sizeof(values)));
 
   entries[0].bindingType     = GPU_BINDING_READ_ONLY_STORAGE_BUFFER;
-  entries[0].buffer.buffer   = input;
+  entries[0].buffer.buffer   = bound[0];
   entries[0].buffer.size     = sizeof(values);
   entries[1].binding         = 1u;
   entries[1].bindingType     = GPU_BINDING_STORAGE_BUFFER;
-  entries[1].buffer.buffer   = output;
+  entries[1].buffer.buffer   = bound[1];
   entries[1].buffer.size     = sizeof(values);
   groupInfo.chain.sType      = GPU_STRUCTURE_TYPE_BIND_GROUP_CREATE_INFO;
   groupInfo.chain.structSize = sizeof(groupInfo);
@@ -140,8 +152,15 @@ checkLaunch(const char *artifact, const char *entry, const uint32_t *cluster) {
   submitInfo.commandBufferCount = 1u;
   CHECK(GPUQueueSubmit(device->queues[0], &submitInfo) == GPU_OK);
   CHECK(groupTestWait(&test));
-  CHECK(groupTestRead(&test, 0u, output, values, sizeof(values)));
+  CHECK(groupTestRead(&test, outputDevice, output, values, sizeof(values)));
   CHECK(memcmp(gCluster, cluster, sizeof(gCluster)) == 0);
+
+  /* only stores that leave the device are kept apart from the others' */
+  ops = fakeCudaOps(&count);
+
+  for (i = 0u; i < count; i++) {
+    CHECK(ops[i].kind != FAKE_OP_KERNEL || ops[i].remote == (outputDevice != 0u));
+  }
 
   for (i = 0u; i < VALUE_COUNT; i++) {
     CHECK(values[i] == (float)i * (float)(i / push.count + 1u));
@@ -159,6 +178,13 @@ checkLaunch(const char *artifact, const char *entry, const uint32_t *cluster) {
   }
 
   GPUDestroyBindGroup(group);
+
+  if (inputDevice != 0u)
+    GPUDestroyBuffer(bound[0]);
+
+  if (outputDevice != 0u)
+    GPUDestroyBuffer(bound[1]);
+
   GPUDestroyBuffer(input);
   GPUDestroyBuffer(output);
 
@@ -181,12 +207,13 @@ main(int argc, char **argv) {
   fakeCudaAddKernel(&kernels[0]);
   fakeCudaAddKernel(&kernels[1]);
 
-  if (!checkLaunch(argv[1], "pushed", none))
+  if (!checkLaunch(argv[1], "pushed", none, 0u, 0u) || !checkLaunch(argv[1], "pushed", none, 1u, 0u))
     return 1;
 
   puts("push constants ok");
 
-  if (!checkLaunch(argv[1], "pushedPair", kernels[1].cluster))
+  if (!checkLaunch(argv[1], "pushedPair", kernels[1].cluster, 0u, 0u)
+      || !checkLaunch(argv[1], "pushedPair", kernels[1].cluster, 0u, 1u))
     return 1;
 
   puts("clusters ok");

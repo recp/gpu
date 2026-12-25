@@ -417,6 +417,7 @@ cuda_setComputePipeline(GPUComputePassEncoder   *encoder,
 
   if (command->pipeline != native) {
     memset(command->boundParamMask, 0, sizeof(command->boundParamMask));
+    memset(command->peerParamMask, 0, sizeof(command->peerParamMask));
   }
 
   command->pipeline          = native;
@@ -511,6 +512,7 @@ cuda_dispatch(GPUComputePassEncoder *encoder,
   uint8_t         *paramData;
   size_t           size;
   uint32_t         capacity;
+  uint32_t         i;
 
   command = encoder ? encoder->_priv : NULL;
   device  = encoder ? cuda_device(encoder->_device) : NULL;
@@ -587,6 +589,10 @@ cuda_dispatch(GPUComputePassEncoder *encoder,
   dispatch->block[1] = encoder->_workgroupSize[1];
   dispatch->block[2] = encoder->_workgroupSize[2];
   retainComputePipeline(dispatch->pipeline);
+
+  for (i = 0u; i < (command->pipeline->paramCount + 63u) / 64u && device->remoteDomain; i++) {
+    dispatch->remote = dispatch->remote || command->peerParamMask[i] != 0u;
+  }
 }
 
 static void

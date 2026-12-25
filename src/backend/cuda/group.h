@@ -164,6 +164,17 @@ cuda_peerLinks(const CUuuid *uuids, uint32_t count, GPUCudaPeerLink *links);
 GPUResult
 cuda_groupStage(GPUDeviceGroupCuda *group, uint32_t src, uint32_t dst, GPUCudaStage **outStage);
 
+/* config's launch, with a cluster (NULL or zeros: without). remote: its stores
+ * leave the device, and nothing that runs beside it on the device looks at
+ * them. what else ends there doesn't wait then for the links to take them */
+CUresult
+cuda_launch(GPUCUDA        *driver,
+            CUlaunchConfig *config,
+            const uint32_t *cluster,
+            CUfunction      function,
+            void          **parameters,
+            bool            remote);
+
 /* gives lane's stream a copy, through stage or (NULL) straight. the lane's
  * context is current */
 CUresult

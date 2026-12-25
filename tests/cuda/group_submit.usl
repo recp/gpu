@@ -26,3 +26,9 @@ kern(64) meet(values: [float] #buffer(0) #group(0),
     }
   }
 }
+
+/* of the same group only what the device has itself */
+kern(64) rest(inout output: [float] #buffer(4) #group(0),
+              globalId: uint #global_id) {
+  output[globalId] = 0.0
+}

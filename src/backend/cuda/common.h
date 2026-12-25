@@ -74,6 +74,7 @@ typedef struct GPUAdapterCuda {
   int      unifiedAddressing;
   int      clusterLaunch;
   int      tensorMaps;
+  int      syncDomains;
 } GPUAdapterCuda;
 
 typedef struct GPUBufferCuda {
@@ -210,6 +211,7 @@ typedef struct GPUDispatchCuda {
   uint32_t            block[3];
   uint32_t            paramDataOffset;
   uint32_t            paramDataSize;
+  bool                remote; /* it can write other devices' memory */
   uint8_t             inlineParams[CUDA_INLINE_PARAM_BYTES];
 } GPUDispatchCuda;
 
@@ -261,6 +263,7 @@ struct GPUCommandCuda {
   CUevent                 completion;
   uint64_t                serial; /* the device's retire serial, at submit */
   uint64_t                boundParamMask[CUDA_PARAM_MASK_WORD_COUNT];
+  uint64_t                peerParamMask[CUDA_PARAM_MASK_WORD_COUNT]; /* written, and another device's */
   uint32_t                dispatchCount;
   uint32_t                dispatchCapacity;
   uint32_t                copyCount;
@@ -287,6 +290,7 @@ typedef struct GPUDeviceCuda {
   uint32_t      maxThreadsPerBlock;
   bool          clusterLaunch;
   bool          tensorMaps;
+  bool          remoteDomain; /* a launch can keep its stores apart from the others' */
 } GPUDeviceCuda;
 
 /* small buffers in pooled cuMemAlloc blocks (impl/pool.c) */

@@ -1006,6 +1006,9 @@ cuDeviceGetAttribute(int *value, int attribute, CUdevice device) {
     case CU_DEVICE_ATTRIBUTE_TENSOR_MAP_ACCESS:
       *value = fake.topology.computeMajor >= 9;
       break;
+    case CU_DEVICE_ATTRIBUTE_MEM_SYNC_DOMAIN_COUNT:
+      *value = fake.topology.computeMajor >= 9 ? 4 : 1;
+      break;
     case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR:
       *value = fake.topology.computeMajor;
       break;
@@ -1808,7 +1811,8 @@ fakeLaunch(const FakeEntry *entry,
            const uint32_t  *block,
            const uint32_t  *cluster,
            CUstream         stream,
-           void           **params) {
+           void           **params,
+           bool             remote) {
   const FakeKernel *kernel;
   FakeStreamOp     *op;
   uint8_t          *data;
@@ -1879,7 +1883,8 @@ fakeLaunch(const FakeEntry *entry,
   memcpy(op->call.grid, grid, sizeof(op->call.grid));
   memcpy(op->call.block, block, sizeof(op->call.block));
   memcpy(op->call.cluster, cluster, sizeof(op->call.cluster));
-  fake.log[op->logIndex].name = kernel->name;
+  fake.log[op->logIndex].name   = kernel->name;
+  fake.log[op->logIndex].remote = remote;
   op->call.nanoseconds        = kCopyNs;
   kernel->describe(&op->call);
 
@@ -2009,7 +2014,7 @@ cuLaunchKernel(CUfunction   function,
   (void)sharedMemoryBytes;
   (void)extra;
 
-  return fakeLaunch((const FakeEntry *)function, grid, block, cluster, stream, kernelParams);
+  return fakeLaunch((const FakeEntry *)function, grid, block, cluster, stream, kernelParams, false);
 }
 
 FAKE_API
@@ -2019,10 +2024,17 @@ cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction function, void **kerne
   const uint32_t block[3]   = {config->blockDimX, config->blockDimY, config->blockDimZ};
   uint32_t       cluster[3] = {0u, 0u, 0u};
   uint32_t       i;
+  bool           remote;
 
   (void)extra;
+  remote = false;
 
   for (i = 0u; i < config->attributeCount; i++) {
+    if (config->attributes[i].id == CU_LAUNCH_ATTRIBUTE_MEM_SYNC_DOMAIN && fake.topology.computeMajor >= 9) {
+      remote = config->attributes[i].value.memSyncDomain == CU_LAUNCH_MEM_SYNC_DOMAIN_REMOTE;
+      continue;
+    }
+
     if (config->attributes[i].id != CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION)
       return CUDA_ERROR_INVALID_VALUE;
 
@@ -2031,7 +2043,7 @@ cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction function, void **kerne
     cluster[2] = config->attributes[i].value.clusterDim.z;
   }
 
-  return fakeLaunch((const FakeEntry *)function, grid, block, cluster, config->stream, kernelParams);
+  return fakeLaunch((const FakeEntry *)function, grid, block, cluster, config->stream, kernelParams, remote);
 }
 
 FAKE_API

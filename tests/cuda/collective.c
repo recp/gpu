@@ -506,7 +506,9 @@ submitWork(GroupDevice   *device,
   return true;
 }
 
-/* reductions go before what a long kernel still has to start */
+/* reductions go before what a long kernel still has to start, and it doesn't
+ * wait for the links to take what they store. the vendor's library launches its
+ * own as it likes */
 static bool
 checkPriorities(void) {
   const FakeOp *ops;
@@ -514,6 +516,7 @@ checkPriorities(void) {
   uint32_t      reductions;
   uint32_t      i;
   bool          reduction;
+  bool          library;
 
   ops        = fakeCudaOps(&count);
   reductions = 0u;
@@ -523,8 +526,10 @@ checkPriorities(void) {
       continue;
 
     reduction   = strcmp(ops[i].name, "scaled") != 0;
+    library     = strncmp(ops[i].name, "library", 7u) == 0;
     reductions += reduction;
     CHECK(ops[i].priority == (reduction ? FAKE_FIRST_PRIORITY : 0));
+    CHECK(library || ops[i].remote == reduction);
   }
 
   CHECK(reductions > 0u);

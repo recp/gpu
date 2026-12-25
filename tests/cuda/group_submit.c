@@ -28,7 +28,7 @@ enum {
   BLOCK_SIZE  = 64u,
   MAX_RANKS   = FAKE_MAX_DEVICES * 2u,
   MAX_ROUNDS  = 8u,
-  THREAD_RUNS = 50u
+  THREAD_RUNS = 8u
 };
 
 /* group_submit.usl's */
@@ -126,6 +126,21 @@ meetRun(FakeCall *call) {
   for (i = 0u; i < round->count; i++) {
     output[i] = values[i] + inbox[i];
   }
+}
+
+static void
+restDescribe(FakeCall *call) {
+  call->accessCount = 1u;
+  call->accesses[0] = (FakeAccess){
+    .address = *(const uint64_t *)call->params[0],
+    .size    = VALUE_COUNT * sizeof(float),
+    .write   = true
+  };
+}
+
+static void
+restRun(FakeCall *call) {
+  memset((void *)(uintptr_t)call->accesses[0].address, 0, VALUE_COUNT * sizeof(float));
 }
 
 static bool
@@ -352,9 +367,11 @@ checkRing(Ring *ring, float seed) {
   return fakeCudaErrors() == 0u;
 }
 
-/* the first of each queue, then the second of each, whatever command buffers they are in */
+/* the first of each queue, then the second of each, whatever command buffers
+ * they are in. remote: they store in other devices, and no two of them that
+ * can wait for each other are on the same one */
 static bool
-checkTurns(uint32_t rankCount, uint32_t roundCount, uint32_t commandCount) {
+checkTurns(uint32_t rankCount, uint32_t roundCount, uint32_t commandCount, bool remote) {
   const FakeOp *ops;
   uint32_t      streams[MAX_RANKS];
   uint32_t      count;
@@ -381,7 +398,7 @@ checkTurns(uint32_t rankCount, uint32_t roundCount, uint32_t commandCount) {
       }
     }
 
-    CHECK(ops[i].stream == streams[kernels % rankCount]);
+    CHECK(ops[i].stream == streams[kernels % rankCount] && ops[i].remote == remote);
     kernels++;
   }
 
@@ -402,8 +419,10 @@ checkRounds(const char *name, const FakeTopology *topology, const char *artifact
   uint32_t              slow;
   uint32_t              i;
   uint32_t              j;
+  bool                  remote;
 
   CHECK(groupTestCreate(&test, topology, artifact, "meet"));
+  remote = rankCount == test.deviceCount && topology->computeMajor != 8;
 
   for (i = 0u; i < rankCount; i++) {
     devices[i] = i % test.deviceCount;
@@ -424,7 +443,7 @@ checkRounds(const char *name, const FakeTopology *topology, const char *artifact
       CHECK(recordRing(&ring, shapes[j][0], shapes[j][1]) && submitRing(&ring, shapes[j][1]) == GPU_OK);
       CHECK(i == 0u || fakeCudaSlowCalls() == slow);
       fakeCudaHold(false);
-      CHECK(checkTurns(rankCount, shapes[j][0], shapes[j][1]) && checkRing(&ring, (float)(i * 4u + j)));
+      CHECK(checkTurns(rankCount, shapes[j][0], shapes[j][1], remote) && checkRing(&ring, (float)(i * 4u + j)));
     }
   }
 
@@ -531,6 +550,92 @@ checkTimeline(const char *artifact) {
   }
 
   destroyRing(&ring);
+
+  return groupTestDestroy(&test);
+}
+
+/* by themselves too, only shaders whose stores leave the device are launched as
+ * such, whatever was bound before */
+static bool
+checkRemote(const char *artifact) {
+  static const uint32_t        devices[4]   = {0u, 1u, 0u, 0u};
+  static const uint32_t        queues[4]    = {0u, 0u, 0u, 1u};
+  GPUComputePipelineCreateInfo pipelineInfo = {0};
+  GPUQueueSubmitInfo           info         = {0};
+  Round                        round        = {.count = VALUE_COUNT, .round = 1u};
+  GPUComputePipeline          *rest;
+  GPUFence                    *fence;
+  GPUCommandBuffer            *command;
+  GPUComputePassEncoder       *pass;
+  const FakeOp                *ops;
+  GroupTest                    test;
+  Ring                         far;
+  Ring                         near;
+  FakeTopology                 topology;
+  uint32_t                     count;
+  uint32_t                     kernels;
+  uint32_t                     stop;
+  uint32_t                     i;
+
+  fakeTopologySwitch(&topology, 2u, 18u);
+  CHECK(groupTestCreate(&test, &topology, artifact, "meet"));
+  CHECK(createRing(&test, &far, 2u, devices, queues) && createRing(&test, &near, 2u, &devices[2], &queues[2]));
+  stop = 1u;
+  CHECK(groupTestWrite(&test, 0u, far.stops[0], &stop, sizeof(stop)));
+  CHECK(groupTestWrite(&test, 0u, near.stops[0], &stop, sizeof(stop)));
+  CHECK(GPUCreateFence(test.devices[0].device, NULL, &fence) == GPU_OK);
+  pipelineInfo.chain.sType      = GPU_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+  pipelineInfo.chain.structSize = sizeof(pipelineInfo);
+  pipelineInfo.layout           = test.devices[0].layout->pipelineLayout;
+  pipelineInfo.library          = test.devices[0].library;
+  pipelineInfo.entryPoint       = "rest";
+  CHECK(GPUCreateComputePipeline(test.devices[0].device, &pipelineInfo, &rest) == GPU_OK);
+  fakeCudaClearOps();
+  CHECK(GPUAcquireCommandBuffer(test.devices[0].queues[0], NULL, &command) == GPU_OK);
+  CHECK(pass = GPUBeginComputePass(command, NULL));
+  GPUBindComputePipeline(pass, test.devices[0].pipeline);
+  GPUSetComputePushConstants(pass, 0u, sizeof(round), &round);
+
+  for (i = 0u; i < 5u; i++) {
+    /* the first pass ends with other devices' memory bound */
+    if (i == 3u) {
+      GPUEndComputePass(pass);
+      CHECK(pass = GPUBeginComputePass(command, NULL));
+      GPUBindComputePipeline(pass, test.devices[0].pipeline);
+      GPUSetComputePushConstants(pass, 0u, sizeof(round), &round);
+    }
+
+    GPUBindComputeGroup(pass, 0u, i == 0u || i == 2u ? far.groups[0] : near.groups[0], 0u, NULL);
+    GPUDispatch(pass, (VALUE_COUNT + BLOCK_SIZE - 1u) / BLOCK_SIZE, 1u, 1u);
+  }
+
+  /* of the same group, a shader that uses only what the device has itself */
+  GPUBindComputeGroup(pass, 0u, far.groups[0], 0u, NULL);
+  GPUBindComputePipeline(pass, rest);
+  GPUDispatch(pass, VALUE_COUNT / BLOCK_SIZE, 1u, 1u);
+  GPUEndComputePass(pass);
+  info.chain.sType        = GPU_STRUCTURE_TYPE_QUEUE_SUBMIT_INFO;
+  info.chain.structSize   = sizeof(info);
+  info.ppCommandBuffers   = &command;
+  info.commandBufferCount = 1u;
+  info.fence              = fence;
+  CHECK(GPUQueueSubmit(test.devices[0].queues[0], &info) == GPU_OK);
+  CHECK(GPUWaitFence(fence, UINT64_MAX) == GPU_OK);
+  ops     = fakeCudaOps(&count);
+  kernels = 0u;
+
+  for (i = 0u; i < count; i++) {
+    if (ops[i].kind == FAKE_OP_KERNEL) {
+      CHECK(ops[i].remote == (kernels == 0u || kernels == 2u));
+      kernels++;
+    }
+  }
+
+  CHECK(kernels == 6u && fakeCudaErrors() == 0u);
+  GPUDestroyFence(fence);
+  GPUDestroyComputePipeline(rest);
+  destroyRing(&far);
+  destroyRing(&near);
 
   return groupTestDestroy(&test);
 }
@@ -876,12 +981,20 @@ typedef struct Submitter {
 } Submitter;
 
 static bool
-submitterLoop(Ring *ring) {
-  uint32_t i;
-  uint32_t j;
+submitRecorded(Ring *ring) {
+  GPUQueueSubmitExInfo        submits[MAX_RANKS];
+  GPUDeviceGroupSubmitInfoEXT info;
+  uint32_t                    i;
+  uint32_t                    j;
 
-  for (i = 0u; i < THREAD_RUNS; i++) {
-    CHECK(recordRing(ring, 2u, 1u) && submitRing(ring, 1u) == GPU_OK);
+  describeRing(ring, 1u, submits, &info);
+
+  for (i = 0u; i < MAX_ROUNDS; i++) {
+    for (j = 0u; j < ring->rankCount; j++) {
+      submits[j].ppCommandBuffers = &ring->commands[j][i];
+    }
+
+    CHECK(GPUSubmitDeviceGroupEXT(ring->test->group, &info) == GPU_OK);
 
     for (j = 0u; j < ring->rankCount; j++) {
       CHECK(GPUWaitFence(ring->fences[j], UINT64_MAX) == GPU_OK);
@@ -896,7 +1009,7 @@ submitterRun(void *context) {
   Submitter *submitter;
 
   submitter     = context;
-  submitter->ok = submitterLoop(&submitter->ring);
+  submitter->ok = submitRecorded(&submitter->ring);
 
   return NULL;
 }
@@ -909,6 +1022,7 @@ checkThreads(const char *artifact) {
   Submitter             submitters[2];
   GroupTest             test;
   FakeTopology          topology;
+  uint32_t              run;
   uint32_t              i;
 
   fakeTopologySwitch(&topology, 2u, 18u);
@@ -919,16 +1033,25 @@ checkThreads(const char *artifact) {
     CHECK(createRing(&test, &submitters[i].ring, 2u, devices[i], queues) && writeRing(&submitters[i].ring, (float)i));
   }
 
-  for (i = 0u; i < 2u; i++) {
-    CHECK(pthread_create(&submitters[i].thread, NULL, submitterRun, &submitters[i]) == 0);
+  for (run = 0u; run < THREAD_RUNS; run++) {
+    for (i = 0u; i < 2u; i++) {
+      CHECK(recordRing(&submitters[i].ring, MAX_ROUNDS, MAX_ROUNDS));
+    }
+
+    for (i = 0u; i < 2u; i++) {
+      CHECK(pthread_create(&submitters[i].thread, NULL, submitterRun, &submitters[i]) == 0);
+    }
+
+    for (i = 0u; i < 2u; i++) {
+      CHECK(pthread_join(submitters[i].thread, NULL) == 0);
+    }
+
+    for (i = 0u; i < 2u; i++) {
+      CHECK(submitters[i].ok && checkRing(&submitters[i].ring, (float)i));
+    }
   }
 
   for (i = 0u; i < 2u; i++) {
-    CHECK(pthread_join(submitters[i].thread, NULL) == 0);
-  }
-
-  for (i = 0u; i < 2u; i++) {
-    CHECK(submitters[i].ok && checkRing(&submitters[i].ring, (float)i));
     destroyRing(&submitters[i].ring);
   }
 
@@ -944,6 +1067,7 @@ main(int argc, char **argv) {
     .send     = meetSend,
     .ready    = meetReady
   };
+  static const FakeKernel rest = {.name = "rest", .describe = restDescribe, .run = restRun};
   FakeTopology topology;
 
   if (argc != 2) {
@@ -952,6 +1076,7 @@ main(int argc, char **argv) {
   }
 
   fakeCudaAddKernel(&meet);
+  fakeCudaAddKernel(&rest);
 
   /* all of a device's streams on one queue */
   fakeTopologySwitch(&topology, 8u, 18u);
@@ -968,6 +1093,12 @@ main(int argc, char **argv) {
   fakeTopologySwitch(&topology, 1u, 0u);
 
   if (!checkRounds("one device", &topology, argv[1], 2u))
+    return 1;
+
+  fakeTopologySwitch(&topology, 4u, 18u);
+  topology.computeMajor = 8;
+
+  if (!checkRounds("devices with one domain", &topology, argv[1], 4u) || !checkRemote(argv[1]))
     return 1;
 
   if (!checkTimeline(argv[1]) || !checkOrder(argv[1]))

@@ -121,6 +121,7 @@ typedef struct FakeOp {
   double      start; /* ns, virtual */
   double      end;
   const char *name; /* a kernel's */
+  bool        remote; /* launched in the domain of those whose stores leave the device */
 } FakeOp;
 
 void
