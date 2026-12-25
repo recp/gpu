@@ -25,9 +25,9 @@ main(int argc, char **argv) {
   uint32_t              adapterCount;
   int                   status;
 
-  if (argc != 3) {
+  if (argc != 4) {
     fprintf(stderr,
-            "usage: gpu-subgroup-cuda-usl artifact.us relative-artifact.us\n");
+            "usage: gpu-subgroup-cuda-usl artifact.us relative-artifact.us reduce-artifact.us\n");
     return 1;
   }
 
@@ -61,7 +61,7 @@ main(int argc, char **argv) {
     goto cleanup;
   }
 
-  if (!gpu_test_subgroup(adapter, argv[1], argv[2])) {
+  if (!gpu_test_subgroup(adapter, argv[1], argv[2], argv[3])) {
     fprintf(stderr, "CUDA subgroup validation failed\n");
     goto cleanup;
   }

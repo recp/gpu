@@ -1861,6 +1861,11 @@ if(GPU_BUILD_CUDA AND (GPU_BUILD_TESTS OR GPU_BUILD_SAMPLES))
     ${PROJECT_SOURCE_DIR}/tests/validation/compute-buffer-cuda-usl/main.c
   )
   target_link_libraries(gpu-compute-buffer-cuda-usl PRIVATE gpu)
+  if(TARGET us)
+    target_link_libraries(gpu-compute-buffer-cuda-usl PRIVATE us)
+  elseif(TARGET gpu_usl)
+    target_link_libraries(gpu-compute-buffer-cuda-usl PRIVATE gpu_usl)
+  endif()
   gpu_attach_usl_validation(gpu-compute-buffer-cuda-usl
                             gpu-cuda-fixtures
                             "${GPU_CUDA_COMPUTE_BUFFER_US}")
@@ -1932,6 +1937,7 @@ if(GPU_BUILD_CUDA AND (GPU_BUILD_TESTS OR GPU_BUILD_SAMPLES))
       COMMAND gpu-subgroup-cuda-usl
               "${GPU_CUDA_SUBGROUP_US}"
               "${GPU_CUDA_SUBGROUP_RELATIVE_US}"
+              "${GPU_CUDA_SUBGROUP_REDUCE_US}"
     )
     set_tests_properties(cuda-subgroup PROPERTIES
       SKIP_RETURN_CODE 77
