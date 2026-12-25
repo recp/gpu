@@ -40,6 +40,17 @@ readFile(const char *path, uint64_t *outSize) {
   return data;
 }
 
+/* what a call before may leave behind for the next one to trip over */
+static __attribute__((noinline)) void
+dirtyStack(void) {
+  volatile uint8_t bytes[8192];
+  uint32_t         i;
+
+  for (i = 0u; i < sizeof(bytes); i++) {
+    bytes[i] = 0xffu;
+  }
+}
+
 static bool
 createDevice(GroupTest *test, GPUAdapter *adapter, GroupDevice *device, const char *entry) {
   GPUComputePipelineCreateInfo pipelineInfo = {0};
@@ -56,6 +67,7 @@ createDevice(GroupTest *test, GPUAdapter *adapter, GroupDevice *device, const ch
   pipelineInfo.chain.structSize = sizeof(pipelineInfo);
   pipelineInfo.entryPoint       = entry;
 
+  dirtyStack();
   CHECK(GPUCreateDevice(adapter, &info, &device->device) == GPU_OK);
   CHECK(device->queues[0] = GPUGetQueue(device->device, GPU_QUEUE_COMPUTE_BIT, 0u));
   CHECK(device->queues[1] = GPUGetQueue(device->device, GPU_QUEUE_COMPUTE_BIT, 1u));

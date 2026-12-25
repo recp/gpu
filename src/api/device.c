@@ -1126,8 +1126,9 @@ buildQueueCreateInfos(const GPUDeviceCreateInfo *info,
       return GPU_ERROR_INVALID_ARGUMENT;
     }
 
-    infos[i].flags = queueInfo->pRequests[i].type;
-    infos[i].count = queueInfo->pRequests[i].count;
+    infos[i].flags         = queueInfo->pRequests[i].type;
+    infos[i].optionalFlags = 0;
+    infos[i].count         = queueInfo->pRequests[i].count;
   }
 
   *outInfos     = infos;
