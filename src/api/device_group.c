@@ -20,11 +20,59 @@
 
 GPU_EXPORT
 GPUResult
+GPUCreateDeviceWorldIdEXT(GPUDevice *device, GPUDeviceWorldIdEXT *outId) {
+  GPUApi *api;
+
+  if (!outId)
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  memset(outId, 0, sizeof(*outId));
+
+  if (!device)
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  if (!(api = deviceApi(device)) || !api->deviceGroup.createWorldId)
+    return GPU_ERROR_UNSUPPORTED;
+
+  return api->deviceGroup.createWorldId(device, outId);
+}
+
+/* the world in the chain, or NULL. false: something else, or not a world */
+static bool
+deviceGroupWorld(const GPUDeviceGroupCreateInfoEXT *info, const GPUDeviceWorldInfoEXT **outWorld, GPUResult *outError) {
+  const GPUDeviceWorldInfoEXT *world;
+
+  *outWorld = NULL;
+
+  if (!info->chain.pNext)
+    return true;
+
+  world = info->chain.pNext;
+
+  if (world->chain.sType != GPU_STRUCTURE_TYPE_DEVICE_WORLD_INFO_EXT || world->chain.pNext) {
+    *outError = GPU_ERROR_UNSUPPORTED;
+    return false;
+  }
+
+  if ((world->chain.structSize != 0u && world->chain.structSize < sizeof(*world))
+      || world->rankCount < info->deviceCount || world->firstRank > world->rankCount - info->deviceCount) {
+    *outError = GPU_ERROR_INVALID_ARGUMENT;
+    return false;
+  }
+
+  *outWorld = world;
+
+  return true;
+}
+
+GPU_EXPORT
+GPUResult
 GPUCreateDeviceGroupEXT(const GPUDeviceGroupCreateInfoEXT *info, GPUDeviceGroupEXT **outGroup) {
-  GPUDeviceGroupEXT *group;
-  GPUApi            *api;
-  GPUResult          result;
-  uint32_t           i;
+  const GPUDeviceWorldInfoEXT *world;
+  GPUDeviceGroupEXT           *group;
+  GPUApi                      *api;
+  GPUResult                    result;
+  uint32_t                     i;
 
   if (!outGroup)
     return GPU_ERROR_INVALID_ARGUMENT;
@@ -38,7 +86,10 @@ GPUCreateDeviceGroupEXT(const GPUDeviceGroupCreateInfoEXT *info, GPUDeviceGroupE
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
-  if (info->chain.pNext || info->deviceCount > GPU_DEVICE_GROUP_MAX_DEVICES
+  if (!deviceGroupWorld(info, &world, &result))
+    return result;
+
+  if (info->deviceCount > GPU_DEVICE_GROUP_MAX_DEVICES
       || !(api = deviceApi(info->ppDevices[0]))
       || !api->deviceGroup.create || !api->deviceGroup.destroy) {
     return GPU_ERROR_UNSUPPORTED;
@@ -63,7 +114,15 @@ GPUCreateDeviceGroupEXT(const GPUDeviceGroupCreateInfoEXT *info, GPUDeviceGroupE
     group->devices[group->deviceCount++] = info->ppDevices[i];
   }
 
-  result = api->deviceGroup.create(group);
+  group->rankCount = world ? world->rankCount : group->deviceCount;
+  group->firstRank = world ? world->firstRank : 0u;
+
+  if (deviceGroupRemote(group) && !api->deviceGroup.createWorldId) {
+    free(group);
+    return GPU_ERROR_UNSUPPORTED;
+  }
+
+  result = api->deviceGroup.create(group, deviceGroupRemote(group) ? &world->id : NULL);
 
   if (result != GPU_OK) {
     free(group);
@@ -83,6 +142,15 @@ GPUDestroyDeviceGroupEXT(GPUDeviceGroupEXT *group) {
 
   group->api->deviceGroup.destroy(group);
   free(group);
+}
+
+GPU_EXPORT
+GPUResult
+GPUCheckDeviceWorldEXT(GPUDeviceGroupEXT *group) {
+  if (!group)
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  return group->api->deviceGroup.checkWorld ? group->api->deviceGroup.checkWorld(group) : GPU_OK;
 }
 
 GPU_EXPORT

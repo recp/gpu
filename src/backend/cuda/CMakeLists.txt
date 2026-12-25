@@ -22,6 +22,7 @@ target_sources(gpu PRIVATE
   impl/texture_plan.c
   impl/timeline.c
   impl/transfer.c
+  impl/world.c
 )
 
 if(CMAKE_DL_LIBS)

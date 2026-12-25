@@ -20,6 +20,7 @@
 
 #include "group_test.h"
 #include "../../src/api/collective_internal.h"
+#include "number.h"
 
 enum {
   KERNEL_BLOCK    = 1024, /* elements a workgroup takes */
@@ -60,89 +61,7 @@ enum {
   REDUCTION_COUNT = sizeof(reductions) / sizeof(reductions[0])
 };
 
-/* what the kernels do (reduce.usl), of numbers small enough to be exact */
-
-static uint32_t
-typeSize(GPUTensorDataTypeEXT type) {
-  return type == GPU_TENSOR_DATA_TYPE_F16_EXT || type == GPU_TENSOR_DATA_TYPE_BF16_EXT ? 2u : 4u;
-}
-
-/* neither subnormal nor too large */
-static uint16_t
-halfOf(float value) {
-  uint32_t bits;
-  uint32_t rounded;
-
-  memcpy(&bits, &value, sizeof(bits));
-  rounded = (bits & 0x7fffffffu) - (112u << 23u);
-  rounded = (rounded + 0xfffu + (rounded >> 13u & 1u)) >> 13u;
-
-  return (uint16_t)(bits >> 16u & 0x8000u) | (uint16_t)(value == 0.0f ? 0u : rounded);
-}
-
-static double
-load(GPUTensorDataTypeEXT type, const void *data, uint64_t index) {
-  uint32_t bits;
-  uint16_t half;
-  float    value;
-
-  switch (type) {
-    case GPU_TENSOR_DATA_TYPE_I32_EXT:
-      return ((const int32_t *)data)[index];
-    case GPU_TENSOR_DATA_TYPE_U32_EXT:
-      return ((const uint32_t *)data)[index];
-    case GPU_TENSOR_DATA_TYPE_F32_EXT:
-      return ((const float *)data)[index];
-    case GPU_TENSOR_DATA_TYPE_BF16_EXT:
-      bits = (uint32_t)((const uint16_t *)data)[index] << 16u;
-      break;
-    default:
-      half = ((const uint16_t *)data)[index];
-      bits = (uint32_t)(half & 0x8000u) << 16u;
-      bits = (half & 0x7fffu) == 0u ? bits : bits | (((half & 0x7fffu) << 13u) + (112u << 23u));
-      break;
-  }
-
-  memcpy(&value, &bits, sizeof(value));
-
-  return value;
-}
-
-static void
-store(GPUTensorDataTypeEXT type, void *data, uint64_t index, double number) {
-  uint32_t bits;
-  float    value;
-
-  value = (float)number;
-  memcpy(&bits, &value, sizeof(bits));
-
-  switch (type) {
-    case GPU_TENSOR_DATA_TYPE_I32_EXT:
-      ((int32_t *)data)[index] = (int32_t)number;
-      break;
-    case GPU_TENSOR_DATA_TYPE_U32_EXT:
-      ((uint32_t *)data)[index] = (uint32_t)(uint64_t)number; /* a signed sum wraps */
-      break;
-    case GPU_TENSOR_DATA_TYPE_F32_EXT:
-      ((float *)data)[index] = value;
-      break;
-    case GPU_TENSOR_DATA_TYPE_BF16_EXT:
-      ((uint16_t *)data)[index] = (uint16_t)((bits + 0x7fffu + (bits >> 16u & 1u)) >> 16u);
-      break;
-    default:
-      ((uint16_t *)data)[index] = halfOf(value);
-      break;
-  }
-}
-
-static double
-join(GPUCollectiveReduceOpEXT op, double first, double second) {
-  switch (op) {
-    case GPU_COLLECTIVE_MIN_EXT: return first < second ? first : second;
-    case GPU_COLLECTIVE_MAX_EXT: return first > second ? first : second;
-    default:                     return first + second;
-  }
-}
+/* what the kernels do (reduce.usl) */
 
 static void
 reduceDescribe(FakeCall *call, uint32_t elementSize) {
@@ -485,7 +404,7 @@ checkValues(const char *name, const FakeTopology *topology) {
   CHECK(groupTestCreate(&test, topology, NULL, NULL));
 
   for (op = 0u; op < 4u; op++) {
-    for (algorithm = 0u; algorithm < 3u; algorithm++) {
+    for (algorithm = 0u; algorithm < 4u; algorithm++) {
       reduces = op == GPU_COLLECTIVE_ALL_REDUCE_EXT || op == GPU_COLLECTIVE_REDUCE_SCATTER_EXT;
 
       if (reduces && algorithm == GPU_COLLECTIVE_DIRECT_EXT && !reaches(topology))
@@ -715,7 +634,11 @@ checkPriorities(void) {
  * meanwhile each has other work. beside: the collective is on the other
  * queue, or in line with the work. outSpan: all of it, in virtual time */
 static bool
-runWork(GroupTest *test, WorkDevice *work, bool beside, double *outSpan) {
+runWork(GroupTest                *test,
+        WorkDevice               *work,
+        GPUCollectiveAlgorithmEXT algorithm,
+        bool                      beside,
+        double                   *outSpan) {
   GPUCollectiveRankSubmitEXT submits[FAKE_MAX_DEVICES] = {{0}};
   GPUQueueSemaphoreWait      waits[FAKE_MAX_DEVICES]   = {{0}};
   GPUQueueSemaphoreSignal    signals[FAKE_MAX_DEVICES] = {{0}};
@@ -743,6 +666,7 @@ runWork(GroupTest *test, WorkDevice *work, bool beside, double *outSpan) {
   info.pRanks                = ranks;
   info.elementCount          = OVERLAP_COUNT;
   info.dataType              = GPU_TENSOR_DATA_TYPE_F32_EXT;
+  info.algorithm             = algorithm;
   CHECK(data = malloc(size));
   CHECK(GPUCreateGroupSemaphoreEXT(test->group, NULL, timeline) == GPU_OK);
 
@@ -836,7 +760,10 @@ runWork(GroupTest *test, WorkDevice *work, bool beside, double *outSpan) {
 
 /* the same work with the collective in line, and beside it */
 static bool
-checkOverlap(const char *name, const FakeTopology *topology, const char *artifact) {
+checkOverlap(const char               *name,
+             const FakeTopology       *topology,
+             const char               *artifact,
+             GPUCollectiveAlgorithmEXT algorithm) {
   WorkDevice work[FAKE_MAX_DEVICES];
   GroupTest  test;
   double     line;
@@ -863,13 +790,14 @@ checkOverlap(const char *name, const FakeTopology *topology, const char *artifac
   /* what the collective takes: all but the three kernels. then kernels of
    * that time: beside each other, one of the two is for free */
   workNanoseconds = 20000.0;
-  CHECK(runWork(&test, work, false, &none));
+  CHECK(runWork(&test, work, algorithm, false, &none));
   none            = none - 3.0 * workNanoseconds;
   workNanoseconds = none;
-  CHECK(runWork(&test, work, false, &line));
-  CHECK(runWork(&test, work, true, &beside));
+  CHECK(runWork(&test, work, algorithm, false, &line));
+  CHECK(runWork(&test, work, algorithm, true, &beside));
   CHECK(none > 0.0 && line - beside > 0.8 * none);
-  CHECK(groupTestOverlap(-1) > 0.0);
+  /* the library's part isn't copies */
+  CHECK(algorithm == GPU_COLLECTIVE_LIBRARY_EXT || groupTestOverlap(-1) > 0.0);
 
   for (i = 0u; i < test.deviceCount; i++) {
     GPUDestroyBindGroup(work[i].fill[0]);
@@ -950,7 +878,7 @@ main(int argc, char **argv) {
   topologyLoop(&topology);
 
   if (!checkValues("links between neighbours", &topology)
-      || !checkOverlap("links between neighbours", &topology, argv[1])) {
+      || !checkOverlap("links between neighbours", &topology, argv[1], GPU_COLLECTIVE_AUTO_EXT)) {
     return 1;
   }
 
@@ -967,7 +895,8 @@ main(int argc, char **argv) {
 
   fakeTopologyBus(&topology, 4u, false);
 
-  if (!checkValues("bus, no peers", &topology) || !checkOverlap("bus, no peers", &topology, argv[1]))
+  if (!checkValues("bus, no peers", &topology)
+      || !checkOverlap("bus, no peers", &topology, argv[1], GPU_COLLECTIVE_AUTO_EXT))
     return 1;
 
   /* more targets than lanes: one goes on through another stage */
@@ -978,7 +907,8 @@ main(int argc, char **argv) {
 
   fakeTopologySwitch(&topology, 4u, 18u);
 
-  if (!checkOverlap("switch, 4 devices", &topology, argv[1]) || !checkRefusals())
+  if (!checkOverlap("switch, 4 devices", &topology, argv[1], GPU_COLLECTIVE_AUTO_EXT)
+      || !checkOverlap("the library, 4 devices", &topology, argv[1], GPU_COLLECTIVE_LIBRARY_EXT) || !checkRefusals())
     return 1;
 
   puts("refusals ok");

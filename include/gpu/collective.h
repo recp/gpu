@@ -26,7 +26,7 @@ extern "C" {
 #include "tensor.h"
 
 /* an exchange of data in which every device of a group takes part, a rank
- * each: planned once for its buffers, submitted as often as needed. it runs
+ * each (and with a world, every device of it): planned once for its buffers, submitted as often as needed. it runs
  * beside what the devices compute: copies on lanes of their own, reductions
  * as kernels. */
 typedef struct GPUCollectiveEXT GPUCollectiveEXT;
@@ -47,9 +47,10 @@ typedef enum GPUCollectiveReduceOpEXT {
 } GPUCollectiveReduceOpEXT;
 
 typedef enum GPUCollectiveAlgorithmEXT {
-  GPU_COLLECTIVE_AUTO_EXT   = 0, /* by what lies between the devices, and the size */
-  GPU_COLLECTIVE_DIRECT_EXT = 1, /* each pair at once. a reduction needs directAccess between all of them */
-  GPU_COLLECTIVE_RING_EXT   = 2  /* from each device to the next, in the order of the best links */
+  GPU_COLLECTIVE_AUTO_EXT    = 0, /* by what lies between the devices, and the size. LIBRARY for other processes' */
+  GPU_COLLECTIVE_DIRECT_EXT  = 1, /* each pair at once. a reduction needs directAccess between all of them */
+  GPU_COLLECTIVE_RING_EXT    = 2, /* from each device to the next, in the order of the best links */
+  GPU_COLLECTIVE_LIBRARY_EXT = 3  /* the devices' vendor's own library, where it is installed */
 } GPUCollectiveAlgorithmEXT;
 
 /* the queue orders the rank's part: it comes after what was submitted there
@@ -73,7 +74,7 @@ typedef struct GPUCollectiveCreateInfoEXT {
   GPUTensorDataTypeEXT        dataType; /* reduced: F32, F16, BF16, I32, U32 */
   GPUCollectiveReduceOpEXT    reduceOp;
   GPUCollectiveAlgorithmEXT   algorithm;
-  uint32_t                    root; /* a broadcast's */
+  uint32_t                    root; /* a broadcast's, a rank of the world if there is one */
 } GPUCollectiveCreateInfoEXT;
 
 /* a rank's src and dst don't overlap, unless they are the same bytes: all of
@@ -82,7 +83,9 @@ typedef struct GPUCollectiveCreateInfoEXT {
  * offsets of 16 bytes (the blocks of a reduce-scatter as well); the others
  * COPY_SRC and COPY_DST, at any offset. the buffers and queues outlive the
  * collective.
- * the ranks end with the same bits: each element is reduced once. */
+ * the ranks end with the same bits: each element is reduced once.
+ * GPU_ERROR_UNSUPPORTED: the algorithm needs directAccess or a library that
+ * isn't there, or doesn't reach other processes, or can't reduce the type */
 GPU_EXPORT
 GPUResult
 GPUCreateCollectiveEXT(GPUDeviceGroupEXT                *group,

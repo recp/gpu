@@ -113,6 +113,8 @@ struct FakeStreamOp {
   FakeStreamOp     *after;    /* a wait's record */
   FakeStream       *stream;
   const FakeKernel *kernel;
+  void (*work)(void *context); /* another library's */
+  void             *workContext;
   void             *paramData;
   uint32_t         *clock; /* what came before it, by stream */
   FakeCall          call;
@@ -168,6 +170,7 @@ static struct {
   uint32_t        live;
   bool            initialized;
   bool            hold;
+  bool            rankLost;
 } fake = {.lock = PTHREAD_MUTEX_INITIALIZER, .done = PTHREAD_COND_INITIALIZER};
 
 static __thread FakeContext *contextStack[FAKE_CONTEXT_STACK];
@@ -496,6 +499,8 @@ fakeFinishOp(uint32_t index) {
            op->call.accesses[0].size);
   } else if (op->kernel) {
     op->kernel->run(&op->call);
+  } else if (op->work) {
+    op->work(op->workContext);
   }
 }
 
@@ -1639,6 +1644,71 @@ fakeLaunch(const FakeEntry *entry,
   pthread_mutex_unlock(&fake.lock);
 
   return CUDA_SUCCESS;
+}
+
+FAKE_API
+bool
+fakeCudaWork(void             *stream,
+             const char       *name,
+             const FakeAccess *access,
+             double            nanoseconds,
+             void            (*run)(void *context),
+             void             *context) {
+  FakeStreamOp *op;
+  bool          placed;
+
+  pthread_mutex_lock(&fake.lock);
+
+  if (!fakeStreamValid(stream, name)) {
+    pthread_mutex_unlock(&fake.lock);
+    return false;
+  }
+
+  op                          = fakeGive(stream, FAKE_OP_KERNEL, NULL);
+  op->work                    = run;
+  op->workContext             = context;
+  op->call.accesses[0]        = *access;
+  op->call.accessCount        = 1u;
+  op->call.nanoseconds        = nanoseconds;
+  fake.log[op->logIndex].name = name;
+  placed                      = fakePlace(op, name);
+  pthread_mutex_unlock(&fake.lock);
+
+  return placed;
+}
+
+FAKE_API
+void
+fakeCudaLoseRank(void) {
+  pthread_mutex_lock(&fake.lock);
+  fake.rankLost = true;
+  pthread_mutex_unlock(&fake.lock);
+}
+
+FAKE_API
+bool
+fakeCudaRankLost(void) {
+  bool lost;
+
+  pthread_mutex_lock(&fake.lock);
+  lost = fake.rankLost;
+  pthread_mutex_unlock(&fake.lock);
+
+  return lost;
+}
+
+FAKE_API
+void*
+fakeCudaContext(void) {
+  return fakeCurrent();
+}
+
+FAKE_API
+void
+fakeCudaRefuse(const char *what) {
+  pthread_mutex_lock(&fake.lock);
+  fakeError("%s", what);
+  pthread_mutex_unlock(&fake.lock);
 }
 
 FAKE_API

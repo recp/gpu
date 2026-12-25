@@ -63,6 +63,9 @@ typedef struct GPUCudaPeer {
   GPUCudaStage         stage; /* from the first device's memory to the second's */
 } GPUCudaPeer;
 
+/* a rank of the vendor's library */
+typedef struct ncclComm *GPUCudaComm;
+
 /* what collectives have on a device, made when the first one needs it */
 typedef struct GPUCudaGroupDevice {
   GPUCudaLane    lanes[GPU_COLLECTIVE_LANES];
@@ -74,9 +77,13 @@ struct GPUDeviceGroupCuda {
   GPUCUDA            *driver;
   GPUDeviceGroupEXT  *group;
   GPUCudaGroupDevice *devices;
-  GPUCudaLock         lock;     /* the making of stages, lanes and kernels */
-  GPUCudaLock         laneLock; /* what is given to the lanes: a collective at a time */
+  GPUCudaComm        *comms;    /* each device's, once the library is used */
+  GPUCudaLock         lock;     /* the making of stages, lanes, kernels and comms */
+  GPUCudaLock         laneLock; /* what is given to the lanes: a collective at a time. worldLost */
   uint32_t            deviceCount;
+  uint32_t            worldRank;  /* the one an error was seen at */
+  int                 worldError; /* the library's, until it is told */
+  bool                worldLost;  /* the comms were given up */
   GPUCudaPeer         peers[]; /* [device * deviceCount + peer] */
 };
 
@@ -170,6 +177,33 @@ cuda_submitCollective(GPUCollectiveEXT *collective, const GPUCollectiveRankSubmi
 /* the group's lanes and kernels, once no collective uses them */
 void
 cuda_destroyCollectiveObjects(GPUDeviceGroupCuda *group);
+
+/* the vendor's library: ranks of a world, or with NULL the group's alone.
+ * GPU_ERROR_UNSUPPORTED: it isn't installed */
+GPUResult
+cuda_createWorldId(GPUDevice *device, GPUDeviceWorldIdEXT *outId);
+GPUResult
+cuda_joinWorld(GPUDeviceGroupCuda *group, const GPUDeviceWorldIdEXT *world);
+void
+cuda_leaveWorld(GPUDeviceGroupCuda *group);
+GPUResult
+cuda_checkWorld(GPUDeviceGroupEXT *handle);
+/* a collective, with the laneLock held: begin, then each rank's part with its
+ * context current, and the end, which gives them all to the streams. a part's
+ * error (the library's own, 0: none) goes to the end, and one there or in the
+ * end loses the world */
+GPUResult
+cuda_worldBegin(GPUDeviceGroupCuda *group);
+int
+cuda_worldGive(GPUCollectiveEXT *collective,
+               uint32_t          rank,
+               CUdeviceptr       src,
+               CUdeviceptr       dst,
+               uint64_t          size,
+               uint32_t          elementBytes,
+               CUstream          stream);
+GPUResult
+cuda_worldEnd(GPUDeviceGroupCuda *group, uint32_t rank, int error);
 
 /* a rank's part of work that spans the group, on its queue: whether its waits
  * and signals can be given, */

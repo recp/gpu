@@ -65,6 +65,33 @@ typedef struct GPUDeviceGroupCreateInfoEXT {
   uint32_t          deviceCount;
 } GPUDeviceGroupCreateInfoEXT;
 
+/* what the processes of a world know each other by */
+typedef struct GPUDeviceWorldIdEXT {
+  uint64_t opaque[16];
+} GPUDeviceWorldIdEXT;
+
+/* chained to GPUDeviceGroupCreateInfoEXT: the group's devices are some of a
+ * world's, whose others are in other processes, on this machine or not. each
+ * device is a rank, and collectives go over all of them; everything else of a
+ * group stays among its own devices.
+ * making the group waits for all the other processes to make theirs, and
+ * destroying it may. they make and submit the same collectives in the same
+ * order, and a submit may wait for theirs, the first one above all. groups
+ * with a device in common submit collectives of worlds one at a time. */
+typedef struct GPUDeviceWorldInfoEXT {
+  GPUChainedStruct    chain;
+  GPUDeviceWorldIdEXT id;
+  uint32_t            rankCount; /* the devices of all processes */
+  uint32_t            firstRank; /* the group's first device's. the others follow it */
+} GPUDeviceWorldInfoEXT;
+
+/* one process makes the id and the application takes it to the others. that
+ * process is part of the world, and stays for as long as the world does.
+ * GPU_ERROR_UNSUPPORTED: nothing here reaches other processes. */
+GPU_EXPORT
+GPUResult
+GPUCreateDeviceWorldIdEXT(GPUDevice *device, GPUDeviceWorldIdEXT *outId);
+
 /* GPU_ERROR_UNSUPPORTED: devices of more than one backend, or of one without
  * groups. the devices outlive the group, and the group what is made from it. */
 GPU_EXPORT
@@ -81,6 +108,14 @@ GPUGetPeerPropertiesEXT(const GPUDeviceGroupEXT *group,
                         uint32_t                 deviceIndex,
                         uint32_t                 peerIndex,
                         GPUPeerPropertiesEXT    *outProperties);
+
+/* GPU_ERROR_DEVICE_LOST: a rank of the group's world is gone or can't be
+ * reached. what would have waited for it forever has then been given up: its
+ * fences come, its data is worth nothing, and no collective is submitted to
+ * the group anymore. ask now and then while a fence doesn't come. */
+GPU_EXPORT
+GPUResult
+GPUCheckDeviceWorldEXT(GPUDeviceGroupEXT *group);
 
 /* a handle of the group's device deviceIndex to a buffer that lives in
  * another device's memory: recorded, bound and destroyed like any buffer of

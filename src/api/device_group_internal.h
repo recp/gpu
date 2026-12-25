@@ -27,8 +27,16 @@ struct GPUDeviceGroupEXT {
   void      *_priv;
   GPUApi    *api;
   uint32_t   deviceCount;
+  uint32_t   rankCount; /* its world's; without one its own */
+  uint32_t   firstRank;
   GPUDevice *devices[];
 };
+
+/* some ranks are in other processes */
+static inline bool
+deviceGroupRemote(const GPUDeviceGroupEXT *group) {
+  return group->rankCount > group->deviceCount;
+}
 
 /* the group's index of a device, or UINT32_MAX */
 static inline uint32_t

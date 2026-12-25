@@ -30,8 +30,10 @@ struct GPUCollectiveEXT {
   void                    *_priv;
   GPUDeviceGroupEXT       *group;
   GPUCollectivePlan        plan;
+  GPUCollectiveOpEXT       op;
   GPUTensorDataTypeEXT     dataType;
   GPUCollectiveReduceOpEXT reduceOp;
+  uint32_t                 root; /* of the world's ranks */
   bool                     reduces; /* or only moves: dataType and reduceOp don't matter */
   GPUCollectiveRank        ranks[]; /* the group's device count */
 };

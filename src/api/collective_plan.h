@@ -54,7 +54,7 @@ typedef struct GPUCollectiveStep {
   uint16_t waitCount;
   uint8_t  sourceCount;
   uint8_t  targetCount;
-  bool     kernel; /* or a copy, from one source to one target */
+  bool     kernel; /* or a copy, from one source to one target; or with LIBRARY, a rank's whole part */
   bool     last;   /* of a block's reduction: an average is scaled here */
 } GPUCollectiveStep;
 
@@ -84,7 +84,7 @@ typedef struct GPUCollectivePlanInfo {
   uint64_t                  chunkBytes; /* 0: chosen */
   uint64_t                  inPlace;    /* a bit for each rank whose own block is in its dst already */
   uint32_t                  rankCount;
-  uint32_t                  root;
+  uint32_t                  root;       /* LIBRARY: may be none of these ranks */
   GPUCollectiveOpEXT        op;
   GPUCollectiveAlgorithmEXT algorithm;
   bool                      fabric;     /* links wide enough for larger chunks */

@@ -99,14 +99,15 @@ collectiveRanksValid(const GPUDeviceGroupEXT         *group,
   uint64_t                    align;
   uint64_t                    srcBlock; /* the rank's own, in each */
   uint64_t                    dstBlock;
+  uint64_t                    place;
   uint32_t                    i;
 
   *outInPlace = 0u;
   srcUsage    = reduces ? GPU_BUFFER_USAGE_STORAGE : GPU_BUFFER_USAGE_COPY_SRC;
   dstUsage    = reduces ? GPU_BUFFER_USAGE_STORAGE : GPU_BUFFER_USAGE_COPY_DST;
   align       = reduces ? GPU_COLLECTIVE_ALIGN : 1u;
-  srcSize     = info->op == GPU_COLLECTIVE_REDUCE_SCATTER_EXT ? block * group->deviceCount : block;
-  dstSize     = info->op == GPU_COLLECTIVE_ALL_GATHER_EXT ? block * group->deviceCount : block;
+  srcSize     = info->op == GPU_COLLECTIVE_REDUCE_SCATTER_EXT ? block * group->rankCount : block;
+  dstSize     = info->op == GPU_COLLECTIVE_ALL_GATHER_EXT ? block * group->rankCount : block;
 
   for (i = 0u; i < group->deviceCount; i++) {
     rank   = &info->pRanks[i];
@@ -117,7 +118,7 @@ collectiveRanksValid(const GPUDeviceGroupEXT         *group,
       return false;
     }
 
-    if (info->op == GPU_COLLECTIVE_BROADCAST_EXT && i != info->root)
+    if (info->op == GPU_COLLECTIVE_BROADCAST_EXT && group->firstRank + i != info->root)
       continue;
 
     if (!collectiveRangeValid(device, rank->src, rank->srcOffset, srcSize, srcUsage, align))
@@ -128,8 +129,9 @@ collectiveRanksValid(const GPUDeviceGroupEXT         *group,
       continue;
     }
 
-    srcBlock = rank->srcOffset + (info->op == GPU_COLLECTIVE_REDUCE_SCATTER_EXT ? i * block : 0u);
-    dstBlock = rank->dstOffset + (info->op == GPU_COLLECTIVE_ALL_GATHER_EXT ? i * block : 0u);
+    place    = (group->firstRank + i) * block;
+    srcBlock = rank->srcOffset + (info->op == GPU_COLLECTIVE_REDUCE_SCATTER_EXT ? place : 0u);
+    dstBlock = rank->dstOffset + (info->op == GPU_COLLECTIVE_ALL_GATHER_EXT ? place : 0u);
 
     if (srcBlock != dstBlock)
       return false;
@@ -222,6 +224,7 @@ GPUCreateCollectiveEXT(GPUDeviceGroupEXT                *group,
   uint32_t              bits;
   uint32_t              i;
   bool                  reduces;
+  bool                  remote;
 
   if (!outCollective)
     return GPU_ERROR_INVALID_ARGUMENT;
@@ -233,17 +236,19 @@ GPUCreateCollectiveEXT(GPUDeviceGroupEXT                *group,
           && info->chain.sType != GPU_STRUCTURE_TYPE_COLLECTIVE_CREATE_INFO_EXT)
       || (info->chain.structSize != 0u && info->chain.structSize < sizeof(*info))
       || (uint32_t)info->op > GPU_COLLECTIVE_BROADCAST_EXT || (uint32_t)info->reduceOp > GPU_COLLECTIVE_MAX_EXT
-      || (uint32_t)info->algorithm > GPU_COLLECTIVE_RING_EXT || (bits = tensorDataTypeBits(info->dataType)) == 0u
-      || info->elementCount > UINT64_MAX / 8u / bits / group->deviceCount
+      || (uint32_t)info->algorithm > GPU_COLLECTIVE_LIBRARY_EXT || (bits = tensorDataTypeBits(info->dataType)) == 0u
+      || info->elementCount > UINT64_MAX / 8u / bits / group->rankCount
       || info->elementCount * bits % 8u != 0u
-      || (info->op == GPU_COLLECTIVE_BROADCAST_EXT && info->root >= group->deviceCount)) {
+      || (info->op == GPU_COLLECTIVE_BROADCAST_EXT && info->root >= group->rankCount)) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
   reduces = collectiveReduces(info);
   block   = info->elementCount * bits / 8u;
+  remote  = deviceGroupRemote(group);
 
-  if (info->chain.pNext || !group->api->deviceGroup.createCollective
+  if ((remote && (info->algorithm == GPU_COLLECTIVE_DIRECT_EXT || info->algorithm == GPU_COLLECTIVE_RING_EXT))
+      || info->chain.pNext || !group->api->deviceGroup.createCollective
       || (reduces && !collectiveTypeReduces(info->dataType, info->reduceOp))) {
     return GPU_ERROR_UNSUPPORTED;
   }
@@ -264,20 +269,25 @@ GPUCreateCollectiveEXT(GPUDeviceGroupEXT                *group,
 
   collective->group    = group;
   collective->reduces  = reduces;
+  collective->op       = info->op;
   collective->dataType = info->dataType;
   collective->reduceOp = info->reduceOp;
+  collective->root     = info->root;
 
   for (i = 0u; i < group->deviceCount; i++) {
     collective->ranks[i].info = info->pRanks[i];
+
+    if (info->op == GPU_COLLECTIVE_BROADCAST_EXT && group->firstRank + i != info->root)
+      collective->ranks[i].info.src = NULL;
   }
 
   planInfo.costs      = costs;
   planInfo.blockBytes = block;
   planInfo.chunkBytes = info->chunkSizeBytes;
   planInfo.rankCount  = group->deviceCount;
-  planInfo.root       = info->root;
+  planInfo.root       = info->root - group->firstRank; /* not one of these: any number that isn't theirs */
   planInfo.op         = info->op;
-  planInfo.algorithm  = info->algorithm;
+  planInfo.algorithm  = remote ? GPU_COLLECTIVE_LIBRARY_EXT : info->algorithm;
   planInfo.kernelCopy = !reduces && collectiveKernelCopies(group, info, block);
 
   result = collectivePlan(&planInfo, &collective->plan);

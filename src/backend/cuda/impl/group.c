@@ -200,8 +200,27 @@ cuda__peerProperties(GPUDeviceGroupCuda *group, uint32_t first, uint32_t second,
   }
 }
 
+static void
+cuda_destroyDeviceGroup(GPUDeviceGroupEXT *group) {
+  GPUDeviceGroupCuda *native;
+  uint32_t            i;
+
+  native = cuda_group(group);
+  cuda_destroyCollectiveObjects(native);
+  cuda_leaveWorld(native);
+
+  for (i = 0u; i < native->deviceCount * native->deviceCount; i++) {
+    cuda__destroyStage(&native->peers[i].stage);
+  }
+
+  cuda_lockDestroy(&native->laneLock);
+  cuda_lockDestroy(&native->lock);
+  free(native->devices);
+  free(native);
+}
+
 static GPUResult
-cuda_createDeviceGroup(GPUDeviceGroupEXT *group) {
+cuda_createDeviceGroup(GPUDeviceGroupEXT *group, const GPUDeviceWorldIdEXT *world) {
   GPUDeviceGroupCuda *native;
   GPUCudaGroupDevice *devices;
   GPUCudaPeerLink    *links;
@@ -209,6 +228,7 @@ cuda_createDeviceGroup(GPUDeviceGroupEXT *group) {
   uint32_t            count;
   uint32_t            i;
   uint32_t            j;
+  GPUResult           result;
   bool                locked;
 
   count = group->deviceCount;
@@ -258,25 +278,12 @@ cuda_createDeviceGroup(GPUDeviceGroupEXT *group) {
   free(uuids);
   free(links);
 
-  return GPU_OK;
-}
-
-static void
-cuda_destroyDeviceGroup(GPUDeviceGroupEXT *group) {
-  GPUDeviceGroupCuda *native;
-  uint32_t            i;
-
-  native = cuda_group(group);
-  cuda_destroyCollectiveObjects(native);
-
-  for (i = 0u; i < native->deviceCount * native->deviceCount; i++) {
-    cuda__destroyStage(&native->peers[i].stage);
+  if (world && (result = cuda_joinWorld(native, world)) != GPU_OK) {
+    cuda_destroyDeviceGroup(group);
+    return result;
   }
 
-  cuda_lockDestroy(&native->laneLock);
-  cuda_lockDestroy(&native->lock);
-  free(native->devices);
-  free(native);
+  return GPU_OK;
 }
 
 static void
@@ -382,6 +389,8 @@ void
 cuda_initDeviceGroup(GPUDeviceGroupApi *api) {
   api->create            = cuda_createDeviceGroup;
   api->destroy           = cuda_destroyDeviceGroup;
+  api->createWorldId     = cuda_createWorldId;
+  api->checkWorld        = cuda_checkWorld;
   api->getPeerProperties = cuda_getPeerProperties;
   api->createPeerBuffer  = cuda_createPeerBuffer;
   api->createSemaphores  = cuda_createGroupSemaphores;

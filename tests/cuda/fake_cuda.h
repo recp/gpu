@@ -131,6 +131,27 @@ fakeCudaLive(void);
 const FakeTopology*
 fakeCudaTopology(void);
 
+/* what another library does on a stream of the current context: it touches
+ * access, and run(context) is done at its end */
+bool
+fakeCudaWork(void             *stream,
+             const char       *name,
+             const FakeAccess *access,
+             double            nanoseconds,
+             void            (*run)(void *context),
+             void             *context);
+void*
+fakeCudaContext(void);
+/* a rule of that library is broken */
+void
+fakeCudaRefuse(const char *what);
+
+/* for the collectives library (fake_nccl.c): from now on every world has lost a rank */
+void
+fakeCudaLoseRank(void);
+bool
+fakeCudaRankLost(void);
+
 /* helpers for topologies */
 void
 fakeTopologySwitch(FakeTopology *topology, uint32_t deviceCount, uint32_t switchLinks);

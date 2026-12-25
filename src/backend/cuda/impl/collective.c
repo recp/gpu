@@ -25,7 +25,8 @@
 enum {
   CUDA_REDUCE_BLOCK_SIZE  = 256u, /* the kernels' workgroup */
   CUDA_REDUCE_VECTOR      = 4u,   /* elements a thread takes */
-  CUDA_REDUCE_PARAM_COUNT = GPU_COLLECTIVE_FAN * 2u + 1u
+  CUDA_REDUCE_PARAM_COUNT = GPU_COLLECTIVE_FAN * 2u + 1u,
+  CUDA_LIBRARY_ERROR      = 1 /* the library's number for a failed driver call */
 };
 
 typedef struct GPUCudaReduceKernel {
@@ -131,7 +132,8 @@ cuda__createLane(GPUCUDA *driver, CUcontext context, GPUCudaLane *lane, bool ker
   return result;
 }
 
-/* the lanes the plan runs on, and the kernel on the ranks that launch it */
+/* the lanes the plan runs on, the kernel on the ranks that launch it, and the
+ * library if it is the one that runs it */
 static GPUResult
 cuda__prepareDevices(GPUCollectiveEXT *collective) {
   const GPUCollectiveStep *step;
@@ -140,6 +142,7 @@ cuda__prepareDevices(GPUCollectiveEXT *collective) {
   GPUCudaGroupDevice      *device;
   GPUCudaLane             *lane;
   CUresult                 result;
+  GPUResult                ready;
   uint32_t                 kernel;
   uint32_t                 rank;
   uint32_t                 i;
@@ -147,6 +150,11 @@ cuda__prepareDevices(GPUCollectiveEXT *collective) {
   group  = cuda_group(collective->group);
   native = collective->_priv;
   kernel = cuda__reduceKernel(collective);
+
+  if (collective->plan.algorithm == GPU_COLLECTIVE_LIBRARY_EXT && !group->comms
+      && (ready = cuda_joinWorld(group, NULL)) != GPU_OK) {
+    return ready;
+  }
 
   for (i = 0u; i < collective->plan.stepCount; i++) {
     step   = &collective->plan.steps[i];
@@ -225,7 +233,8 @@ cuda__resolveRefs(GPUCollectiveEXT *collective) {
     ref  = &collective->plan.refs[step->firstRef];
     self = step->lane / GPU_COLLECTIVE_LANES;
 
-    if (!step->kernel && (!cuda_reaches(group, self, ref[0].rank) || !cuda_reaches(group, self, ref[1].rank))
+    if (!step->kernel && collective->plan.algorithm != GPU_COLLECTIVE_LIBRARY_EXT
+        && (!cuda_reaches(group, self, ref[0].rank) || !cuda_reaches(group, self, ref[1].rank))
         && (result = cuda_groupStage(group, ref[0].rank, ref[1].rank, &native->stages[i])) != GPU_OK) {
       return result;
     }
@@ -484,6 +493,77 @@ cuda__runSteps(GPUCollectiveEXT *collective) {
   return result;
 }
 
+/* every rank's part to the library at once, between its waits and its mark */
+static GPUResult
+cuda__runLibrary(GPUCollectiveEXT *collective) {
+  const GPUCollectivePlan *plan;
+  const GPUCollectiveStep *step;
+  const GPUCudaCollective *native;
+  const CUdeviceptr       *addresses;
+  const GPUCudaLane       *lane;
+  GPUDeviceGroupCuda      *group;
+  GPUCUDA                 *driver;
+  CUresult                 result;
+  GPUResult                ready;
+  int                      error;
+  uint32_t                 i;
+  uint32_t                 j;
+
+  plan   = &collective->plan;
+  native = collective->_priv;
+  group  = cuda_group(collective->group);
+  driver = group->driver;
+  error  = 0;
+
+  if ((ready = cuda_worldBegin(group)) != GPU_OK)
+    return ready;
+
+  for (i = 0u; i < plan->stepCount && error == 0; i++) {
+    step      = &plan->steps[i];
+    addresses = &native->addresses[step->firstRef];
+    lane      = &group->devices[i].lanes[0];
+    result    = CUDA_SUCCESS;
+
+    if (driver->ctxPushCurrent(lane->context) != CUDA_SUCCESS) {
+      error = CUDA_LIBRARY_ERROR;
+      break;
+    }
+
+    for (j = 0u; j < step->waitCount && result == CUDA_SUCCESS; j++) {
+      result = driver->streamWaitEvent(lane->stream, native->marks[plan->waits[step->firstWait + j]], 0u);
+    }
+
+    /* without a src its dst is there twice */
+    error = result != CUDA_SUCCESS ? CUDA_LIBRARY_ERROR
+                                   : cuda_worldGive(collective,
+                                                    i,
+                                                    addresses[0],
+                                                    addresses[step->sourceCount],
+                                                    step->size,
+                                                    native->elementBytes,
+                                                    lane->stream);
+    cuda_pop(driver);
+  }
+
+  if ((ready = cuda_worldEnd(group, i < plan->stepCount ? i : plan->stepCount - 1u, error)) != GPU_OK)
+    return ready;
+
+  /* what the library was given is on the streams only now */
+  for (i = 0u; i < plan->stepCount && ready == GPU_OK; i++) {
+    lane = &group->devices[i].lanes[0];
+
+    if ((ready = cuda_push(driver, lane->context)) != GPU_OK)
+      break;
+
+    if (driver->eventRecord(native->marks[plan->steps[i].mark], lane->stream) != CUDA_SUCCESS)
+      ready = GPU_ERROR_BACKEND_FAILURE;
+
+    cuda_pop(driver);
+  }
+
+  return ready;
+}
+
 /* a part of it was given and will not be finished: nothing of it may still
  * run when the caller hears of it */
 static void
@@ -543,11 +623,17 @@ cuda_submitCollective(GPUCollectiveEXT *collective, const GPUCollectiveRankSubmi
 
     if (result == CUDA_SUCCESS) {
       cuda_lock(&group->laneLock);
-      result = cuda__runSteps(collective);
+
+      if (plan->algorithm == GPU_COLLECTIVE_LIBRARY_EXT) {
+        ready = cuda__runLibrary(collective);
+      } else {
+        result = cuda__runSteps(collective);
+      }
+
       cuda_unlock(&group->laneLock);
     }
 
-    while (finished < plan->rankCount && result == CUDA_SUCCESS) {
+    while (finished < plan->rankCount && result == CUDA_SUCCESS && ready == GPU_OK) {
       rank   = &collective->ranks[finished];
       result = cuda_queueFinish(cuda_queue(rank->info.queue),
                                 submits ? &submits[finished] : NULL,
@@ -560,9 +646,10 @@ cuda_submitCollective(GPUCollectiveEXT *collective, const GPUCollectiveRankSubmi
         finished++;
     }
 
-    if (result != CUDA_SUCCESS) {
-      ready = GPU_ERROR_BACKEND_FAILURE;
+    if (result != CUDA_SUCCESS || ready != GPU_OK) {
+      ready = ready != GPU_OK ? ready : GPU_ERROR_BACKEND_FAILURE;
       cuda__abandon(collective);
+      (void)cuda_checkWorld(collective->group); /* tells what happened to it */
       cuda_report(collective->group->devices[finished], result, "collective submission");
     }
   }

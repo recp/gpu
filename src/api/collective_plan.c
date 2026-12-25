@@ -769,6 +769,34 @@ planChain(Planner *planner, const uint32_t *order) {
   }
 }
 
+/* one step for each rank, all of its part: a library takes them together */
+static void
+planLibrary(Planner *planner) {
+  const GPUCollectivePlanInfo *info;
+  PlanStep                     step;
+  uint32_t                     rank;
+
+  info             = planner->info;
+  step.size        = info->blockBytes;
+  step.after[0]    = PLAN_NONE;
+  step.after[1]    = PLAN_NONE;
+  step.lane        = PLAN_KERNEL_LANE;
+  step.targetCount = 1u;
+  step.kernel      = false;
+  step.last        = true;
+
+  for (rank = 0u; rank < info->rankCount; rank++) {
+    step.rank        = rank;
+    step.sourceCount = 0u;
+
+    if (info->op != GPU_COLLECTIVE_BROADCAST_EXT || rank == info->root)
+      step.refs[step.sourceCount++] = planRef(rank, GPU_COLLECTIVE_SPACE_SRC, 0u);
+
+    step.refs[step.sourceCount] = planRef(rank, GPU_COLLECTIVE_SPACE_DST, 0u);
+    (void)planAdd(planner, &step);
+  }
+}
+
 /* how long the busiest way takes for the blocks each algorithm sends over
  * it, two for a pair or 2 * (n - 1) from each rank to the next. links are the
  * pair's own; the bus is one for all of a device's pairs */
@@ -817,6 +845,9 @@ planAlgorithm(const GPUCollectivePlanInfo *info, const uint32_t *order) {
   uint32_t best;
   uint32_t i;
   uint32_t j;
+
+  if (info->algorithm == GPU_COLLECTIVE_LIBRARY_EXT)
+    return info->algorithm;
 
   if (info->rankCount == 1u)
     return GPU_COLLECTIVE_DIRECT_EXT;
@@ -910,7 +941,7 @@ collectivePlan(const GPUCollectivePlanInfo *info, GPUCollectivePlan *plan) {
   if (!(order = malloc(info->rankCount * sizeof(*order))))
     return GPU_ERROR_OUT_OF_MEMORY;
 
-  planOrder(info, info->op == GPU_COLLECTIVE_BROADCAST_EXT ? info->root : 0u, order);
+  planOrder(info, info->op == GPU_COLLECTIVE_BROADCAST_EXT && info->root < info->rankCount ? info->root : 0u, order);
   plan->algorithm = planAlgorithm(info, order);
 
   if (plan->algorithm == GPU_COLLECTIVE_DIRECT_EXT
@@ -929,7 +960,10 @@ collectivePlan(const GPUCollectivePlanInfo *info, GPUCollectivePlan *plan) {
   planner.last    = calloc(planner.laneCount, sizeof(*planner.last));
   planner.failed  = !plan->ends || !planner.seen || !planner.touched || !planner.last;
 
-  if (!planner.failed) {
+  if (!planner.failed && plan->algorithm == GPU_COLLECTIVE_LIBRARY_EXT) {
+    planLibrary(&planner);
+    planEnds(&planner);
+  } else if (!planner.failed) {
     switch (info->op) {
       case GPU_COLLECTIVE_ALL_REDUCE_EXT:
       case GPU_COLLECTIVE_REDUCE_SCATTER_EXT:

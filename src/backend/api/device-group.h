@@ -20,7 +20,8 @@
 #include <gpu/gpu.h>
 
 typedef struct GPUDeviceGroupApi {
-  GPUResult (*create)(GPUDeviceGroupEXT *group);
+  /* world: the one it joins, NULL if all its ranks are here */
+  GPUResult (*create)(GPUDeviceGroupEXT *group, const GPUDeviceWorldIdEXT *world);
 
   void (*destroy)(GPUDeviceGroupEXT *group);
 
@@ -29,6 +30,11 @@ typedef struct GPUDeviceGroupApi {
                        uint32_t                 device,
                        uint32_t                 peer,
                        GPUPeerPropertiesEXT    *outProperties);
+
+  /* both NULL: groups stay in their process */
+  GPUResult (*createWorldId)(GPUDevice *device, GPUDeviceWorldIdEXT *outId);
+
+  GPUResult (*checkWorld)(GPUDeviceGroupEXT *group);
 
   /* outUsage: what of the buffer's usage the device can do with it */
   GPUResult
