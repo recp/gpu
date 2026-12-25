@@ -363,6 +363,15 @@ half_floor_mod(float left, float right) {
   return half_fma(half_round(-integral), right, left);
 }
 
+/* on metal only the ratio is rounded: a span over the largest half still has one */
+static float
+half_interval(float start, float stop, float value) {
+  if (GPU_F16_BUILTINS_BACKEND == GPU_BACKEND_METAL)
+    return half_round((value - start) / (stop - start));
+
+  return half_div(half_sub(value, start), half_sub(stop, start));
+}
+
 static float
 half_mix(float left, float right, float weight) {
   return half_fma(weight, half_sub(right, left), left);
@@ -424,11 +433,9 @@ half_math_expected(uint32_t row, float a, float b) {
     case 28u: return half_smoothstep(-1.0f, 1.0f, a);
     case 29u: return half_fma(a, b, 0.5f);
     case 30u:
-      return half_div(half_sub(half_round(-a), a), half_sub(b, a));
+      return half_interval(a, b, half_round(-a));
     case 31u:
-      return half_mix(half_round(-b),
-                      b,
-                      half_div(half_sub(half_round(-a), a), half_sub(b, a)));
+      return half_mix(half_round(-b), b, half_interval(a, b, half_round(-a)));
     default: return NAN;
   }
 }
