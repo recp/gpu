@@ -27,20 +27,35 @@ cuda_copy(GPUCUDA           *driver,
           CUdeviceptr        dst,
           CUdeviceptr        src,
           uint64_t           size) {
+  CUresult result;
+
+  if (!stage)
+    return driver->memcpyAsync(dst, src, (size_t)size, lane->stream);
+
+  if ((result = driver->eventRecord(lane->order, lane->stream)) != CUDA_SUCCESS
+      || (result = driver->streamWaitEvent(stage->outStream, lane->order, 0u)) != CUDA_SUCCESS) {
+    return result;
+  }
+
+  return cuda_stageCopy(driver, lane->stream, stage, dst, src, size);
+}
+
+CUresult
+cuda_stageCopy(GPUCUDA      *driver,
+               CUstream      stream,
+               GPUCudaStage *stage,
+               CUdeviceptr   dst,
+               CUdeviceptr   src,
+               uint64_t      size) {
   CUdeviceptr host;
   uint64_t    offset;
   uint64_t    chunk;
   uint32_t    slot;
   CUresult    result;
 
-  if (!stage)
-    return driver->memcpyAsync(dst, src, (size_t)size, lane->stream);
-
-  slot = 0u;
+  result = CUDA_SUCCESS;
+  slot   = 0u;
   cuda_lock(&stage->lock);
-
-  if ((result = driver->eventRecord(lane->order, lane->stream)) == CUDA_SUCCESS)
-    result = driver->streamWaitEvent(stage->outStream, lane->order, 0u);
 
   for (offset = 0u; offset < size && result == CUDA_SUCCESS; offset += chunk) {
     chunk       = size - offset < CUDA_STAGE_SLOT_BYTES ? size - offset : CUDA_STAGE_SLOT_BYTES;
@@ -69,7 +84,7 @@ cuda_copy(GPUCUDA           *driver,
   }
 
   if (result == CUDA_SUCCESS)
-    result = driver->streamWaitEvent(lane->stream, stage->in[slot], 0u);
+    result = driver->streamWaitEvent(stream, stage->in[slot], 0u);
 
   cuda_unlock(&stage->lock);
 

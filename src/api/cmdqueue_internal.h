@@ -70,6 +70,21 @@ GPU_HIDE
 GPUResult
 submitUploadCommandBuffer(GPUCommandBuffer *cmdb, GPUFence *fence, uint64_t *progress);
 
+/* waits and signals a submit to queue may have */
+GPU_HIDE
+bool
+commandQueueSemaphoresValid(const GPUQueue                *queue,
+                            const GPUQueueSemaphoreWait   *waits,
+                            uint32_t                       waitCount,
+                            const GPUQueueSemaphoreSignal *signals,
+                            uint32_t                       signalCount);
+
+/* a command buffer the backend is about to submit by itself: what
+ * GPUQueueSubmit does before it hands one over */
+GPU_HIDE
+GPUResult
+commandQueuePrepare(GPUCommandBuffer *cmdb, GPUFence *fence);
+
 /* GPUQueueWaitIdle by an empty command buffer's fence (a backend without a
  * wait of its own, or not one this time) */
 GPU_HIDE

@@ -305,6 +305,10 @@ add_subdirectory(src/backend)
 if((GPU_BUILD_TOOLS OR GPU_BUILD_TESTS OR GPU_BUILD_SAMPLES OR GPU_BUILD_BENCHMARKS) AND
    NOT EMSCRIPTEN)
   include(cmake/USLFixtures.cmake)
+
+  if(GPU_BUILD_CUDA)
+    include(cmake/CUDAKernels.cmake)
+  endif()
 endif()
 
 if(GPU_BUILD_TESTS OR GPU_BUILD_BENCHMARKS)

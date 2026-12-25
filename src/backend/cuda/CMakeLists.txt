@@ -4,6 +4,7 @@ target_sources(gpu PRIVATE
   impl/buffer.c
   impl/cmdque.c
   impl/binding.c
+  impl/collective.c
   impl/compute.c
   impl/device.c
   impl/driver.c

@@ -408,6 +408,8 @@ typedef struct GPUCUDA {
   CUresult (CUDA_CALL *ctxPopCurrent)(CUcontext *context);
   CUresult (CUDA_CALL *ctxEnablePeerAccess)(CUcontext peer, unsigned int flags);
   CUresult (CUDA_CALL *streamCreate)(CUstream *stream, unsigned int flags);
+  CUresult (CUDA_CALL *streamCreateWithPriority)(CUstream *stream, unsigned int flags, int priority);
+  CUresult (CUDA_CALL *ctxGetStreamPriorityRange)(int *least, int *greatest);
   CUresult (CUDA_CALL *streamDestroy)(CUstream stream);
   CUresult (CUDA_CALL *streamSynchronize)(CUstream stream);
   CUresult (CUDA_CALL *streamWaitEvent)(CUstream stream, CUevent event, unsigned int flags);

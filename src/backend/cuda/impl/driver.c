@@ -111,6 +111,8 @@ cuda__load(void) {
   CUDA_LOAD_REQUIRED2(ctxPopCurrent, "cuCtxPopCurrent_v2", "cuCtxPopCurrent");
   CUDA_LOAD_OPTIONAL(ctxEnablePeerAccess, "cuCtxEnablePeerAccess");
   CUDA_LOAD_REQUIRED(streamCreate, "cuStreamCreate");
+  CUDA_LOAD_OPTIONAL(streamCreateWithPriority, "cuStreamCreateWithPriority");
+  CUDA_LOAD_OPTIONAL(ctxGetStreamPriorityRange, "cuCtxGetStreamPriorityRange");
   CUDA_LOAD_REQUIRED2(streamDestroy, "cuStreamDestroy_v2", "cuStreamDestroy");
   CUDA_LOAD_REQUIRED(streamSynchronize, "cuStreamSynchronize");
   CUDA_LOAD_REQUIRED(streamWaitEvent, "cuStreamWaitEvent");

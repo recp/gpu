@@ -1,0 +1,438 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* what a collective does with data on the way: up to 8 sources become one,
+ * which goes to up to 8 targets. any of them may be in another device's
+ * memory. a thread takes four elements. a target may be a source as well:
+ * every source is read before a target is written.
+ *
+ * reduce_ptx.inc is made from this: build the target gpu-cuda-reduce-ptx
+ * after a change */
+
+const SUM: uint = 0u
+const MIN: uint = 1u
+const MAX: uint = 2u
+
+#function_constant(0)
+spec const OP: uint = SUM
+
+/* the 16-bit elements are bfloats */
+#function_constant(1)
+spec const BFLOAT: bool = false
+
+struct Push {
+  count:   uint  /* elements */
+  sources: uint
+  targets: uint
+  scale:   float /* of a sum of floats */
+}
+
+fn join<T>(a: T, b: T) -> T {
+  if OP == MIN {
+    return min(a, b)
+  }
+
+  if OP == MAX {
+    return max(a, b)
+  }
+
+  return a + b
+}
+
+fn wide<T>(v: T) -> float4 {
+  return BFLOAT ? bitcast<float4>(uint4(v) << 16u) : float4(v)
+}
+
+/* to the nearest, ties to even. a NaN stays one: told by its bits, as a
+ * compiler may take v for a number */
+fn bfloat(v: float4) -> ushort4 {
+  let bits = bitcast<uint4>(v)
+  let near = (bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u
+
+  return ushort4((bits & 0x7fffffffu) > uint4(0x7f800000u) ? uint4(0x7fc0u) : near)
+}
+
+/* a case for each count: all of its sources are asked for before the first
+ * is used, as a peer's memory is far. in floats, so a sum of 16-bit elements
+ * is rounded once */
+fn fold_float<T>(s0: &[T], s1: &[T], s2: &[T], s3: &[T], s4: &[T], s5: &[T], s6: &[T], s7: &[T],
+                 push: Push, i: uint) -> float4 {
+  var v: float4
+
+  switch push.sources {
+    case 1: {
+      let a = wide(s0[i])
+
+      v = a
+    }
+    case 2: {
+      let a = wide(s0[i])
+      let b = wide(s1[i])
+
+      v = join(a, b)
+    }
+    case 3: {
+      let a = wide(s0[i])
+      let b = wide(s1[i])
+      let c = wide(s2[i])
+
+      v = join(join(a, b), c)
+    }
+    case 4: {
+      let a = wide(s0[i])
+      let b = wide(s1[i])
+      let c = wide(s2[i])
+      let d = wide(s3[i])
+
+      v = join(join(a, b), join(c, d))
+    }
+    case 5: {
+      let a = wide(s0[i])
+      let b = wide(s1[i])
+      let c = wide(s2[i])
+      let d = wide(s3[i])
+      let e = wide(s4[i])
+
+      v = join(join(join(a, b), c), join(d, e))
+    }
+    case 6: {
+      let a = wide(s0[i])
+      let b = wide(s1[i])
+      let c = wide(s2[i])
+      let d = wide(s3[i])
+      let e = wide(s4[i])
+      let f = wide(s5[i])
+
+      v = join(join(join(a, b), c), join(join(d, e), f))
+    }
+    case 7: {
+      let a = wide(s0[i])
+      let b = wide(s1[i])
+      let c = wide(s2[i])
+      let d = wide(s3[i])
+      let e = wide(s4[i])
+      let f = wide(s5[i])
+      let g = wide(s6[i])
+
+      v = join(join(join(a, b), join(c, d)), join(join(e, f), g))
+    }
+    default: {
+      let a = wide(s0[i])
+      let b = wide(s1[i])
+      let c = wide(s2[i])
+      let d = wide(s3[i])
+      let e = wide(s4[i])
+      let f = wide(s5[i])
+      let g = wide(s6[i])
+      let h = wide(s7[i])
+
+      v = join(join(join(a, b), join(c, d)), join(join(e, f), join(g, h)))
+    }
+  }
+
+  return OP == SUM ? v * push.scale : v
+}
+
+fn fold<T>(s0: &[T], s1: &[T], s2: &[T], s3: &[T], s4: &[T], s5: &[T], s6: &[T], s7: &[T],
+           count: uint, i: uint) -> T {
+  var v: T
+
+  switch count {
+    case 1: {
+      let a = s0[i]
+
+      v = a
+    }
+    case 2: {
+      let a = s0[i]
+      let b = s1[i]
+
+      v = join(a, b)
+    }
+    case 3: {
+      let a = s0[i]
+      let b = s1[i]
+      let c = s2[i]
+
+      v = join(join(a, b), c)
+    }
+    case 4: {
+      let a = s0[i]
+      let b = s1[i]
+      let c = s2[i]
+      let d = s3[i]
+
+      v = join(join(a, b), join(c, d))
+    }
+    case 5: {
+      let a = s0[i]
+      let b = s1[i]
+      let c = s2[i]
+      let d = s3[i]
+      let e = s4[i]
+
+      v = join(join(join(a, b), c), join(d, e))
+    }
+    case 6: {
+      let a = s0[i]
+      let b = s1[i]
+      let c = s2[i]
+      let d = s3[i]
+      let e = s4[i]
+      let f = s5[i]
+
+      v = join(join(join(a, b), c), join(join(d, e), f))
+    }
+    case 7: {
+      let a = s0[i]
+      let b = s1[i]
+      let c = s2[i]
+      let d = s3[i]
+      let e = s4[i]
+      let f = s5[i]
+      let g = s6[i]
+
+      v = join(join(join(a, b), join(c, d)), join(join(e, f), g))
+    }
+    default: {
+      let a = s0[i]
+      let b = s1[i]
+      let c = s2[i]
+      let d = s3[i]
+      let e = s4[i]
+      let f = s5[i]
+      let g = s6[i]
+      let h = s7[i]
+
+      v = join(join(join(a, b), join(c, d)), join(join(e, f), join(g, h)))
+    }
+  }
+
+  return v
+}
+
+/* the last elements, fewer than four */
+fn put_rest<T>(target: &mut [T], i: uint, rest: uint, v: T) {
+  target[i].x = v.x
+
+  if rest > 1u {
+    target[i].y = v.y
+  }
+
+  if rest > 2u {
+    target[i].z = v.z
+  }
+}
+
+fn put<T>(t0: &mut [T], t1: &mut [T], t2: &mut [T], t3: &mut [T],
+          t4: &mut [T], t5: &mut [T], t6: &mut [T], t7: &mut [T],
+          push: Push, i: uint, v: T) {
+  let rest = push.count - i * 4u
+
+  if rest >= 4u {
+    t0[i] = v
+
+    if push.targets > 1u {
+      t1[i] = v
+
+      if push.targets > 2u {
+        t2[i] = v
+
+        if push.targets > 3u {
+          t3[i] = v
+
+          if push.targets > 4u {
+            t4[i] = v
+
+            if push.targets > 5u {
+              t5[i] = v
+
+              if push.targets > 6u {
+                t6[i] = v
+
+                if push.targets > 7u {
+                  t7[i] = v
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return
+  }
+
+  put_rest(t0, i, rest, v)
+
+  if push.targets > 1u {
+    put_rest(t1, i, rest, v)
+
+    if push.targets > 2u {
+      put_rest(t2, i, rest, v)
+
+      if push.targets > 3u {
+        put_rest(t3, i, rest, v)
+
+        if push.targets > 4u {
+          put_rest(t4, i, rest, v)
+
+          if push.targets > 5u {
+            put_rest(t5, i, rest, v)
+
+            if push.targets > 6u {
+              put_rest(t6, i, rest, v)
+
+              if push.targets > 7u {
+                put_rest(t7, i, rest, v)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+kern(256) reduce_f32(
+  s0: [float4] #buffer(0),
+  s1: [float4] #buffer(1),
+  s2: [float4] #buffer(2),
+  s3: [float4] #buffer(3),
+  s4: [float4] #buffer(4),
+  s5: [float4] #buffer(5),
+  s6: [float4] #buffer(6),
+  s7: [float4] #buffer(7),
+  inout t0: [float4] #buffer(8),
+  inout t1: [float4] #buffer(9),
+  inout t2: [float4] #buffer(10),
+  inout t3: [float4] #buffer(11),
+  inout t4: [float4] #buffer(12),
+  inout t5: [float4] #buffer(13),
+  inout t6: [float4] #buffer(14),
+  inout t7: [float4] #buffer(15),
+  push: Push #push_constant,
+  i:    uint #global_id
+) {
+  if i * 4u < push.count {
+    put(t0, t1, t2, t3, t4, t5, t6, t7, push, i,
+        fold_float(s0, s1, s2, s3, s4, s5, s6, s7, push, i))
+  }
+}
+
+kern(256) reduce_f16(
+  s0: [half4] #buffer(0),
+  s1: [half4] #buffer(1),
+  s2: [half4] #buffer(2),
+  s3: [half4] #buffer(3),
+  s4: [half4] #buffer(4),
+  s5: [half4] #buffer(5),
+  s6: [half4] #buffer(6),
+  s7: [half4] #buffer(7),
+  inout t0: [half4] #buffer(8),
+  inout t1: [half4] #buffer(9),
+  inout t2: [half4] #buffer(10),
+  inout t3: [half4] #buffer(11),
+  inout t4: [half4] #buffer(12),
+  inout t5: [half4] #buffer(13),
+  inout t6: [half4] #buffer(14),
+  inout t7: [half4] #buffer(15),
+  push: Push #push_constant,
+  i:    uint #global_id
+) {
+  if i * 4u < push.count {
+    put(t0, t1, t2, t3, t4, t5, t6, t7, push, i,
+        half4(fold_float(s0, s1, s2, s3, s4, s5, s6, s7, push, i)))
+  }
+}
+
+kern(256) reduce_bf16(
+  s0: [ushort4] #buffer(0),
+  s1: [ushort4] #buffer(1),
+  s2: [ushort4] #buffer(2),
+  s3: [ushort4] #buffer(3),
+  s4: [ushort4] #buffer(4),
+  s5: [ushort4] #buffer(5),
+  s6: [ushort4] #buffer(6),
+  s7: [ushort4] #buffer(7),
+  inout t0: [ushort4] #buffer(8),
+  inout t1: [ushort4] #buffer(9),
+  inout t2: [ushort4] #buffer(10),
+  inout t3: [ushort4] #buffer(11),
+  inout t4: [ushort4] #buffer(12),
+  inout t5: [ushort4] #buffer(13),
+  inout t6: [ushort4] #buffer(14),
+  inout t7: [ushort4] #buffer(15),
+  push: Push #push_constant,
+  i:    uint #global_id
+) {
+  if i * 4u < push.count {
+    put(t0, t1, t2, t3, t4, t5, t6, t7, push, i,
+        bfloat(fold_float(s0, s1, s2, s3, s4, s5, s6, s7, push, i)))
+  }
+}
+
+kern(256) reduce_i32(
+  s0: [int4] #buffer(0),
+  s1: [int4] #buffer(1),
+  s2: [int4] #buffer(2),
+  s3: [int4] #buffer(3),
+  s4: [int4] #buffer(4),
+  s5: [int4] #buffer(5),
+  s6: [int4] #buffer(6),
+  s7: [int4] #buffer(7),
+  inout t0: [int4] #buffer(8),
+  inout t1: [int4] #buffer(9),
+  inout t2: [int4] #buffer(10),
+  inout t3: [int4] #buffer(11),
+  inout t4: [int4] #buffer(12),
+  inout t5: [int4] #buffer(13),
+  inout t6: [int4] #buffer(14),
+  inout t7: [int4] #buffer(15),
+  push: Push #push_constant,
+  i:    uint #global_id
+) {
+  if i * 4u < push.count {
+    put(t0, t1, t2, t3, t4, t5, t6, t7, push, i,
+        fold(s0, s1, s2, s3, s4, s5, s6, s7, push.sources, i))
+  }
+}
+
+kern(256) reduce_u32(
+  s0: [uint4] #buffer(0),
+  s1: [uint4] #buffer(1),
+  s2: [uint4] #buffer(2),
+  s3: [uint4] #buffer(3),
+  s4: [uint4] #buffer(4),
+  s5: [uint4] #buffer(5),
+  s6: [uint4] #buffer(6),
+  s7: [uint4] #buffer(7),
+  inout t0: [uint4] #buffer(8),
+  inout t1: [uint4] #buffer(9),
+  inout t2: [uint4] #buffer(10),
+  inout t3: [uint4] #buffer(11),
+  inout t4: [uint4] #buffer(12),
+  inout t5: [uint4] #buffer(13),
+  inout t6: [uint4] #buffer(14),
+  inout t7: [uint4] #buffer(15),
+  push: Push #push_constant,
+  i:    uint #global_id
+) {
+  if i * 4u < push.count {
+    put(t0, t1, t2, t3, t4, t5, t6, t7, push, i,
+        fold(s0, s1, s2, s3, s4, s5, s6, s7, push.sources, i))
+  }
+}

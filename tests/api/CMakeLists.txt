@@ -1,3 +1,15 @@
+# the plans of collectives need no device
+add_executable(gpu-collective-plan-test collective_plan.c)
+target_include_directories(gpu-collective-plan-test PRIVATE "${PROJECT_SOURCE_DIR}/include")
+target_compile_definitions(gpu-collective-plan-test PRIVATE GPU_STATIC)
+set_target_properties(gpu-collective-plan-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(NOT MSVC)
+  target_compile_options(gpu-collective-plan-test PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME api-collective-plan COMMAND gpu-collective-plan-test)
+set_tests_properties(api-collective-plan PROPERTIES LABELS "collective" TIMEOUT 60)
+
 if(GPU_BUILD_VULKAN AND UNIX AND NOT EMSCRIPTEN AND NOT BUILD_SHARED_LIBS)
   gpu_add_usl_fixtures(GPU_VULKAN_F16_FIXTURES webgpu api-vulkan-f16
     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_io16.usl"
@@ -1642,6 +1654,45 @@ foreach(backend IN LISTS gpu_fixed_arrays_runs)
 endforeach()
 
 # push constant structs of 1, 2 and 6 bytes in compute, render and tile work
+
+# the kernels are CUDA's, whose devices tests can't count on: their source on
+# a device that is here
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  # a library for each type: they have the same buffers of other elements
+  set(reduceSource "${PROJECT_SOURCE_DIR}/src/backend/cuda/impl/kernels/reduce.usl")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${reduceSource}")
+  file(READ "${reduceSource}" reduceText)
+  string(FIND "${reduceText}" "kern(256) " first)
+  string(SUBSTRING "${reduceText}" 0 ${first} reduceCommon)
+  set(reduceSources)
+
+  foreach(type f32 f16 bf16 i32 u32)
+    string(FIND "${reduceText}" "kern(256) reduce_${type}(" first)
+    if(first LESS 0)
+      message(FATAL_ERROR "reduce.usl has no reduce_${type}")
+    endif()
+    string(SUBSTRING "${reduceText}" ${first} -1 reduceEntry)
+    string(FIND "${reduceEntry}" "\n}\n" last)
+    math(EXPR last "${last} + 3")
+    string(SUBSTRING "${reduceEntry}" 0 ${last} reduceEntry)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/reduce/reduce_${type}.usl" "${reduceCommon}${reduceEntry}")
+    list(APPEND reduceSources "${CMAKE_CURRENT_BINARY_DIR}/reduce/reduce_${type}.usl")
+  endforeach()
+
+  gpu_add_usl_fixtures(GPU_COLLECTIVE_REDUCE_FIXTURE metal api-collective-reduce ${reduceSources})
+  add_executable(gpu-collective-reduce-test collective_reduce.c runner.c ${GPU_COLLECTIVE_REDUCE_FIXTURE})
+  set_target_properties(gpu-collective-reduce-test PROPERTIES
+    C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+  target_compile_options(gpu-collective-reduce-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+  target_link_libraries(gpu-collective-reduce-test PRIVATE gpu)
+
+  foreach(mode classic metal4)
+    add_test(NAME collective-reduce-${mode} COMMAND gpu-collective-reduce-test ${GPU_COLLECTIVE_REDUCE_FIXTURE})
+    set_tests_properties(collective-reduce-${mode} PROPERTIES
+      ENVIRONMENT "GPU_METAL_MODE=${mode};MTL_DEBUG_LAYER=1"
+      SKIP_RETURN_CODE 77 LABELS "collective;metal" TIMEOUT 60 RUN_SERIAL TRUE)
+  endforeach()
+endif()
 
 set(GPU_USL_FIXTURE_TARGET_CAPS imageblock,tile_shader)
 gpu_add_usl_fixtures(GPU_PUSH_SIZES_FIXTURES metal api-push-sizes

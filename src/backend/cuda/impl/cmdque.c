@@ -298,6 +298,73 @@ cuda__signalSemaphores(GPUQueueCuda                  *queue,
                          : CUDA_SUCCESS;
 }
 
+GPUResult
+cuda_queueCheck(GPUQueueCuda *queue, const GPUCollectiveRankSubmitEXT *submit) {
+  return submit ? cuda__checkSemaphores(queue,
+                                        submit->pWaits,
+                                        submit->waitCount,
+                                        submit->pSignals,
+                                        submit->signalCount) : GPU_OK;
+}
+
+CUresult
+cuda_queueStart(GPUQueueCuda *queue, const GPUCollectiveRankSubmitEXT *submit, CUevent started) {
+  CUresult result;
+
+  cuda_queueLock(queue);
+
+  if ((result = queue->driver->ctxPushCurrent(queue->context)) == CUDA_SUCCESS) {
+    if (submit && submit->waitCount > 0u)
+      result = cuda__waitSemaphores(queue, submit->pWaits, submit->waitCount);
+
+    if (result == CUDA_SUCCESS)
+      result = queue->driver->eventRecord(started, queue->stream);
+
+    cuda_pop(queue->driver);
+  }
+
+  cuda_queueUnlock(queue);
+
+  return result;
+}
+
+CUresult
+cuda_queueFinish(GPUQueueCuda                     *queue,
+                 const GPUCollectiveRankSubmitEXT *submit,
+                 GPUCommandCuda                   *command,
+                 const CUevent                    *marks,
+                 const uint32_t                   *waits,
+                 uint32_t                          waitCount) {
+  CUresult result;
+  uint32_t i;
+
+  cuda_queueLock(queue);
+
+  if ((result = queue->driver->ctxPushCurrent(queue->context)) == CUDA_SUCCESS) {
+    for (i = 0u; i < waitCount && result == CUDA_SUCCESS; i++) {
+      result = queue->driver->streamWaitEvent(queue->stream, marks[waits[i]], 0u);
+    }
+
+    if (result == CUDA_SUCCESS && submit && submit->signalCount > 0u)
+      result = cuda__signalSemaphores(queue, submit->pSignals, submit->signalCount);
+
+    if (result == CUDA_SUCCESS)
+      result = queue->driver->eventRecord(command->completion, queue->stream);
+
+    cuda_pop(queue->driver);
+  }
+
+  if (result == CUDA_SUCCESS) {
+    cuda__submitted(queue, command);
+    cuda__queuePending(queue, command);
+    cuda_queueSignal(queue);
+  }
+
+  cuda_queueUnlock(queue);
+
+  return result;
+}
+
 static GPUQueue*
 cuda_getQueue(GPUDevice *__restrict device,
               GPUQueueFlagBits      bits,

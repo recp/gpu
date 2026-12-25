@@ -71,6 +71,7 @@ typedef struct CUstream_st {
   FakeStreamOp *last; /* of the batch */
   uint32_t     *clock;
   uint32_t      index;
+  int           priority;
 } FakeStream;
 
 typedef struct CUevent_st {
@@ -779,6 +780,7 @@ fakeGive(FakeStream *stream, FakeOpKind kind, FakeStreamOp *after) {
   log->kind      = kind;
   log->device    = stream->context->device;
   log->stream    = stream->index;
+  log->priority  = stream->priority;
   log->srcDevice = FAKE_HOST;
   log->dstDevice = FAKE_HOST;
 
@@ -997,7 +999,19 @@ cuCtxEnablePeerAccess(CUcontext peer, unsigned int flags) {
 
 FAKE_API
 CUresult
-cuStreamCreate(CUstream *stream, unsigned int flags) {
+cuCtxGetStreamPriorityRange(int *least, int *greatest) {
+  if (!fakeCurrent())
+    return CUDA_ERROR_INVALID_VALUE;
+
+  *least    = 0;
+  *greatest = FAKE_FIRST_PRIORITY;
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuStreamCreateWithPriority(CUstream *stream, unsigned int flags, int priority) {
   FakeStream *native;
   uint32_t    index;
 
@@ -1021,11 +1035,18 @@ cuStreamCreate(CUstream *stream, unsigned int flags) {
   fake.slowCalls++;
   pthread_mutex_unlock(&fake.lock);
 
-  native->context = fakeCurrent();
-  native->index   = index;
-  *stream         = native;
+  native->context  = fakeCurrent();
+  native->index    = index;
+  native->priority = priority;
+  *stream          = native;
 
   return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuStreamCreate(CUstream *stream, unsigned int flags) {
+  return cuStreamCreateWithPriority(stream, flags, 0);
 }
 
 FAKE_API

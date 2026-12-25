@@ -18,11 +18,13 @@
 #define gpu_cuda_group_h
 
 #include "common.h"
+#include "../../api/collective_internal.h"
 #include "../../api/device_group_internal.h"
 
 enum {
-  CUDA_STAGE_SLOT_COUNT = 4u,
-  CUDA_STAGE_SLOT_BYTES = 4u << 20
+  CUDA_STAGE_SLOT_COUNT    = 4u,
+  CUDA_STAGE_SLOT_BYTES    = 4u << 20,
+  CUDA_REDUCE_KERNEL_COUNT = 10u
 };
 
 #if defined(_WIN32) || defined(WIN32)
@@ -61,12 +63,21 @@ typedef struct GPUCudaPeer {
   GPUCudaStage         stage; /* from the first device's memory to the second's */
 } GPUCudaPeer;
 
+/* what collectives have on a device, made when the first one needs it */
+typedef struct GPUCudaGroupDevice {
+  GPUCudaLane    lanes[GPU_COLLECTIVE_LANES];
+  GPUCudaModule *modules[CUDA_REDUCE_KERNEL_COUNT];
+  CUfunction     functions[CUDA_REDUCE_KERNEL_COUNT];
+} GPUCudaGroupDevice;
+
 struct GPUDeviceGroupCuda {
-  GPUCUDA           *driver;
-  GPUDeviceGroupEXT *group;
-  GPUCudaLock        lock; /* the making of stages */
-  uint32_t           deviceCount;
-  GPUCudaPeer        peers[]; /* [device * deviceCount + peer] */
+  GPUCUDA            *driver;
+  GPUDeviceGroupEXT  *group;
+  GPUCudaGroupDevice *devices;
+  GPUCudaLock         lock;     /* the making of stages, lanes and kernels */
+  GPUCudaLock         laneLock; /* what is given to the lanes: a collective at a time */
+  uint32_t            deviceCount;
+  GPUCudaPeer         peers[]; /* [device * deviceCount + peer] */
 };
 
 typedef struct GPUCudaPeerLink {
@@ -140,6 +151,42 @@ cuda_copy(GPUCUDA           *driver,
           CUdeviceptr        dst,
           CUdeviceptr        src,
           uint64_t           size);
+/* through stage, as soon as what stage->outStream was given is done; stream
+ * comes after it. one copy leaves the source while the last one still arrives */
+CUresult
+cuda_stageCopy(GPUCUDA      *driver,
+               CUstream      stream,
+               GPUCudaStage *stage,
+               CUdeviceptr   dst,
+               CUdeviceptr   src,
+               uint64_t      size);
+
+GPUResult
+cuda_createCollective(GPUCollectiveEXT *collective);
+void
+cuda_destroyCollective(GPUCollectiveEXT *collective);
+GPUResult
+cuda_submitCollective(GPUCollectiveEXT *collective, const GPUCollectiveRankSubmitEXT *submits);
+/* the group's lanes and kernels, once no collective uses them */
+void
+cuda_destroyCollectiveObjects(GPUDeviceGroupCuda *group);
+
+/* a rank's part of work that spans the group, on its queue: whether its waits
+ * and signals can be given, */
+GPUResult
+cuda_queueCheck(GPUQueueCuda *queue, const GPUCollectiveRankSubmitEXT *submit);
+/* its waits, and an event for what the lanes do after them, */
+CUresult
+cuda_queueStart(GPUQueueCuda *queue, const GPUCollectiveRankSubmitEXT *submit, CUevent started);
+/* and the end: after the marks the lanes left, its signals and the command's
+ * completion. marks[waits[i]], waitCount of them */
+CUresult
+cuda_queueFinish(GPUQueueCuda                     *queue,
+                 const GPUCollectiveRankSubmitEXT *submit,
+                 GPUCommandCuda                   *command,
+                 const CUevent                    *marks,
+                 const uint32_t                   *waits,
+                 uint32_t                          waitCount);
 
 /* a timeline over count devices, with a reference for each */
 GPUCudaTimeline*

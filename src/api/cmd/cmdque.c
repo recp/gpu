@@ -574,16 +574,63 @@ GPUQueueSubmit(GPUQueue                 *__restrict cmdq,
   return result;
 }
 
+GPU_HIDE
+bool
+commandQueueSemaphoresValid(const GPUQueue                *queue,
+                            const GPUQueueSemaphoreWait   *waits,
+                            uint32_t                       waitCount,
+                            const GPUQueueSemaphoreSignal *signals,
+                            uint32_t                       signalCount) {
+  const GPUSemaphore  *semaphore;
+  GPUPipelineStageMask validStages;
+  uint32_t             i;
+
+  if ((waitCount > 0u && !waits) || (signalCount > 0u && !signals))
+    return false;
+
+  validStages = GPU_STAGE_TOP | GPU_STAGE_VERTEX | GPU_STAGE_FRAGMENT |
+                GPU_STAGE_COMPUTE | GPU_STAGE_TRANSFER | GPU_STAGE_BOTTOM;
+
+  if (GPUIsFeatureEnabled(queue->_device, GPU_FEATURE_ML_MODEL_EXT)) {
+    validStages |= GPU_STAGE_ML_EXT;
+  }
+
+  for (i = 0; i < waitCount; i++) {
+    semaphore = waits[i].semaphore;
+
+    if (!semaphore || semaphore->_device != queue->_device
+        || waits[i].waitStages == 0u
+        || (waits[i].waitStages & ~validStages) != 0u) {
+      return false;
+    }
+  }
+
+  for (i = 0; i < signalCount; i++) {
+    semaphore = signals[i].semaphore;
+
+    if (!semaphore || semaphore->_device != queue->_device) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+GPU_HIDE
+GPUResult
+commandQueuePrepare(GPUCommandBuffer *cmdb, GPUFence *fence) {
+  GPUApi *api;
+
+  return prepareQueueSubmit(cmdb->_queue, 1u, &cmdb, fence, &api);
+}
+
 GPU_EXPORT
 GPUResult
 GPUQueueSubmitEx(GPUQueue                   *__restrict cmdq,
                  const GPUQueueSubmitExInfo *__restrict info) {
-  GPUQueueSubmitInfo   baseInfo;
-  GPUSemaphore        *semaphore;
-  GPUApi              *api;
-  GPUPipelineStageMask validStages;
-  GPUResult            result;
-  uint32_t             i;
+  GPUQueueSubmitInfo baseInfo;
+  GPUApi            *api;
+  GPUResult          result;
 
   if (!cmdq || !info) {
     return GPU_ERROR_INVALID_ARGUMENT;
@@ -625,30 +672,8 @@ GPUQueueSubmitEx(GPUQueue                   *__restrict cmdq,
     return GPU_ERROR_UNSUPPORTED;
   }
 
-  validStages = GPU_STAGE_TOP | GPU_STAGE_VERTEX | GPU_STAGE_FRAGMENT |
-                GPU_STAGE_COMPUTE | GPU_STAGE_TRANSFER | GPU_STAGE_BOTTOM;
-
-  if (GPUIsFeatureEnabled(cmdq->_device, GPU_FEATURE_ML_MODEL_EXT)) {
-    validStages |= GPU_STAGE_ML_EXT;
-  }
-
-  for (i = 0; i < info->waitCount; i++) {
-    semaphore = info->pWaits[i].semaphore;
-
-    if (!semaphore || semaphore->_device != cmdq->_device
-        || info->pWaits[i].waitStages == 0u
-        || (info->pWaits[i].waitStages & ~validStages) != 0u) {
-      return GPU_ERROR_INVALID_ARGUMENT;
-    }
-  }
-
-  for (i = 0; i < info->signalCount; i++) {
-    semaphore = info->pSignals[i].semaphore;
-
-    if (!semaphore || semaphore->_device != cmdq->_device) {
-      return GPU_ERROR_INVALID_ARGUMENT;
-    }
-  }
+  if (!commandQueueSemaphoresValid(cmdq, info->pWaits, info->waitCount, info->pSignals, info->signalCount))
+    return GPU_ERROR_INVALID_ARGUMENT;
 
   if (!(api = commandQueueApi(cmdq)) || !api->cmdque.submitEx) {
     return GPU_ERROR_UNSUPPORTED;

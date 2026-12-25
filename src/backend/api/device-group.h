@@ -44,6 +44,17 @@ typedef struct GPUDeviceGroupApi {
   (*createSemaphores)(GPUDeviceGroupEXT            *group,
                       const GPUSemaphoreCreateInfo *info,
                       GPUSemaphore *const          *semaphores);
+
+  /* the plan, the ranks and their scratch are there. NULL: no collectives */
+  GPUResult (*createCollective)(GPUCollectiveEXT *collective);
+
+  void (*destroyCollective)(GPUCollectiveEXT *collective);
+
+  /* each rank's command is there for its completion, prepared and still empty.
+   * it is finished or discarded here, also when this fails. submits: one for
+   * each rank, or NULL */
+  GPUResult
+  (*submitCollective)(GPUCollectiveEXT *collective, const GPUCollectiveRankSubmitEXT *submits);
 } GPUDeviceGroupApi;
 
 #endif /* gpu_gpudef_device_group_h */

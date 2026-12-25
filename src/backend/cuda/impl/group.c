@@ -203,11 +203,13 @@ cuda__peerProperties(GPUDeviceGroupCuda *group, uint32_t first, uint32_t second,
 static GPUResult
 cuda_createDeviceGroup(GPUDeviceGroupEXT *group) {
   GPUDeviceGroupCuda *native;
+  GPUCudaGroupDevice *devices;
   GPUCudaPeerLink    *links;
   CUuuid             *uuids;
   uint32_t            count;
   uint32_t            i;
   uint32_t            j;
+  bool                locked;
 
   count = group->deviceCount;
 
@@ -217,19 +219,27 @@ cuda_createDeviceGroup(GPUDeviceGroupEXT *group) {
       return GPU_ERROR_UNSUPPORTED;
   }
 
-  native = calloc(1, sizeof(*native) + (size_t)count * count * sizeof(native->peers[0]));
-  links  = calloc((size_t)count * count, sizeof(*links));
-  uuids  = calloc(count, sizeof(*uuids));
+  native  = calloc(1, sizeof(*native) + (size_t)count * count * sizeof(native->peers[0]));
+  devices = calloc(count, sizeof(*devices));
+  links   = calloc((size_t)count * count, sizeof(*links));
+  uuids   = calloc(count, sizeof(*uuids));
 
-  if (!native || !links || !uuids || !cuda_lockInit(&native->lock)) {
+  locked  = native && cuda_lockInit(&native->lock);
+
+  if (!locked || !devices || !links || !uuids || !cuda_lockInit(&native->laneLock)) {
+    if (locked)
+      cuda_lockDestroy(&native->lock);
+
     free(uuids);
     free(links);
+    free(devices);
     free(native);
     return GPU_ERROR_OUT_OF_MEMORY;
   }
 
   native->driver      = cuda_device(group->devices[0])->driver;
   native->group       = group;
+  native->devices     = devices;
   native->deviceCount = count;
   group->_priv        = native;
 
@@ -257,12 +267,15 @@ cuda_destroyDeviceGroup(GPUDeviceGroupEXT *group) {
   uint32_t            i;
 
   native = cuda_group(group);
+  cuda_destroyCollectiveObjects(native);
 
   for (i = 0u; i < native->deviceCount * native->deviceCount; i++) {
     cuda__destroyStage(&native->peers[i].stage);
   }
 
+  cuda_lockDestroy(&native->laneLock);
   cuda_lockDestroy(&native->lock);
+  free(native->devices);
   free(native);
 }
 
@@ -372,4 +385,7 @@ cuda_initDeviceGroup(GPUDeviceGroupApi *api) {
   api->getPeerProperties = cuda_getPeerProperties;
   api->createPeerBuffer  = cuda_createPeerBuffer;
   api->createSemaphores  = cuda_createGroupSemaphores;
+  api->createCollective  = cuda_createCollective;
+  api->destroyCollective = cuda_destroyCollective;
+  api->submitCollective  = cuda_submitCollective;
 }

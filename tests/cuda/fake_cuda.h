@@ -34,7 +34,9 @@ enum {
   FAKE_MAX_DEVICES  = 16,
   FAKE_MAX_PARAMS   = 32,
   FAKE_MAX_ACCESSES = 20,
-  FAKE_HOST         = -1 /* pinned host memory, as a device */
+  FAKE_HOST         = -1, /* pinned host memory, as a device */
+  /* a stream's that starts before all others; it is noted, and changes no time */
+  FAKE_FIRST_PRIORITY = -5
 };
 
 typedef struct FakeTopology {
@@ -90,6 +92,7 @@ typedef enum FakeOpKind {
 typedef struct FakeOp {
   FakeOpKind  kind;
   int         device; /* the stream's */
+  int         priority;
   uint32_t    stream;
   int         srcDevice; /* a copy's */
   int         dstDevice;
