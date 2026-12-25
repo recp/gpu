@@ -409,6 +409,25 @@ submit(TileTest *test, GPUCommandBuffer *command) {
   return GPUQueueSubmit(test->group.devices[0].queues[0], &info) == GPU_OK;
 }
 
+/* the same work beside other queues': its launches are given one by one */
+static bool
+submitGroup(TileTest *test, GPUCommandBuffer *command) {
+  GPUDeviceGroupSubmitInfoEXT info = {0};
+  GPUQueueSubmitExInfo        part = {0};
+
+  part.chain.sType        = GPU_STRUCTURE_TYPE_QUEUE_SUBMIT_EX_INFO;
+  part.chain.structSize   = sizeof(part);
+  part.ppCommandBuffers   = &command;
+  part.commandBufferCount = 1u;
+  info.chain.sType        = GPU_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO_EXT;
+  info.chain.structSize   = sizeof(info);
+  info.ppQueues           = test->group.devices[0].queues;
+  info.pSubmits           = &part;
+  info.queueCount         = 1u;
+
+  return GPUSubmitDeviceGroupEXT(test->group.group, &info) == GPU_OK;
+}
+
 /* one launch, and the maps it must have had */
 static bool
 launch(TileTest *test, GPUBindGroup *bindings, uint32_t made) {
@@ -585,7 +604,7 @@ checkWriter(const char *artifact, Writer writer) {
   return closeTile(&test);
 }
 
-/* every grid on a device, in one pass. outObjects: with the pipeline there */
+/* every grid on a device, in one pass, by each of the two submits. outObjects: with the pipeline there */
 static bool
 runGrids(const char *artifact, const char *entry, const ClusterCase *info, Objects *outObjects) {
   FakeTopology      topology;
@@ -595,6 +614,7 @@ runGrids(const char *artifact, const char *entry, const ClusterCase *info, Objec
   uint32_t          clustered;
   uint32_t          runs;
   uint32_t          slow;
+  uint32_t          i;
 
   CHECK((info->setting ? setenv("GPU_CUDA_CLUSTER", info->setting, 1) : unsetenv("GPU_CUDA_CLUSTER")) == 0);
   fakeTopologySwitch(&topology, 1u, 0u);
@@ -607,22 +627,26 @@ runGrids(const char *artifact, const char *entry, const ClusterCase *info, Objec
   CHECK(openKernel(&test, &topology, artifact, entry));
   outObjects->made = fakeCudaSlowCalls() - slow;
   outObjects->kept = fakeCudaLive();
-  shape            = gKind == KIND_PACKED ? kPacked : kShape;
-  CHECK(writeShape(&test, &shape));
-  CHECK(record(&test, test.bindings, GRIDS, false, &command));
 
-  /* both kernels' numbers are those of the submit */
-  shape.k        = 16u;
-  shape.aStride += 32u;
-  shape.aOffset  = 32u;
-  CHECK(writeShape(&test, &shape));
-  slow = fakeCudaSlowCalls();
-  CHECK(submit(&test, command));
-  CHECK(fakeCudaSlowCalls() == slow);
-  CHECK(groupTestWait(&test.group));
-  CHECK(gRuns == runs + GRIDS);
-  CHECK(gWrong == 0u);
-  CHECK(gClustered - clustered == (gCluster > 0u ? GRIDS / gCluster : 0u));
+  for (i = 1u; i <= 2u; i++) {
+    shape = gKind == KIND_PACKED ? kPacked : kShape;
+    CHECK(writeShape(&test, &shape));
+    CHECK(record(&test, test.bindings, GRIDS, false, &command));
+
+    /* both kernels' numbers are those of the submit */
+    shape.k        = 16u;
+    shape.aStride += 32u;
+    shape.aOffset  = 32u;
+    CHECK(writeShape(&test, &shape));
+    slow = fakeCudaSlowCalls();
+    CHECK(i == 1u ? submit(&test, command) : submitGroup(&test, command));
+    CHECK(fakeCudaSlowCalls() == slow);
+    CHECK(groupTestWait(&test.group));
+    CHECK(gRuns == runs + GRIDS * i);
+    CHECK(gWrong == 0u);
+    CHECK(gClustered - clustered == (gCluster > 0u ? GRIDS / gCluster : 0u) * i);
+  }
+
   CHECK(closeTile(&test));
   gCluster = 0u;
   CHECK(unsetenv("GPU_CUDA_CLUSTER") == 0);
