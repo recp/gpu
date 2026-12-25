@@ -1394,7 +1394,28 @@ if(GPU_BUILD_TESTS AND GPU_BUILD_GRAPHICS_API_TESTS)
       C_EXTENSIONS NO
     )
 
+    gpu_add_usl_fixtures(GPU_VULKAN_SUBGROUP_HALVES_US vulkan vulkan-subgroup-halves
+      "${PROJECT_SOURCE_DIR}/tests/vulkan/subgroup_halves.usl"
+    )
+    add_executable(gpu-vulkan-subgroup-halves-test
+      ${PROJECT_SOURCE_DIR}/tests/vulkan/subgroup_halves.c
+      ${PROJECT_SOURCE_DIR}/tests/api/runner.c
+      "${GPU_VULKAN_SUBGROUP_HALVES_US}"
+    )
+    target_link_libraries(gpu-vulkan-subgroup-halves-test PRIVATE gpu Vulkan::Vulkan)
+    set_target_properties(gpu-vulkan-subgroup-halves-test PROPERTIES
+      C_STANDARD 11
+      C_STANDARD_REQUIRED YES
+      C_EXTENSIONS NO
+    )
+    gpu_enable_c11_atomics(gpu-vulkan-subgroup-halves-test)
+
     if(NOT MSVC)
+      target_compile_options(gpu-vulkan-subgroup-halves-test PRIVATE
+        -Wall
+        -Wextra
+        -Werror
+      )
       target_compile_options(gpu-vulkan-queue-test PRIVATE
         -Wall
         -Wextra
@@ -1439,6 +1460,20 @@ if(GPU_BUILD_TESTS AND GPU_BUILD_GRAPHICS_API_TESTS)
     )
     set_tests_properties(vulkan-indirect-copy PROPERTIES
       SKIP_RETURN_CODE 77
+    )
+
+    # with the device's group operations on halves, and where it has none
+    add_test(NAME vulkan-subgroup-halves
+      COMMAND gpu-vulkan-subgroup-halves-test "${GPU_VULKAN_SUBGROUP_HALVES_US}"
+    )
+    add_test(NAME vulkan-subgroup-halves-words
+      COMMAND gpu-vulkan-subgroup-halves-test "${GPU_VULKAN_SUBGROUP_HALVES_US}"
+    )
+    set_tests_properties(vulkan-subgroup-halves vulkan-subgroup-halves-words PROPERTIES
+      SKIP_RETURN_CODE 77
+    )
+    set_property(TEST vulkan-subgroup-halves-words APPEND PROPERTY ENVIRONMENT
+      "GPU_VULKAN_SUBGROUP_EXTENDED_TYPES=0"
     )
   endif()
 
@@ -1623,6 +1658,8 @@ if((GPU_BUILD_TESTS OR GPU_BUILD_BENCHMARKS) AND
             vulkan-shader
             vulkan-mesh
             vulkan-indirect-copy
+            vulkan-subgroup-halves
+            vulkan-subgroup-halves-words
             vulkan-compute-buffer
             vulkan-triangle
             vulkan-textured-quad

@@ -1,0 +1,12 @@
+/* the lane's number where its subgroup's sums and shuffles of halves are those of the same floats */
+kern(64, 1, 1) subgroup_halves_cs(
+    agreed: &mut [uint] #buffer(0) #group(0),
+    gid: uint #global_id) {
+  let one   = half(gid & 7u) + 0.5h
+  let four  = half4(half(gid & 3u), one, 2.0h, -one)
+  let lane  = gid & 1u
+  let sums  = float(simd_sum(one)) == simd_sum(float(one)) && all(float4(simd_sum(four)) == simd_sum(float4(four)))
+  let moves = float(simd_shuffle(one, lane)) == simd_shuffle(float(one), lane)
+              && all(float4(simd_shuffle(four, lane)) == simd_shuffle(float4(four), lane))
+  agreed[gid as usize] = sums && moves ? gid : 0xffffffffu
+}
