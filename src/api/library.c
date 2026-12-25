@@ -237,6 +237,11 @@ static const char *const gpu_spirvRteAtoms[] = {
  * accepted (32 until USL raised it) */
 #define GPU_USL_TARGET_ATOMS 64u
 
+/* in a PTX payload: the start of the names of the tables with an entry's tensor maps, and what an entry has whose
+ * groups run in clusters */
+#define USL_TENSOR_MAPS_PREFIX "tensor_maps_"
+#define USL_CLUSTER_DIRECTIVE  ".reqnctapercluster"
+
 /* by GPU_USL_NARROW_* bit */
 static const char *const gpu_spirvNarrowAtoms[] = {
   "spv_uniform_and_storage_buffer16_bit_access", "spv_storage_push_constant16",
@@ -392,11 +397,13 @@ setShaderUSLSource(GPUShaderLibrary        *library,
   return 1;
 }
 
+/* special: a target in place of the library's, or NULL */
 static GPUResult
 compileShaderLibraryEntries(const GPUShaderLibrary     *library,
                             const char *const          *entryPoints,
                             uint32_t                    entryPointCount,
                             const GPUPipelineConstants *constants,
+                            const USLTargetSpec        *special,
                             GPUShaderSourceBlob        *outSource) {
   USCompileOutput           output = {0};
   USCompileInput            input  = {0};
@@ -419,7 +426,7 @@ compileShaderLibraryEntries(const GPUShaderLibrary     *library,
     return GPU_ERROR_UNSUPPORTED;
   }
 
-  target = source->target;
+  target = special ? *special : source->target;
 
   if (target.backend == USL_BACKEND_DXIL
       && target.profile > USL_TARGET_PROFILE_HLSL_SM_6_8) {
@@ -4078,11 +4085,30 @@ uslTileGroups(GPUDevice  *device,
   return GPU_OK;
 }
 
-/* a target's atoms with one imageblock atom: the given one in place of any */
+/* whether a payload's text has the word; the text needn't end in a zero */
+static bool
+uslTextHas(const char *text, size_t size, const char *word) {
+  const char *end;
+  size_t      length;
+
+  length = strlen(word);
+
+  for (end = text + size; (size_t)(end - text) >= length; text++) {
+    if (!(text = memchr(text, word[0], (size_t)(end - text) - length + 1u)))
+      return false;
+
+    if (memcmp(text, word, length) == 0)
+      return true;
+  }
+
+  return false;
+}
+
+/* a target's atoms and the given one, which takes the place of an imageblock's */
 static GPUResult
-uslTileTarget(USLTargetSpec         *target,
-              USLCapabilityAtomDesc  atoms[GPU_USL_TARGET_ATOMS],
-              const char            *atom) {
+uslTargetWithAtom(USLTargetSpec         *target,
+                  USLCapabilityAtomDesc  atoms[GPU_USL_TARGET_ATOMS],
+                  const char            *atom) {
   const USLCapabilityAtomDesc *source;
   uint32_t                     count, i;
 
@@ -4287,7 +4313,7 @@ createShaderLibraryFromUSLImpl(GPUDevice               *device,
     target         = tile->source->target;
     compileOptions = tile->source->options;
 
-    if ((rc = uslTileTarget(&target, targetAtoms, tile->atom)) != GPU_OK)
+    if ((rc = uslTargetWithAtom(&target, targetAtoms, tile->atom)) != GPU_OK)
       return rc;
 
     goto compile;
@@ -4311,7 +4337,7 @@ createShaderLibraryFromUSLImpl(GPUDevice               *device,
     if (tileGroup != UINT32_MAX) {
       snprintf(tileAtom, sizeof(tileAtom), USL_IMAGEBLOCK_ATOM_PREFIX "16x16s1g%u", (unsigned)tileGroup);
 
-      if ((rc = uslTileTarget(&target, targetAtoms, tileAtom)) != GPU_OK)
+      if ((rc = uslTargetWithAtom(&target, targetAtoms, tileAtom)) != GPU_OK)
         return rc;
     }
   }
@@ -4669,6 +4695,9 @@ entries:
                 || target.backend == USL_BACKEND_DXIL
                 /* texel reads: kept for the plain variant a layout without views asks for */
                 || (texelReads && shaderLibraryTexelReads(*outLibrary))
+                /* tensor maps: for the same kernels in clusters */
+                || (device->uslCluster > 0u
+                    && uslTextHas(compileOutput.backend_data, compileOutput.backend_size, USL_TENSOR_MAPS_PREFIX))
                 /* tile kernels: for their other tiles */
                 || tileGroup != UINT32_MAX)
                && !setShaderUSLSource(*outLibrary,
@@ -4709,7 +4738,42 @@ compileShaderLibraryEntry(const GPUShaderLibrary     *library,
                                      &entryPoint,
                                      1u,
                                      constants,
+                                     NULL,
                                      outSource);
+}
+
+GPU_HIDE
+GPUResult
+compileShaderLibraryClusters(const GPUShaderLibrary     *library,
+                             const char                 *entryPoint,
+                             const GPUPipelineConstants *constants,
+                             GPUShaderSourceBlob        *outSource) {
+  USLCapabilityAtomDesc  atoms[GPU_USL_TARGET_ATOMS];
+  USLTargetSpec          target;
+  const ShaderUSLSource *source;
+  GPUResult              result;
+  char                   atom[USL_CAPABILITY_ATOM_TEXT_MAX];
+
+  if (!library || !entryPoint || !outSource)
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  memset(outSource, 0, sizeof(*outSource));
+
+  if (!(source = library->_uslSource) || source->target.backend != USL_BACKEND_PTX || !library->_device->uslCluster)
+    return GPU_ERROR_UNSUPPORTED;
+
+  target = source->target;
+  snprintf(atom, sizeof(atom), "cluster_%u", (unsigned)library->_device->uslCluster);
+
+  if ((result = uslTargetWithAtom(&target, atoms, atom)) != GPU_OK
+      || (result = compileShaderLibraryEntries(library, &entryPoint, 1u, constants, &target, outSource)) != GPU_OK)
+    return result;
+
+  /* tiles that all differ along x compile as they do without clusters */
+  if (!uslTextHas(outSource->data, (size_t)outSource->size, USL_CLUSTER_DIRECTIVE))
+    freeShaderSourceBlob(outSource);
+
+  return GPU_OK;
 }
 
 GPU_HIDE
@@ -4751,7 +4815,7 @@ compileShaderLibraryEntrySet(const GPUShaderLibrary  *library,
       names[count++] = list->entries[i].name;
   }
 
-  rc = compileShaderLibraryEntries(library, names, count, NULL, outSource);
+  rc = compileShaderLibraryEntries(library, names, count, NULL, NULL, outSource);
 
   if (names != inlineNames)
     free((void *)names);

@@ -464,6 +464,14 @@ compileShaderLibraryEntry(const GPUShaderLibrary     *library,
                           const GPUPipelineConstants *constants,
                           GPUShaderSourceBlob        *outSource);
 
+/* the entry for clusters of the device's uslCluster groups. GPU_OK with no data: it has nothing they could share */
+GPU_HIDE
+GPUResult
+compileShaderLibraryClusters(const GPUShaderLibrary     *library,
+                             const char                 *entryPoint,
+                             const GPUPipelineConstants *constants,
+                             GPUShaderSourceBlob        *outSource);
+
 GPU_HIDE
 GPUResult
 compileShaderLibraryEntrySet(const GPUShaderLibrary  *library,

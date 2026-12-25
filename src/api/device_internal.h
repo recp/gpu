@@ -193,6 +193,7 @@ struct GPUDevice {
                                                  others one lane wide (USL_SUBGROUP_LANE_ATOM_PREFIX) */
   bool                        uslUntypedPointers;
   bool                        uslTensorMaps; /* tensor_maps: the backend describes a kernel's matrices to the copy engine */
+  uint32_t                    uslCluster;    /* cluster_N beside it: groups along x that share what they copy; 0: none */
   GPUFeature                  enabledFeatureStorage[GPU_FEATURE_DEVICE_FENCE + 1u];
   uint64_t                    imageBufferFormats; /* USL texel formats whose read-write images are buffers */
   uint64_t                    imageBufferWriteFormats; /* of those, no storage at all: write-only images too */
