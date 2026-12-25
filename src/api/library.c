@@ -4137,6 +4137,65 @@ uslTargetWithAtom(USLTargetSpec         *target,
   return GPU_OK;
 }
 
+/* whether SPIR-V has a group operation on halves or vectors of them. the ones that give something else, votes and
+ * ballots, take none from USL */
+
+static bool
+spirvSubgroupHalves(const void *data, size_t size) {
+  enum {
+    OP_TYPE_FLOAT  = 22u,
+    OP_TYPE_VECTOR = 23u,
+    OP_GROUP_FIRST = 333u, /* OpGroupNonUniformElect to OpGroupNonUniformQuadSwap */
+    OP_GROUP_LAST  = 366u
+  };
+
+  const uint8_t *bytes;
+  uint32_t       halves[4] = {0}; /* the types' ids, by lanes; no id is 0 */
+  uint32_t       words[4];
+  size_t         count, at, length, read;
+  uint32_t       op;
+
+  bytes = data;
+  count = size / sizeof(uint32_t);
+
+  for (at = 5u; at < count; at += length) {
+    read = count - at < GPU_ARRAY_LEN(words) ? count - at : GPU_ARRAY_LEN(words);
+    memset(words, 0, sizeof(words));
+    memcpy(words, bytes + at * sizeof(uint32_t), read * sizeof(uint32_t));
+
+    op     = words[0] & 0xffffu;
+    length = words[0] >> 16;
+
+    if (!length || length > count - at)
+      return false;
+
+    if (op == OP_TYPE_FLOAT && length == 3u && words[2] == 16u)
+      halves[0] = words[1];
+    else if (op == OP_TYPE_VECTOR && words[2] == halves[0] && words[3] >= 2u && words[3] <= 4u)
+      halves[words[3] - 1u] = words[1];
+    else if (op >= OP_GROUP_FIRST && op <= OP_GROUP_LAST
+             && (words[1] == halves[0] || words[1] == halves[1] || words[1] == halves[2] || words[1] == halves[3]))
+      return true;
+  }
+
+  return false;
+}
+
+/* takes shader_f16 from a target, which then holds halves in 32 bits. false: it had none */
+
+static bool
+uslTargetWithoutHalves(USLTargetSpec *target, USLCapabilityAtomDesc atoms[GPU_USL_TARGET_ATOMS]) {
+  uint32_t count, i;
+
+  for (i = 0u, count = 0u; i < target->extra_atom_count; i++) {
+    if (target->extra_atoms[i].family != USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE
+        || target->extra_atoms[i].id != USL_SEMANTIC_FEATURE_ID_SHADER_F16)
+      atoms[count++] = target->extra_atoms[i];
+  }
+
+  return count != target->extra_atom_count && us_target_extra_atoms(target, atoms, count) == USLOk;
+}
+
 GPU_HIDE
 bool
 shaderTargetSupportsFeature(const GPUAdapter *adapter,
@@ -4651,6 +4710,23 @@ entries:
         goto entries;
       }
     }
+  }
+
+  /* a device that computes with halves but has no group operation on them: a library that has one holds its halves
+   * in 32 bits */
+  if (target.backend == USL_BACKEND_SPIRV && device->uslNoSubgroupHalves
+      && spirvSubgroupHalves(compileOutput.backend_data, compileOutput.backend_size)) {
+    if (!uslTargetWithoutHalves(&target, targetAtoms)) {
+      rc = GPU_ERROR_UNSUPPORTED;
+      goto cleanup;
+    }
+
+    if (getenv("GPU_USL_LOG"))
+      fputs("GPU: USL halves held in 32 bits, the device's group operations take none\n", stderr);
+
+    us_free_compile_output(&compileOutput);
+    memset(&compileOutput, 0, sizeof(compileOutput));
+    goto entries;
   }
 
   if (target.backend == USL_BACKEND_SPIRV) {

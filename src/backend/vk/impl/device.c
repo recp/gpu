@@ -984,6 +984,8 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
   VkPhysicalDeviceFeatures2KHR                 features2            = {0};
   VkPhysicalDeviceShaderFloat16Int8Features    float16Features      = {0};
   VkPhysicalDeviceFeatures2KHR                 float16Features2     = {0};
+  VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures subgroupTypeFeatures  = {0};
+  VkPhysicalDeviceFeatures2                           subgroupTypeFeatures2 = {0};
   VkPhysicalDevice16BitStorageFeatures         storage16Features    = {0};
   VkPhysicalDeviceFeatures2                    storage16Features2   = {0};
   VkPhysicalDevice8BitStorageFeatures          storage8Features     = {0};
@@ -1116,6 +1118,7 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
   bool descriptorExtension;
   bool subgroupSizeControl;
   bool float16Extension;
+  bool subgroupTypeExtension;
   bool hostMemoryExtension;
   bool float16Core;
   bool storage16Extension;
@@ -1263,6 +1266,7 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
   descriptorExtension       = false;
   subgroupSizeControl       = false;
   float16Extension          = false;
+  subgroupTypeExtension     = false;
   hostMemoryExtension       = false;
   float16Core               = false;
   storage16Extension        = false;
@@ -1404,6 +1408,11 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
 
       VK__ADD_EXT_IF(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME,
                      float16Extension = true);
+
+      if (!strcmp(VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME,
+                  extensions[i].extensionName)) {
+        subgroupTypeExtension = true;
+      }
 #ifdef VK_EXT_external_memory_host
       if (!strcmp(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, extensions[i].extensionName)) {
         hostMemoryExtension = true;
@@ -1896,6 +1905,22 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
 
     adapterVk->shaderFloat16 = float16Features.shaderFloat16;
     adapterVk->shaderInt8    = float16Features.shaderInt8;
+  }
+
+  /* a subgroup's operations on halves, 8, 16 and 64-bit integers; GPU_VULKAN_SUBGROUP_EXTENDED_TYPES=0 (tests): none */
+  if (getFeatures2 && (float16Core || subgroupTypeExtension)
+      && !(getenv("GPU_VULKAN_SUBGROUP_EXTENDED_TYPES") && getenv("GPU_VULKAN_SUBGROUP_EXTENDED_TYPES")[0] == '0')) {
+    subgroupTypeFeatures.sType  = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
+    subgroupTypeFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    subgroupTypeFeatures2.pNext = &subgroupTypeFeatures;
+    getFeatures2(raw, &subgroupTypeFeatures2);
+
+    adapterVk->shaderSubgroupExtendedTypes = subgroupTypeFeatures.shaderSubgroupExtendedTypes;
+
+    if (adapterVk->shaderSubgroupExtendedTypes && !float16Core
+        && !vk_addDeviceExtension(adapterVk, VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME)) {
+      goto fail;
+    }
   }
 
   if (getFeatures2 && (storage16Core || storage16Extension)) {
@@ -3072,6 +3097,7 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
 #endif
   VkPhysicalDeviceDynamicRenderingFeaturesKHR         dynamicFeatures          = {0};
   VkPhysicalDeviceShaderFloat16Int8Features           float16Features          = {0};
+  VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures subgroupTypeFeatures     = {0};
   VkPhysicalDevice16BitStorageFeatures                storage16Features        = {0};
   VkPhysicalDevice8BitStorageFeatures                 storage8Features         = {0};
   VkPhysicalDeviceVulkanMemoryModelFeatures           memoryModelFeatures      = {0};
@@ -3515,6 +3541,13 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
     deviceCI.pNext                = &float16Features;
   }
 
+  if (adapterVk->shaderSubgroupExtendedTypes) {
+    subgroupTypeFeatures.sType                       = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
+    subgroupTypeFeatures.pNext                       = (void *)deviceCI.pNext;
+    subgroupTypeFeatures.shaderSubgroupExtendedTypes = VK_TRUE;
+    deviceCI.pNext                                   = &subgroupTypeFeatures;
+  }
+
   /* 16-bit storage wherever offered: half and 16-bit integers in buffers,
    * uniform blocks (and the Uniform class's buffer blocks before SPIR-V
    * 1.3) and push constants, with 16-bit arithmetic or without it (USL
@@ -3867,6 +3900,7 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
                             : ((adapterVk->subgroupOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) ? GPU_USL_SUBGROUP_BALLOT : 0u)
                             | ((adapterVk->subgroupOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) ? GPU_USL_SUBGROUP_SHUFFLE : 0u);
   device->uslIntegerDot     = adapterVk->shaderIntegerDot;
+  device->uslNoSubgroupHalves = !adapterVk->shaderSubgroupExtendedTypes;
   device->uslHalfRoundtrip  = uslVulkanHalfRoundtrip(adapterVk->props.vendorID,
                                                      adapterVk->props.deviceID,
                                                      adapterVk->props.driverVersion);

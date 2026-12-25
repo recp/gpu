@@ -185,6 +185,7 @@ typedef struct GPUAdapterVk {
   bool                                                  portabilitySubset; /* VK_KHR_portability_subset */
   bool                                                  dynamicRendering;
   bool                                                  shaderFloat16;
+  bool                                                  shaderSubgroupExtendedTypes;
   bool                                                  shaderInt8;
   bool                                                  storageBuffer16BitAccess;
   bool                                                  uniformAndStorageBuffer16BitAccess;
