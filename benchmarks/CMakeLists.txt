@@ -476,6 +476,32 @@ if(GPU_BUILD_BENCHMARKS)
     target_compile_options(gpu-marker-bench PRIVATE -Wall -Wextra)
   endif()
 
+  if(GPU_BUILD_CUDA)
+    gpu_add_usl_fixtures(GPU_BENCHMARK_CUDA_USL_FIXTURES ptx benchmarks
+      "${PROJECT_SOURCE_DIR}/benchmarks/device_group.usl"
+    )
+    add_custom_target(gpu-device-group-bench-fixtures DEPENDS ${GPU_BENCHMARK_CUDA_USL_FIXTURES})
+    add_executable(gpu-device-group-bench
+      ${PROJECT_SOURCE_DIR}/benchmarks/bench.c
+      ${PROJECT_SOURCE_DIR}/benchmarks/device_group.c
+    )
+    add_dependencies(gpu-device-group-bench gpu-device-group-bench-fixtures)
+    target_link_libraries(gpu-device-group-bench PRIVATE gpu)
+    target_include_directories(gpu-device-group-bench PRIVATE
+      ${PROJECT_SOURCE_DIR}/src
+    )
+    set_target_properties(gpu-device-group-bench PROPERTIES
+      C_STANDARD 11
+      C_STANDARD_REQUIRED YES
+      C_EXTENSIONS NO
+    )
+    if(MSVC)
+      target_compile_options(gpu-device-group-bench PRIVATE /W3)
+    else()
+      target_compile_options(gpu-device-group-bench PRIVATE -Wall -Wextra)
+    endif()
+  endif()
+
   foreach(gpu_benchmark_target
           gpu-dispatch-bench
           gpu-ray-dispatch-bench

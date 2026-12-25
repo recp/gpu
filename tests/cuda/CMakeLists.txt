@@ -31,6 +31,7 @@ target_compile_options(gpu-fake-nccl PRIVATE -Wall -Wextra -Werror)
 gpu_add_usl_fixtures(GPU_CUDA_GROUP_USL_FIXTURES ptx group
   "${CMAKE_CURRENT_SOURCE_DIR}/group.usl"
   "${CMAKE_CURRENT_SOURCE_DIR}/launch.usl"
+  "${PROJECT_SOURCE_DIR}/benchmarks/device_group.usl"
 )
 add_custom_target(gpu-cuda-group-fixtures DEPENDS ${GPU_CUDA_GROUP_USL_FIXTURES})
 
@@ -68,4 +69,18 @@ set_tests_properties(cuda-world-alone PROPERTIES
   ENVIRONMENT "LD_LIBRARY_PATH=${fakeDriverDir};DYLD_LIBRARY_PATH=${fakeDriverDir};FAKE_NCCL_VERSION=20800"
   LABELS "cuda;fake"
   TIMEOUT 60
+)
+
+# the benchmark, by the fake driver's clock
+list(GET GPU_CUDA_GROUP_USL_FIXTURES 2 benchFixture)
+gpu_add_fake_cuda_test(cuda-bench bench.c "${benchFixture}")
+target_sources(gpu-cuda-bench-test PRIVATE
+  "${PROJECT_SOURCE_DIR}/benchmarks/bench.c"
+  "${PROJECT_SOURCE_DIR}/benchmarks/device_group.c"
+)
+target_include_directories(gpu-cuda-bench-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(gpu-cuda-bench-test PRIVATE Threads::Threads)
+set_target_properties(gpu-cuda-bench-test PROPERTIES C_EXTENSIONS YES)
+set_source_files_properties("${PROJECT_SOURCE_DIR}/benchmarks/device_group.c" PROPERTIES
+  COMPILE_DEFINITIONS "main=benchMain;bench_now=fakeCudaSeconds;GPUQueueWaitIdle=benchWaitIdle"
 )

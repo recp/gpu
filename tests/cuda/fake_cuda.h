@@ -112,6 +112,10 @@ void
 fakeCudaHold(bool hold);
 void
 fakeCudaRun(void);
+/* a clock for a host that takes no time itself: runs what was given and tells
+ * the devices' time */
+double
+fakeCudaSeconds(void);
 /* what ran since the last clear, in the order it was given */
 const FakeOp*
 fakeCudaOps(uint32_t *outCount);

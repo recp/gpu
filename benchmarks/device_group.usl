@@ -1,0 +1,22 @@
+/* what a collective runs beside: work that keeps the device's arithmetic
+ * busy, and work that keeps its memory busy */
+
+const ROUNDS: uint = 2048u
+
+kern(256) arithmetic(values: [float] #buffer(0) #group(0),
+                     inout output: [float] #buffer(1) #group(0),
+                     globalId: uint #global_id) {
+  var x = values[globalId]
+
+  for i in 0u..ROUNDS {
+    x = fma(x, 0.999f, 0.5f)
+  }
+
+  output[globalId] = x
+}
+
+kern(256) memory(values: [float] #buffer(0) #group(0),
+                 inout output: [float] #buffer(1) #group(0),
+                 globalId: uint #global_id) {
+  output[globalId] = fma(output[globalId], 0.5f, values[globalId])
+}

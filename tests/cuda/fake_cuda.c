@@ -645,6 +645,19 @@ fakeCudaRun(void) {
 }
 
 FAKE_API
+double
+fakeCudaSeconds(void) {
+  double seconds;
+
+  pthread_mutex_lock(&fake.lock);
+  fakeRunLocked();
+  seconds = fake.now * 1e-9;
+  pthread_mutex_unlock(&fake.lock);
+
+  return seconds;
+}
+
+FAKE_API
 void
 fakeCudaHold(bool hold) {
   pthread_mutex_lock(&fake.lock);
@@ -1589,7 +1602,8 @@ fakeLaunch(const FakeEntry *entry,
 
   for (i = 0u; i < 3u; i++) {
     if ((entry->cluster[i] != 0u && entry->cluster[i] != cluster[i])
-        || (cluster[i] != 0u && (grid[i] % cluster[i] != 0u || cluster[0] * cluster[1] * cluster[2] > FAKE_MAX_CLUSTER))) {
+        || (cluster[i] != 0u
+            && (grid[i] % cluster[i] != 0u || cluster[0] * cluster[1] * cluster[2] > FAKE_MAX_CLUSTER))) {
       fakeError("%s launched with a cluster its grid or entry doesn't allow", entry->name);
       pthread_mutex_unlock(&fake.lock);
       return CUDA_ERROR_INVALID_VALUE;
