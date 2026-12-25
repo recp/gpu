@@ -110,9 +110,9 @@ openTo(uint32_t turn) {
   __atomic_store_n(&gOpen, turn, __ATOMIC_RELEASE);
 }
 
-/* pool: small buffers share memory, and large ones' is kept for the next */
+/* pool: small buffers share memory, and large ones' is kept for the next. threads: several may use a queue at a time */
 static bool
-openDestroy(GroupTest *test, const char *artifact, bool pool, bool streamFrees) {
+openDestroy(GroupTest *test, const char *artifact, bool pool, bool streamFrees, bool threads) {
   FakeTopology topology;
 
   fakeTopologySwitch(&topology, 1u, 0u);
@@ -120,7 +120,8 @@ openDestroy(GroupTest *test, const char *artifact, bool pool, bool streamFrees) 
   CHECK((pool ? unsetenv("GPU_RESOURCE_POOL") : setenv("GPU_RESOURCE_POOL", "0", 1)) == 0);
   openTo(0u);
 
-  return groupTestCreate(test, &topology, artifact, "painted");
+  return threads ? groupTestCreateWith(test, &topology, artifact, "painted", GPU_FEATURE_THREADED_UPLOADS)
+                 : groupTestCreate(test, &topology, artifact, "painted");
 }
 
 static GPUResult
@@ -252,7 +253,7 @@ checkViews(const char *artifact) {
   uint32_t  runs;
   uint32_t  i;
 
-  CHECK(openDestroy(&test, artifact, true, true));
+  CHECK(openDestroy(&test, artifact, true, true, false));
   CHECK(createFences(&test, fences));
   runs = __atomic_load_n(&gRuns, __ATOMIC_ACQUIRE);
 
@@ -317,7 +318,7 @@ checkFrees(const char *artifact) {
   uint32_t  queue;
   uint32_t  i;
 
-  CHECK(openDestroy(&test, artifact, false, true));
+  CHECK(openDestroy(&test, artifact, false, true, false));
   CHECK(createFences(&test, fences));
   CHECK(createPainting(&test, 1u, &paintings[1]));
   live = fakeCudaLive();
@@ -383,7 +384,7 @@ checkFirstFrees(const char *artifact) {
   uint32_t  live;
   uint32_t  i;
 
-  CHECK(openDestroy(&test, artifact, false, true));
+  CHECK(openDestroy(&test, artifact, false, true, false));
   CHECK(createFences(&test, fences));
   live = fakeCudaLive();
 
@@ -435,7 +436,7 @@ checkPlainFrees(const char *artifact, bool streamFrees) {
   uint32_t  frees;
   uint32_t  i;
 
-  CHECK(openDestroy(&test, artifact, false, streamFrees));
+  CHECK(openDestroy(&test, artifact, false, streamFrees, false));
   CHECK(createPainting(&test, 1u, &paintings[0]));
   CHECK(createPainting(&test, 1u, &paintings[1]));
   CHECK(paint(&test, 0u, &paintings[0], 1.0f, NULL));
@@ -473,7 +474,7 @@ checkBlocks(const char *artifact) {
   uint32_t            live;
   uint32_t            i;
 
-  CHECK(openDestroy(&test, artifact, true, true));
+  CHECK(openDestroy(&test, artifact, true, true, false));
   CHECK(createPainting(&test, 1u, &painting));
   info.chain.sType      = GPU_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
   info.chain.structSize = sizeof(info);
@@ -551,7 +552,7 @@ checkThreads(const char *artifact) {
   uint32_t      i;
 
   for (round = 0u; round < DEVICE_ROUNDS; round++) {
-    CHECK(openDestroy(&test, artifact, false, true));
+    CHECK(openDestroy(&test, artifact, false, true, true));
 
     for (i = 0u; i < THREAD_COUNT; i++) {
       threads[i].group = &test;
