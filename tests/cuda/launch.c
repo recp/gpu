@@ -322,6 +322,22 @@ checkModules(const char *artifact, const char *entry) {
   return true;
 }
 
+/* a launch reads whole words of the push constants, which have to be there */
+static bool
+checkWords(const char *artifact) {
+  GPUShaderPTXEntryView ptx;
+  FakeTopology          topology;
+  GroupTest             test;
+
+  fakeTopologySwitch(&topology, 1u, 0u);
+  CHECK(groupTestCreate(&test, &topology, artifact, "pushedSmall"));
+  CHECK(getShaderLibraryPTXEntry(test.devices[0].library, "pushedSmall", &ptx));
+  CHECK(ptx.paramCount == 3u && ptx.params[2].kind == GPUShaderPTXParamPushConstants);
+  CHECK(ptx.params[2].dataSize == 8u && ptx.paramDataSize == 24u);
+
+  return groupTestDestroy(&test);
+}
+
 static void
 onDeviceError(GPUDevice *device, const GPUDeviceErrorInfo *error, void *userData) {
   (void)device;
@@ -1482,6 +1498,11 @@ main(int argc, char **argv) {
     return 1;
 
   puts("modules ok");
+
+  if (!checkWords(argv[1]))
+    return 1;
+
+  puts("small push constants ok");
 
   for (source = 0u; source < SOURCE_COUNT; source++) {
     if (!checkGrids(argv[1], "pushed", (Source)source) || !checkGrids(argv[1], "pushedPair", (Source)source))

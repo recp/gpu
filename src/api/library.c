@@ -2129,7 +2129,7 @@ fillShaderPTXEntry(const GPUShaderLibrary *library,
         break;
 
       case GPUShaderPTXParamPushConstants:
-        size = pushConstantSize;
+        size = (pushConstantSize + 3u) & ~3u; /* the module has whole words */
         break;
 
       default:

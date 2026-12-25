@@ -13,6 +13,22 @@ kern(64) pushed(values: [float] #buffer(0) #group(0),
   }
 }
 
+struct SmallPush {
+  offset: ushort
+  count:  ushort
+  step:   ushort
+}
+
+/* 6 bytes, which the module declares as 8 */
+kern(64) pushedSmall(values: [float] #buffer(0) #group(0),
+                     inout output: [float] #buffer(1) #group(0),
+                     push: SmallPush #push_constant,
+                     globalId: uint #global_id) {
+  if globalId < uint(push.count) {
+    output[uint(push.offset) + globalId] = values[uint(push.offset) + globalId * uint(push.step)]
+  }
+}
+
 kern(64) pushedPair(values: [float] #buffer(0) #group(0),
                     inout output: [float] #buffer(1) #group(0),
                     push: Push #push_constant,
