@@ -43,17 +43,57 @@ cuda__launchCopies(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t dispat
 }
 
 static CUresult
+cuda__launch(GPUQueueCuda                 *queue,
+             const GPUComputePipelineCuda *pipeline,
+             const GPUDispatchCuda        *dispatch,
+             void                        **parameters) {
+  CUlaunchConfig    config;
+  CUlaunchAttribute attribute;
+
+  if (pipeline->cluster[0] == 0u) {
+    return queue->driver->launchKernel(pipeline->function,
+                                       dispatch->grid[0],
+                                       dispatch->grid[1],
+                                       dispatch->grid[2],
+                                       dispatch->block[0],
+                                       dispatch->block[1],
+                                       dispatch->block[2],
+                                       0u,
+                                       queue->stream,
+                                       parameters,
+                                       NULL);
+  }
+
+  memset(&attribute, 0, sizeof(attribute));
+  attribute.id                 = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+  attribute.value.clusterDim.x = pipeline->cluster[0];
+  attribute.value.clusterDim.y = pipeline->cluster[1];
+  attribute.value.clusterDim.z = pipeline->cluster[2];
+
+  config.gridDimX       = dispatch->grid[0];
+  config.gridDimY       = dispatch->grid[1];
+  config.gridDimZ       = dispatch->grid[2];
+  config.blockDimX      = dispatch->block[0];
+  config.blockDimY      = dispatch->block[1];
+  config.blockDimZ      = dispatch->block[2];
+  config.sharedMemBytes = 0u;
+  config.stream         = queue->stream;
+  config.attributes     = &attribute;
+  config.attributeCount = 1u;
+
+  return queue->driver->launchKernelEx(&config, pipeline->function, parameters, NULL);
+}
+
+static CUresult
 cuda__launchCommand(GPUQueueCuda *queue, GPUCommandCuda *command) {
-  void                        *parameters[GPU_SHADER_PTX_MAX_PARAM_COUNT];
-  GPUComputePipelineCuda      *pipeline;
-  GPUDispatchCuda             *dispatch;
-  uint8_t                     *paramData;
-  const GPUShaderPTXParamInfo *param;
-  CUresult                     result;
-  uint32_t                     i;
-  uint32_t                     j;
-  uint32_t                     size;
-  uint32_t                     copyIndex;
+  void                   *parameters[GPU_SHADER_PTX_MAX_PARAM_COUNT];
+  GPUComputePipelineCuda *pipeline;
+  GPUDispatchCuda        *dispatch;
+  uint8_t                *paramData;
+  CUresult                result;
+  uint32_t                i;
+  uint32_t                j;
+  uint32_t                copyIndex;
 
   result    = CUDA_SUCCESS;
   copyIndex = 0u;
@@ -85,28 +125,10 @@ cuda__launchCommand(GPUQueueCuda *queue, GPUCommandCuda *command) {
     }
 
     for (j = 0u; j < pipeline->paramCount; j++) {
-      param = &pipeline->params[j];
-      size  = cuda_ptxParamSize(param->kind);
-
-      if (size == 0u || dispatch->paramDataSize < size
-          || param->dataOffset > dispatch->paramDataSize - size) {
-        return CUDA_ERROR_INVALID_VALUE;
-      }
-
-      parameters[j] = paramData + param->dataOffset;
+      parameters[j] = paramData + pipeline->params[j].dataOffset;
     }
 
-    result = queue->driver->launchKernel(pipeline->function,
-                                         dispatch->grid[0],
-                                         dispatch->grid[1],
-                                         dispatch->grid[2],
-                                         dispatch->block[0],
-                                         dispatch->block[1],
-                                         dispatch->block[2],
-                                         0u,
-                                         queue->stream,
-                                         pipeline->paramCount > 0u ? parameters : NULL,
-                                         NULL);
+    result = cuda__launch(queue, pipeline, dispatch, pipeline->paramCount > 0u ? parameters : NULL);
 
     if (result != CUDA_SUCCESS) {
       return result;

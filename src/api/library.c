@@ -1875,6 +1875,10 @@ ptxEntryParamCount(const USRuntimeInfo *runtimeInfo,
     }
   }
 
+  if (runtimeInfo->entry_points[entryIndex].push_constant_size_bytes > 0u) {
+    count++;
+  }
+
   if (count > GPU_SHADER_PTX_MAX_PARAM_COUNT) {
     return 0;
   }
@@ -1920,6 +1924,7 @@ fillShaderPTXEntry(const GPUShaderLibrary *library,
                    GPUShaderPTXParamInfo  *params) {
   const USLRuntimeSampledTexturePair *pair;
   const USLRuntimeResource           *resource;
+  uint32_t                            pushConstantSize;
   uint32_t                            dataOffset;
   uint32_t                            count;
   uint32_t                            size;
@@ -2058,21 +2063,46 @@ fillShaderPTXEntry(const GPUShaderLibrary *library,
     }
   }
 
+  pushConstantSize = runtimeInfo->entry_points[entryIndex].push_constant_size_bytes;
+
+  if (pushConstantSize > 0u) {
+    GPUShaderPTXParamInfo pushParam;
+
+    initPTXParam(&pushParam);
+    pushParam.kind = GPUShaderPTXParamPushConstants;
+
+    if (!storePTXParam(params, entry->paramCount, entry->paramCount - 1u, &pushParam)) {
+      return 0;
+    }
+  }
+
   dataOffset = 0u;
 
   for (uint32_t offsetIndex = 0u; offsetIndex < entry->paramCount; offsetIndex++) {
-    if (params[offsetIndex].kind == GPUShaderPTXParamInvalid) {
-      return 0;
+    switch (params[offsetIndex].kind) {
+      case GPUShaderPTXParamInvalid:
+        return 0;
+
+      case GPUShaderPTXParamTextureMetadata:
+        size = 16u;
+        break;
+
+      case GPUShaderPTXParamPushConstants:
+        size = pushConstantSize;
+        break;
+
+      default:
+        size = 8u;
+        break;
     }
 
-    size = params[offsetIndex].kind == GPUShaderPTXParamTextureMetadata ? 16u : 8u;
-
-    if (dataOffset > GPU_SHADER_PTX_MAX_PARAM_BYTES - size) {
+    if (size > GPU_SHADER_PTX_MAX_PARAM_BYTES || dataOffset > GPU_SHADER_PTX_MAX_PARAM_BYTES - size) {
       return 0;
     }
 
     params[offsetIndex].dataOffset = dataOffset;
-    dataOffset          += size;
+    params[offsetIndex].dataSize   = size;
+    dataOffset                    += size;
   }
 
   entry->paramDataSize = dataOffset;

@@ -350,9 +350,44 @@ enum {
   CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING       = 41,
   CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75,
   CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76,
+  CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH           = 120,
+  CU_FUNC_ATTRIBUTE_CLUSTER_SIZE_MUST_BE_SET   = 10,
+  CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH     = 11,
+  CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT    = 12,
+  CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH     = 13,
+  CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION        = 4,
   CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK     = 1,
   CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC        = 3
 };
+
+/* cuda.h's, cut to what is used; the padding is the union's own */
+typedef struct CUlaunchAttribute {
+  int id;
+  union {
+    struct {
+      unsigned int x;
+      unsigned int y;
+      unsigned int z;
+    } clusterDim;
+    uint64_t padding[8];
+  } value;
+} CUlaunchAttribute;
+
+typedef struct CUlaunchConfig {
+  unsigned int       gridDimX;
+  unsigned int       gridDimY;
+  unsigned int       gridDimZ;
+  unsigned int       blockDimX;
+  unsigned int       blockDimY;
+  unsigned int       blockDimZ;
+  unsigned int       sharedMemBytes;
+  CUstream           stream;
+  CUlaunchAttribute *attributes;
+  unsigned int       attributeCount;
+} CUlaunchConfig;
+
+_Static_assert(sizeof(CUlaunchAttribute) == 72u, "CUDA launch attribute ABI drift");
+_Static_assert(sizeof(CUlaunchConfig) == 56u, "CUDA launch config ABI drift");
 
 typedef struct GPUCUDA {
   void *library;
@@ -442,6 +477,11 @@ typedef struct GPUCUDA {
                                      CUstream     stream,
                                      void       **kernelParams,
                                      void       **extra);
+  CUresult (CUDA_CALL *launchKernelEx)(const CUlaunchConfig *config,
+                                       CUfunction            function,
+                                       void                **kernelParams,
+                                       void                **extra);
+  CUresult (CUDA_CALL *functionGetAttribute)(int *value, int attribute, CUfunction function);
   CUresult (CUDA_CALL *getErrorName)(CUresult result, const char **name);
   CUresult (CUDA_CALL *getErrorString)(CUresult result, const char **message);
   int driverVersion;

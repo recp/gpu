@@ -100,7 +100,8 @@ typedef enum GPUShaderPTXParamKind {
   GPUShaderPTXParamSurface         = 2,
   GPUShaderPTXParamTexture         = 3,
   GPUShaderPTXParamSampledTexture  = 4,
-  GPUShaderPTXParamTextureMetadata = 5
+  GPUShaderPTXParamTextureMetadata = 5,
+  GPUShaderPTXParamPushConstants   = 6 /* by value, after every other */
 } GPUShaderPTXParamKind;
 
 typedef enum GPUShaderPTXTextureMetadataFlags {
@@ -121,6 +122,7 @@ typedef struct GPUShaderPTXParamInfo {
   uint32_t              samplerArrayIndex;
   uint32_t              staticSamplerId;
   uint32_t              dataOffset;
+  uint32_t              dataSize;
   uint32_t              metadataFlags;
 } GPUShaderPTXParamInfo;
 

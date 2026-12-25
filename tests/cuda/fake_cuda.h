@@ -77,6 +77,7 @@ typedef struct FakeKernel {
   const char *name;
   void (*describe)(FakeCall *call);
   void (*run)(FakeCall *call);
+  uint32_t cluster[3]; /* as if the entry were compiled for one; 0: what its PTX says */
 } FakeKernel;
 
 typedef enum FakeOpKind {

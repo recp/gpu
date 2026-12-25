@@ -372,7 +372,7 @@ checkTopology(void) {
 
 int
 main(int argc, char **argv) {
-  static const FakeKernel kernel = {"scaled", scaledDescribe, scaledRun};
+  static const FakeKernel kernel = {.name = "scaled", .describe = scaledDescribe, .run = scaledRun};
   FakeTopology            topology;
 
   if (argc != 2) {

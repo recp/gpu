@@ -38,7 +38,8 @@ enum {
   FAKE_NOT_FOUND      = 500,
   FAKE_NOT_READY      = 600,
   FAKE_TOO_MANY_PEERS = 711,
-  FAKE_NOT_SUPPORTED  = 801
+  FAKE_NOT_SUPPORTED  = 801,
+  FAKE_MAX_CLUSTER    = 8 /* blocks */
 };
 
 /* directed pairs, then each device's way out of and into its switch, the bus,
@@ -868,6 +869,9 @@ cuDeviceGetAttribute(int *value, int attribute, CUdevice device) {
     case CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING:
       *value = 1;
       break;
+    case CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH:
+      *value = fake.topology.computeMajor >= 9;
+      break;
     case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR:
       *value = fake.topology.computeMajor;
       break;
@@ -1390,6 +1394,7 @@ fakeParseEntry(const char *text) {
   const char *body;
   const char *cluster;
   size_t      length;
+  uint32_t    i;
 
   if (!(entry = calloc(1, sizeof(*entry))))
     return NULL;
@@ -1424,6 +1429,11 @@ fakeParseEntry(const char *text) {
   if (cluster && body && cluster < body) {
     entry->cluster[0] = entry->cluster[1] = entry->cluster[2] = 1u;
     sscanf(cluster + 18, "%u , %u , %u", &entry->cluster[0], &entry->cluster[1], &entry->cluster[2]);
+  }
+
+  for (i = 0u; i < fake.kernelCount; i++) {
+    if (fake.kernels[i].cluster[0] > 0u && strcmp(fake.kernels[i].name, entry->name) == 0)
+      memcpy(entry->cluster, fake.kernels[i].cluster, sizeof(entry->cluster));
   }
 
   return entry;
@@ -1553,7 +1563,7 @@ fakeLaunch(const FakeEntry *entry,
 
   for (i = 0u; i < 3u; i++) {
     if ((entry->cluster[i] != 0u && entry->cluster[i] != cluster[i])
-        || (cluster[i] != 0u && (grid[i] % cluster[i] != 0u || cluster[0] * cluster[1] * cluster[2] > 8u))) {
+        || (cluster[i] != 0u && (grid[i] % cluster[i] != 0u || cluster[0] * cluster[1] * cluster[2] > FAKE_MAX_CLUSTER))) {
       fakeError("%s launched with a cluster its grid or entry doesn't allow", entry->name);
       pthread_mutex_unlock(&fake.lock);
       return CUDA_ERROR_INVALID_VALUE;
@@ -1631,6 +1641,51 @@ cuLaunchKernel(CUfunction   function,
   (void)extra;
 
   return fakeLaunch((const FakeEntry *)function, grid, block, cluster, stream, kernelParams);
+}
+
+FAKE_API
+CUresult
+cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction function, void **kernelParams, void **extra) {
+  const uint32_t grid[3]    = {config->gridDimX, config->gridDimY, config->gridDimZ};
+  const uint32_t block[3]   = {config->blockDimX, config->blockDimY, config->blockDimZ};
+  uint32_t       cluster[3] = {0u, 0u, 0u};
+  uint32_t       i;
+
+  (void)extra;
+
+  for (i = 0u; i < config->attributeCount; i++) {
+    if (config->attributes[i].id != CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION)
+      return CUDA_ERROR_INVALID_VALUE;
+
+    cluster[0] = config->attributes[i].value.clusterDim.x;
+    cluster[1] = config->attributes[i].value.clusterDim.y;
+    cluster[2] = config->attributes[i].value.clusterDim.z;
+  }
+
+  return fakeLaunch((const FakeEntry *)function, grid, block, cluster, config->stream, kernelParams);
+}
+
+FAKE_API
+CUresult
+cuFuncGetAttribute(int *value, int attribute, CUfunction function) {
+  const FakeEntry *entry;
+
+  entry = (const FakeEntry *)function;
+
+  switch (attribute) {
+    case CU_FUNC_ATTRIBUTE_CLUSTER_SIZE_MUST_BE_SET:
+      *value = entry->cluster[0] > 0u;
+      break;
+    case CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH:
+    case CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT:
+    case CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH:
+      *value = (int)entry->cluster[attribute - CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH];
+      break;
+    default:
+      return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  return CUDA_SUCCESS;
 }
 
 /* what the backend loads and these tests don't use */

@@ -320,6 +320,9 @@ cuda_getAvailableAdapters(GPUInstance *__restrict inst,
     (void)driver->deviceGetAttribute(&candidate.unifiedAddressing,
                                      CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING,
                                      candidate.device);
+    (void)driver->deviceGetAttribute(&candidate.clusterLaunch,
+                                     CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH,
+                                     candidate.device);
 
     adapter = calloc(1, sizeof(*adapter));
     native  = malloc(sizeof(*native));
@@ -544,7 +547,7 @@ cuda_getLimits(const GPUAdapter *__restrict adapter,
   outLimits->maxComputeWorkgroupSizeX        = (uint32_t)native->maxBlockDim[0];
   outLimits->maxComputeWorkgroupSizeY        = (uint32_t)native->maxBlockDim[1];
   outLimits->maxComputeWorkgroupSizeZ        = (uint32_t)native->maxBlockDim[2];
-  outLimits->maxPushConstantSizeBytes        = 0u;
+  outLimits->maxPushConstantSizeBytes        = CUDA_MAX_PUSH_CONSTANT_BYTES;
   outLimits->maxSamplerAnisotropy            = CUDA_MAX_SAMPLER_ANISOTROPY;
 
   if (cuda_hasSubgroups(native)) {
@@ -698,6 +701,8 @@ cuda_createDevice(GPUAdapter   *__restrict adapter,
   native->cudaDevice         = adapterNative->device;
   native->queueCount         = queueCount;
   native->maxThreadsPerBlock = (uint32_t)adapterNative->maxThreadsPerBlock;
+  native->clusterLaunch      = adapterNative->clusterLaunch != 0 && adapterNative->driver->launchKernelEx
+                               && adapterNative->driver->functionGetAttribute;
 
   for (uint32_t i = 0u; i < 3u; i++) {
     native->maxBlockDim[i] = (uint32_t)adapterNative->maxBlockDim[i];

@@ -25,6 +25,7 @@ target_compile_options(gpu-fake-nvml PRIVATE -Wall -Wextra -Werror)
 
 gpu_add_usl_fixtures(GPU_CUDA_GROUP_USL_FIXTURES ptx group
   "${CMAKE_CURRENT_SOURCE_DIR}/group.usl"
+  "${CMAKE_CURRENT_SOURCE_DIR}/launch.usl"
 )
 add_custom_target(gpu-cuda-group-fixtures DEPENDS ${GPU_CUDA_GROUP_USL_FIXTURES})
 
@@ -49,4 +50,6 @@ function(gpu_add_fake_cuda_test name source fixture)
 endfunction()
 
 list(GET GPU_CUDA_GROUP_USL_FIXTURES 0 groupFixture)
+list(GET GPU_CUDA_GROUP_USL_FIXTURES 1 launchFixture)
 gpu_add_fake_cuda_test(cuda-device-group device_group.c "${groupFixture}")
+gpu_add_fake_cuda_test(cuda-launch launch.c "${launchFixture}")

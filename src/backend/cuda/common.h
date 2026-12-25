@@ -43,6 +43,7 @@ enum {
   CUDA_INITIAL_DISPATCH_CAPACITY     = 64u,
   CUDA_INITIAL_COPY_CAPACITY         = 16u,
   CUDA_INLINE_PARAM_BYTES            = 64u,
+  CUDA_MAX_PUSH_CONSTANT_BYTES       = GPU_SHADER_PTX_MAX_PARAM_BYTES / 2u, /* the rest is the bindings' */
   CUDA_INLINE_TEXTURE_CACHE_CAPACITY = 4u,
   CUDA_TEXTURE_CACHE_CAPACITY        = 64u,
   CUDA_MAX_QUEUE_COUNT               = 64u,
@@ -66,6 +67,7 @@ typedef struct GPUAdapterCuda {
   int      maxThreadsPerBlock;
   int      warpSize;
   int      unifiedAddressing;
+  int      clusterLaunch;
 } GPUAdapterCuda;
 
 typedef struct GPUBufferCuda {
@@ -152,6 +154,7 @@ typedef struct GPUComputePipelineCuda {
   GPUCudaModule          *module;
   CUDA_TEXTURE_DESC      *staticSamplers;
   CUfunction              function;
+  uint32_t                cluster[3]; /* the blocks of a cluster, 0: the kernel has none */
   uint32_t                paramCount;
   uint32_t                paramDataSize;
   uint32_t                staticSamplerCount;
@@ -238,6 +241,7 @@ typedef struct GPUDeviceCuda {
   uint32_t      maxGridDim[3];
   uint32_t      queueCount;
   uint32_t      maxThreadsPerBlock;
+  bool          clusterLaunch;
 } GPUDeviceCuda;
 
 /* small buffers in pooled cuMemAlloc blocks (impl/pool.c) */
@@ -333,23 +337,6 @@ cuda_bindComputeGroup(GPUComputePassEncoder *pass,
                       const uint32_t        *dynamicOffsets);
 void
 cuda_rebindComputeGroups(GPUComputePassEncoder *pass);
-
-static inline uint32_t
-cuda_ptxParamSize(GPUShaderPTXParamKind kind) {
-  switch (kind) {
-    case GPUShaderPTXParamBuffer:
-    case GPUShaderPTXParamSurface:
-    case GPUShaderPTXParamTexture:
-    case GPUShaderPTXParamSampledTexture:
-      return 8u;
-
-    case GPUShaderPTXParamTextureMetadata:
-      return sizeof(GPUCudaTextureMetadata);
-
-    default:
-      return 0u;
-  }
-}
 
 static GPU_INLINE GPUAdapterCuda*
 cuda_adapter(const GPUAdapter *adapter) {

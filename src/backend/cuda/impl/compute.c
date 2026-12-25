@@ -26,7 +26,6 @@ cuda__validComputeInterface(const GPUDevice                    *device,
   const GPUShaderPTXParamInfo       *param;
   GPUShaderStageFlags                stage;
   uint32_t                           i;
-  uint32_t                           size;
   bool                               supported;
 
   memset(&ptx, 0, sizeof(ptx));
@@ -39,8 +38,6 @@ cuda__validComputeInterface(const GPUDevice                    *device,
                           NULL)
       || !getShaderLibraryPTXEntry(info->library, info->entryPoint, &ptx)
       || stage != GPU_SHADER_STAGE_COMPUTE_BIT
-      || reflection.pushConstantSizeBytes != 0u
-      || reflection.pushConstantStages != 0u
       || ptx.paramCount > GPU_SHADER_PTX_MAX_PARAM_COUNT
       || ptx.paramDataSize > GPU_SHADER_PTX_MAX_PARAM_BYTES) {
     return false;
@@ -72,13 +69,13 @@ cuda__validComputeInterface(const GPUDevice                    *device,
 
   for (i = 0u; i < ptx.paramCount; i++) {
     param = &ptx.params[i];
-    size  = cuda_ptxParamSize(param->kind);
 
     if ((param->kind != GPUShaderPTXParamBuffer
          && param->kind != GPUShaderPTXParamSurface
          && param->kind != GPUShaderPTXParamTexture
          && param->kind != GPUShaderPTXParamSampledTexture
-         && param->kind != GPUShaderPTXParamTextureMetadata)
+         && param->kind != GPUShaderPTXParamTextureMetadata
+         && param->kind != GPUShaderPTXParamPushConstants)
         || (param->kind == GPUShaderPTXParamBuffer
             && param->bindingType != GPU_BINDING_UNIFORM_BUFFER
             && param->bindingType != GPU_BINDING_STORAGE_BUFFER
@@ -92,8 +89,8 @@ cuda__validComputeInterface(const GPUDevice                    *device,
         || (param->kind == GPUShaderPTXParamTextureMetadata
             && param->bindingType != GPU_BINDING_STORAGE_TEXTURE
             && param->bindingType != GPU_BINDING_SAMPLED_TEXTURE)
-        || size == 0u || ptx.paramDataSize < size
-        || param->dataOffset > ptx.paramDataSize - size) {
+        || param->dataSize == 0u || ptx.paramDataSize < param->dataSize
+        || param->dataOffset > ptx.paramDataSize - param->dataSize) {
       return false;
     }
   }
@@ -103,6 +100,43 @@ cuda__validComputeInterface(const GPUDevice                    *device,
   }
 
   return true;
+}
+
+/* the cluster the entry was compiled for: a launch has to say it again */
+static GPUResult
+cuda__readCluster(const GPUDeviceCuda *device, GPUComputePipelineCuda *pipeline) {
+  GPUCUDA *driver;
+  int      required;
+  int      size[3];
+
+  driver   = device->driver;
+  required = 0;
+  size[0]  = size[1] = size[2] = 0;
+
+  /* no clusters on the device: a module that needs them didn't load */
+  if (!device->clusterLaunch)
+    return GPU_OK;
+
+  if (driver->functionGetAttribute(&size[0], CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH, pipeline->function)
+        != CUDA_SUCCESS
+      || driver->functionGetAttribute(&size[1], CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT, pipeline->function)
+           != CUDA_SUCCESS
+      || driver->functionGetAttribute(&size[2], CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH, pipeline->function)
+           != CUDA_SUCCESS
+      || driver->functionGetAttribute(&required, CU_FUNC_ATTRIBUTE_CLUSTER_SIZE_MUST_BE_SET, pipeline->function)
+           != CUDA_SUCCESS) {
+    return GPU_ERROR_BACKEND_FAILURE;
+  }
+
+  if (size[0] <= 0) {
+    return required ? GPU_ERROR_UNSUPPORTED : GPU_OK;
+  }
+
+  pipeline->cluster[0] = (uint32_t)size[0];
+  pipeline->cluster[1] = size[1] > 0 ? (uint32_t)size[1] : 1u;
+  pipeline->cluster[2] = size[2] > 0 ? (uint32_t)size[2] : 1u;
+
+  return GPU_OK;
 }
 
 static GPUResult
@@ -221,6 +255,12 @@ cuda_createComputePipeline(GPUDevice                          *device,
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
+  if ((compiled = cuda__readCluster(deviceNative, native)) != GPU_OK) {
+    cuda_releaseModule(module);
+    free(native);
+    return compiled;
+  }
+
   native->module         = module;
   native->paramCount     = ptx.paramCount;
   native->paramDataSize  = ptx.paramDataSize;
@@ -325,11 +365,37 @@ cuda_computeCommandEncoder(GPUCommandBuffer               *cmdb,
   return &command->compute;
 }
 
+/* the entry's last parameter, by value */
+static void
+cuda_setComputePushConstants(GPUComputePassEncoder *encoder, const void *data, uint32_t sizeBytes) {
+  GPUCommandCuda               *command;
+  const GPUComputePipelineCuda *pipeline;
+  const GPUShaderPTXParamInfo  *param;
+  uint32_t                      index;
+
+  command  = encoder->_priv;
+  pipeline = command ? command->pipeline : NULL;
+
+  if (!pipeline || pipeline->paramCount == 0u)
+    return;
+
+  index = pipeline->paramCount - 1u;
+  param = &pipeline->params[index];
+
+  /* the layout's, for another entry */
+  if (param->kind != GPUShaderPTXParamPushConstants)
+    return;
+
+  memcpy(command->boundParams + param->dataOffset, data, sizeBytes < param->dataSize ? sizeBytes : param->dataSize);
+  command->boundParamMask[index / 64u] |= UINT64_C(1) << (index % 64u);
+}
+
 static void
 cuda_setComputePipeline(GPUComputePassEncoder   *encoder,
                         GPUComputePipelineState *state) {
   GPUCommandCuda         *command;
   GPUComputePipelineCuda *native;
+  uint32_t                index;
 
   command = encoder ? encoder->_priv : NULL;
   native  = state ? state->_priv : NULL;
@@ -349,6 +415,15 @@ cuda_setComputePipeline(GPUComputePassEncoder   *encoder,
   encoder->_workgroupSize[0] = state->workgroupSize[0];
   encoder->_workgroupSize[1] = state->workgroupSize[1];
   encoder->_workgroupSize[2] = state->workgroupSize[2];
+
+  /* push constants are zeros until they are set, as the pass has them */
+  index = native->paramCount - 1u;
+
+  if (native->paramCount > 0u && native->params[index].kind == GPUShaderPTXParamPushConstants) {
+    memset(command->boundParams + native->params[index].dataOffset, 0, native->params[index].dataSize);
+    command->boundParamMask[index / 64u] |= UINT64_C(1) << (index % 64u);
+  }
+
   cuda_rebindComputeGroups(encoder);
 }
 
@@ -438,7 +513,11 @@ cuda_dispatch(GPUComputePassEncoder *encoder,
       || encoder->_workgroupSize[1] == 0u
       || encoder->_workgroupSize[2] == 0u
       || x > device->maxGridDim[0] || y > device->maxGridDim[1]
-      || z > device->maxGridDim[2]) {
+      || z > device->maxGridDim[2]
+      || (command->pipeline->cluster[0] > 0u
+          && (x % command->pipeline->cluster[0] != 0u
+              || y % command->pipeline->cluster[1] != 0u
+              || z % command->pipeline->cluster[2] != 0u))) {
     if (command) {
       command->recordResult = GPU_ERROR_INVALID_ARGUMENT;
     }
@@ -513,6 +592,7 @@ cuda_initCompute(GPUComputeApi *api) {
   api->destroyComputePipeline  = cuda_destroyComputePipeline;
   api->computeCommandEncoder   = cuda_computeCommandEncoder;
   api->setComputePipelineState = cuda_setComputePipeline;
+  api->pushConstants           = cuda_setComputePushConstants;
   api->buffer                  = cuda_setComputeBuffer;
   api->texture                 = cuda_setComputeTexture;
   api->dispatch                = cuda_dispatch;
