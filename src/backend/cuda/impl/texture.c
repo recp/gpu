@@ -16,6 +16,14 @@
 
 #include "../common.h"
 
+static CUresult
+cuda__createArray(GPUTextureCuda *native, const GPUCudaTexturePlan *plan) {
+  if (plan->mipmapped)
+    return native->driver->mipmappedArrayCreate(&native->mipmap, &plan->desc, plan->mipLevelCount);
+
+  return native->driver->array3DCreate(&native->array, &plan->desc);
+}
+
 static GPUResult
 cuda_createTexture(GPUDevice                  *__restrict device,
                    const GPUTextureCreateInfo *__restrict info,
@@ -61,10 +69,13 @@ cuda_createTexture(GPUDevice                  *__restrict device,
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
-  result = plan.mipmapped ? native->driver->mipmappedArrayCreate(&native->mipmap,
-                                                                 &plan.desc,
-                                                                 plan.mipLevelCount)
-                         : native->driver->array3DCreate(&native->array, &plan.desc);
+  result = cuda__createArray(native, &plan);
+
+  if (result == CUDA_ERROR_OUT_OF_MEMORY) {
+    cuda_reclaimMemory(deviceNative);
+    result = cuda__createArray(native, &plan);
+  }
+
   cuda_pop(native->driver);
 
   if (result != CUDA_SUCCESS) {
@@ -279,50 +290,57 @@ cuda_createTextureView(GPUTexture                     *__restrict texture,
 }
 
 static void
-cuda_destroyTextureView(GPUTextureView *__restrict view) {
+cuda__freeTextureView(void *context, void *owner) {
   GPUTextureViewCuda *native;
   GPUDeviceCuda      *device;
   uint32_t            i;
 
-  native = view ? view->_priv : NULL;
-  device = view && view->_texture ? cuda_device(view->_texture->device) : NULL;
+  device = context;
+  native = owner;
 
-  if (native && device
-      && cuda_push(native->driver, device->context) == GPU_OK) {
-#if defined(_WIN32) || defined(WIN32)
-    EnterCriticalSection(&native->lock);
-#else
-    pthread_mutex_lock(&native->lock);
-#endif
-
+  if ((native->cacheCount > 0u || native->surface) && cuda_push(native->driver, device->context) == GPU_OK) {
     for (i = 0u; i < native->cacheCount; i++) {
       (void)native->driver->texObjectDestroy(native->cache[i].texture);
     }
 
-    if (native->surface) {
+    if (native->surface)
       (void)native->driver->surfObjectDestroy(native->surface);
-    }
-#if defined(_WIN32) || defined(WIN32)
-    LeaveCriticalSection(&native->lock);
-#else
-    pthread_mutex_unlock(&native->lock);
-#endif
 
     cuda_pop(native->driver);
   }
 
-  if (native) {
 #if defined(_WIN32) || defined(WIN32)
-    DeleteCriticalSection(&native->lock);
+  DeleteCriticalSection(&native->lock);
 #else
-    pthread_mutex_destroy(&native->lock);
+  pthread_mutex_destroy(&native->lock);
 #endif
-    if (native->cacheDynamic) {
-      free(native->cache);
-    }
-  }
+
+  if (native->cacheDynamic)
+    free(native->cache);
 
   free(native);
+}
+
+/* a launch has its objects by value, and nothing says that they outlast a
+ * destroy while it runs */
+static void
+cuda_destroyTextureView(GPUTextureView *__restrict view) {
+  GPUTextureViewCuda *native;
+  GPUDeviceCuda      *device;
+
+  native = view ? view->_priv : NULL;
+  device = view && view->_texture ? cuda_device(view->_texture->device) : NULL;
+
+  if (native && device) {
+    cuda_endWrites(device);
+    gpuRetire(&device->retire,
+              device->queueList,
+              device->queueCount,
+              &native->retired,
+              native,
+              cuda__freeTextureView);
+  }
+
   free(view);
 }
 

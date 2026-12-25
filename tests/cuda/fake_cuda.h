@@ -58,7 +58,8 @@ typedef struct FakeTopology {
   int      computeMajor;                                 /* 0: 9.0 */
   int      computeMinor;
   uint32_t maxCluster;   /* the most groups that fit in one, as on a share of a device. 0: 8 */
-  bool     noManagement; /* NVML isn't there */
+  bool     noManagement;  /* NVML isn't there */
+  bool     noStreamFrees; /* a stream can't free memory */
 } FakeTopology;
 
 typedef struct FakeAccess {
@@ -113,7 +114,8 @@ typedef enum FakeOpKind {
   FAKE_OP_KERNEL = 1,
   FAKE_OP_RECORD = 2,
   FAKE_OP_WAIT   = 3,
-  FAKE_OP_FILL   = 4
+  FAKE_OP_FILL   = 4,
+  FAKE_OP_FREE   = 5
 } FakeOpKind;
 
 typedef struct FakeOp {
@@ -202,6 +204,24 @@ fakeCudaFailLaunch(uint32_t count);
 /* the next copy is */
 void
 fakeCudaFailCopy(void);
+/* the next free that a stream does */
+void
+fakeCudaFailFree(void);
+/* the next two streams are made at once: neither call returns before the other's is made */
+void
+fakeCudaMeetStreams(void);
+/* what a device has left for cuMemAlloc and arrays, as of now. UINT64_MAX: no end of it */
+void
+fakeCudaLimitMemory(uint64_t bytes);
+/* frees that wait for all there is */
+uint32_t
+fakeCudaFrees(void);
+/* the memory of a texture or surface object's array, for a kernel's describe */
+FakeAccess
+fakeCudaObject(uint64_t object, bool write);
+/* the texture and surface objects there are */
+uint32_t
+fakeCudaObjects(void);
 /* called once, right after the next launch of a kernel that waits for others:
  * what other threads could do before the next of them is given */
 void

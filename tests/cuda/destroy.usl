@@ -1,0 +1,16 @@
+struct Push {
+  factor: float
+}
+
+kern(8, 8, 1) painted(
+  image: image2d<rgba32float, read_write> #texture(0) #group(0),
+  color: texture2d<float> #texture(1) #group(0),
+  inout output: [float4] #buffer(2) #group(0),
+  push: Push #push_constant,
+  gid: uint2 #global_id
+) {
+  let texel = color.sample(.nearest, float2(0.5, 0.5)) + color.sample(.linear, float2(0.5, 0.5))
+
+  image.write(texel * push.factor, gid)
+  output[gid.y * 8u + gid.x] = texel
+}

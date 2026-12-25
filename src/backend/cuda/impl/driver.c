@@ -136,6 +136,7 @@ cuda__load(void) {
                      "cuDestroyExternalSemaphore");
   CUDA_LOAD_REQUIRED2(memAlloc, "cuMemAlloc_v2", "cuMemAlloc");
   CUDA_LOAD_REQUIRED2(memFree, "cuMemFree_v2", "cuMemFree");
+  CUDA_LOAD_OPTIONAL(memFreeAsync, "cuMemFreeAsync");
   CUDA_LOAD_OPTIONAL(memHostAlloc, "cuMemHostAlloc");
   CUDA_LOAD_OPTIONAL(memFreeHost, "cuMemFreeHost");
   cuda.memHostGetDevicePointer = (void *)cuda__symbol2(library,

@@ -62,6 +62,9 @@ static const double kMemoryBytesPerNs = 2000.0;
 static const double kCopyNs           = 1000.0;
 static const double kCallNs           = 300.0;
 
+/* the first 16 bits of a texture or surface object */
+static const uint64_t kObjectTag = 0x7e5fu;
+
 typedef struct CUctx_st {
   int      device;
   uint32_t retained;
@@ -90,6 +93,14 @@ typedef struct FakeAllocation {
   int                    device;
   bool                   portable;
 } FakeAllocation;
+
+/* of a texture or a surface: its handle says that it is one */
+typedef struct FakeObject {
+  struct FakeObject *next;
+  uint64_t           handle;
+  uint64_t           address; /* its array's memory */
+  uint64_t           size;
+} FakeObject;
 
 /* a level of a mipmapped one, or all there is */
 typedef struct CUarray_st {
@@ -143,6 +154,7 @@ struct FakeStreamOp {
   void (*work)(void *context); /* another library's */
   void             *workContext;
   CUDA_MEMCPY3D    *region; /* a copy's to an array */
+  FakeAllocation   *freed;
   void             *paramData;
   uint32_t         *clock; /* what came before it, by stream */
   FakeCall          call;
@@ -177,6 +189,7 @@ static struct {
   double          capacity[FAKE_RESOURCES];
   uint32_t        copying[FAKE_MAX_DEVICES];
   FakeAllocation *allocations;
+  FakeObject     *objects;
   FakeStreamOp   *head;
   FakeStreamOp   *tail;
   FakeStreamOp   *first;   /* the first not done yet */
@@ -210,8 +223,14 @@ static struct {
   uint32_t        tableWord;
   uint32_t        tableValue;
   uint32_t        live;
+  uint32_t        frees;
+  uint32_t        meeting; /* streams still to come before those made return */
+  uint64_t        objectCount; /* ever */
+  uint64_t        memoryUsed[FAKE_MAX_DEVICES];
+  uint64_t        memoryLimits[FAKE_MAX_DEVICES]; /* 0: none */
   bool            initialized;
   bool            failCopy;
+  bool            failFree;
   bool            hold;
   bool            rankLost;
 } fake = {.lock = PTHREAD_MUTEX_INITIALIZER, .done = PTHREAD_COND_INITIALIZER, .pinnedLeft = UINT32_MAX};
@@ -349,10 +368,32 @@ fakeReaches(const FakeContext *context, const FakeAllocation *allocation) {
   return allocation->device == context->device || (context->peers >> allocation->device & 1u) != 0u;
 }
 
+/* false: the device has no room for it */
+static bool
+fakeTakeMemory(size_t size, int device) {
+  bool taken;
+
+  if (device == FAKE_HOST)
+    return true;
+
+  pthread_mutex_lock(&fake.lock);
+  taken = fake.memoryLimits[device] == 0u || fake.memoryUsed[device] + size <= fake.memoryLimits[device];
+
+  if (taken)
+    fake.memoryUsed[device] += size;
+
+  pthread_mutex_unlock(&fake.lock);
+
+  return taken;
+}
+
 static void*
 fakeAllocate(size_t size, int device, bool portable) {
   FakeAllocation *allocation;
   size_t          i;
+
+  if (!fakeTakeMemory(size, device))
+    return NULL;
 
   if (!(allocation = calloc(1, sizeof(*allocation))) || posix_memalign((void **)&allocation->base, 4096u, size) != 0) {
     free(allocation);
@@ -405,6 +446,17 @@ fakeInUse(const FakeAllocation *allocation) {
   return false;
 }
 
+/* locked: it was taken from the list already */
+static void
+fakeGiveBack(FakeAllocation *allocation) {
+  if (allocation->device != FAKE_HOST)
+    fake.memoryUsed[allocation->device] -= allocation->size;
+
+  fake.live--;
+  free(allocation->base);
+  free(allocation);
+}
+
 /* waits: for all there is, as the free of the device's memory may */
 static CUresult
 fakeFree(const void *base, bool waits) {
@@ -413,8 +465,10 @@ fakeFree(const void *base, bool waits) {
 
   pthread_mutex_lock(&fake.lock);
 
-  if (waits)
+  if (waits) {
+    fake.frees++;
     fakeRunLocked();
+  }
 
   fake.slowCalls++;
 
@@ -426,10 +480,8 @@ fakeFree(const void *base, bool waits) {
       }
 
       *link = allocation->next;
-      fake.live--;
+      fakeGiveBack(allocation);
       pthread_mutex_unlock(&fake.lock);
-      free(allocation->base);
-      free(allocation);
       return CUDA_SUCCESS;
     }
   }
@@ -612,6 +664,8 @@ fakeFinishOp(uint32_t index) {
     for (i = 0u; i < op->call.accesses[0].size; i += sizeof(op->fill)) {
       memcpy((void *)(uintptr_t)(op->call.accesses[0].address + i), &op->fill, sizeof(op->fill));
     }
+  } else if (op->freed) {
+    fakeGiveBack(op->freed);
   } else if (op->kernel) {
     op->kernel->run(&op->call);
   } else if (op->work) {
@@ -784,16 +838,49 @@ fakeForget(void) {
   pthread_cond_broadcast(&fake.done);
 }
 
+/* locked: a millisecond for others, or less when something was done */
+static void
+fakeWaitMoment(void) {
+  struct timespec until;
+
+  clock_gettime(CLOCK_REALTIME, &until);
+  until.tv_nsec += 1000000;
+
+  if (until.tv_nsec >= 1000000000) {
+    until.tv_nsec -= 1000000000;
+    until.tv_sec++;
+  }
+
+  (void)pthread_cond_timedwait(&fake.done, &fake.lock, &until);
+}
+
+/* a wait returns early for others' work too: what is left of the patience is
+ * the clock's to say, not the count of waits */
+static uint64_t
+fakePatienceEnd(void) {
+  struct timespec now;
+
+  clock_gettime(CLOCK_MONOTONIC, &now);
+
+  return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u + FAKE_PATIENCE_MS;
+}
+
+static bool
+fakeImpatient(uint64_t end) {
+  return fakePatienceEnd() >= end + FAKE_PATIENCE_MS;
+}
+
 /* locked: until what stream or event was given is done, or with both NULL
  * everything. what doesn't end gets some time for the host to end it, and is
  * an error then */
 static void
 fakeRunFor(const FakeStream *stream, const FakeEvent *event) {
-  struct timespec until;
-  uint32_t        waited;
+  uint64_t end;
 
-  for (waited = 0u; fake.head; waited++) {
-    if (fakeRunSome() || waited == FAKE_PATIENCE_MS) {
+  end = fakePatienceEnd();
+
+  while (fake.head) {
+    if (fakeRunSome() || fakeImpatient(end)) {
       fakeForget();
       return;
     }
@@ -801,15 +888,7 @@ fakeRunFor(const FakeStream *stream, const FakeEvent *event) {
     if ((stream && (!stream->last || stream->last->done)) || (event && (!event->op || event->op->done)))
       return;
 
-    clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_nsec += 1000000;
-
-    if (until.tv_nsec >= 1000000000) {
-      until.tv_nsec -= 1000000000;
-      until.tv_sec++;
-    }
-
-    (void)pthread_cond_timedwait(&fake.done, &fake.lock, &until);
+    fakeWaitMoment();
   }
 }
 
@@ -1141,6 +1220,9 @@ cuDeviceGetAttribute(int *value, int attribute, CUdevice device) {
     case CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING:
       *value = 1;
       break;
+    case CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED:
+      *value = !fake.topology.noStreamFrees;
+      break;
     case CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH:
     case CU_DEVICE_ATTRIBUTE_TENSOR_MAP_ACCESS:
       *value = fake.topology.computeMajor >= 9;
@@ -1287,6 +1369,7 @@ FAKE_API
 CUresult
 cuStreamCreateWithPriority(CUstream *stream, unsigned int flags, int priority) {
   FakeStream *native;
+  uint64_t    end;
   uint32_t    index;
 
   (void)flags;
@@ -1307,6 +1390,18 @@ cuStreamCreateWithPriority(CUstream *stream, unsigned int flags, int priority) {
   fake.streamUsed[index] = true;
   fake.live++;
   fake.slowCalls++;
+
+  if (fake.meeting > 0u) {
+    fake.meeting--;
+    pthread_cond_broadcast(&fake.done);
+
+    end = fakePatienceEnd();
+
+    while (fake.meeting > 0u && !fakeImpatient(end)) {
+      fakeWaitMoment();
+    }
+  }
+
   pthread_mutex_unlock(&fake.lock);
 
   native->context  = fakeCurrent();
@@ -1326,8 +1421,17 @@ cuStreamCreate(CUstream *stream, unsigned int flags) {
 FAKE_API
 CUresult
 cuStreamDestroy_v2(CUstream stream) {
+  FakeStreamOp *op;
+
+  /* its own work is done first; the others' isn't waited for */
   pthread_mutex_lock(&fake.lock);
-  fakeRunLocked();
+  fakeRunFor(stream, NULL);
+
+  for (op = fake.head; op; op = op->next) {
+    if (op->stream == stream)
+      op->stream = NULL;
+  }
+
   fake.streamUsed[stream->index] = false;
   fake.live--;
   pthread_mutex_unlock(&fake.lock);
@@ -1481,6 +1585,56 @@ FAKE_API
 CUresult
 cuMemFree_v2(CUdeviceptr address) {
   return fakeFree((const void *)(uintptr_t)address, true);
+}
+
+/* in the stream's order. here nothing may use the memory any more, and no
+ * other work may be before it, that would keep the memory for as long */
+FAKE_API
+CUresult
+cuMemFreeAsync(CUdeviceptr address, CUstream stream) {
+  FakeAllocation **link;
+  FakeAllocation  *allocation;
+  FakeStreamOp    *op;
+
+  pthread_mutex_lock(&fake.lock);
+
+  if (!fakeStreamValid(stream, "a free")) {
+    pthread_mutex_unlock(&fake.lock);
+    return FAKE_INVALID_HANDLE;
+  }
+
+  if (fake.failFree) {
+    fake.failFree = false;
+    pthread_mutex_unlock(&fake.lock);
+    return FAKE_NOT_SUPPORTED;
+  }
+
+  for (link = &fake.allocations; (allocation = *link); link = &allocation->next) {
+    if (allocation->base == (const uint8_t *)(uintptr_t)address)
+      break;
+  }
+
+  if (!allocation || fake.topology.noStreamFrees) {
+    fakeError(allocation ? "a stream can't free memory here" : "a stream freed memory that isn't there");
+    pthread_mutex_unlock(&fake.lock);
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  if (fakeInUse(allocation))
+    fakeError("a stream freed memory that is still in use");
+
+  for (op = stream->last; op && !op->done; op = op->previous) {
+    if (!op->freed)
+      fakeError("a free is behind other work");
+  }
+
+  *link                = allocation->next;
+  op                   = fakeGive(stream, FAKE_OP_FREE, NULL);
+  op->freed            = allocation;
+  op->call.nanoseconds = kCopyNs;
+  pthread_mutex_unlock(&fake.lock);
+
+  return CUDA_SUCCESS;
 }
 
 FAKE_API
@@ -2228,6 +2382,160 @@ cuTensorMapEncodeTiled(CUtensorMap    *map,
   return CUDA_SUCCESS;
 }
 
+/* texture and surface objects, by value in a launch's parameters */
+
+static uint64_t
+fakeObjectParam(const FakeCall *call, uint32_t index) {
+  uint64_t value;
+
+  if (call->paramSizes[index] != sizeof(value))
+    return 0u;
+
+  memcpy(&value, call->params[index], sizeof(value));
+
+  return value >> 48u == kObjectTag ? value : 0u;
+}
+
+/* locked */
+static FakeObject**
+fakeFindObject(uint64_t handle) {
+  FakeObject **link;
+
+  for (link = &fake.objects; *link && (*link)->handle != handle; link = &(*link)->next) {}
+
+  return link;
+}
+
+/* locked */
+static bool
+fakeObjectsValid(const FakeCall *call) {
+  uint64_t handle;
+  uint32_t i;
+
+  for (i = 0u; i < call->paramCount; i++) {
+    if ((handle = fakeObjectParam(call, i)) != 0u && !*fakeFindObject(handle))
+      return false;
+  }
+
+  return true;
+}
+
+static CUresult
+fakeCreateObject(uint64_t *outHandle, const CUDA_RESOURCE_DESC *desc) {
+  const FakeArray *array;
+  FakeObject      *object;
+
+  if (!fakeCurrent() || !(object = calloc(1, sizeof(*object))))
+    return CUDA_ERROR_INVALID_VALUE;
+
+  /* the levels are one allocation, that begins with the first */
+  array           = desc->resType == CU_RESOURCE_TYPE_ARRAY ? desc->res.array.hArray
+                                                            : &desc->res.mipmap.hMipmappedArray->levels[0];
+  object->address = (uint64_t)(uintptr_t)array->base;
+  object->size    = (uint64_t)array->rowBytes * array->height * array->depth;
+
+  pthread_mutex_lock(&fake.lock);
+  object->handle = kObjectTag << 48u | ++fake.objectCount;
+  object->next   = fake.objects;
+  fake.objects   = object;
+  *outHandle     = object->handle;
+  fake.live++;
+  pthread_mutex_unlock(&fake.lock);
+
+  return CUDA_SUCCESS;
+}
+
+static CUresult
+fakeDestroyObject(uint64_t handle) {
+  const FakeStreamOp *op;
+  FakeObject        **link;
+  FakeObject         *object;
+  uint32_t            i;
+
+  pthread_mutex_lock(&fake.lock);
+  link = fakeFindObject(handle);
+
+  if (!(object = *link)) {
+    fakeError("destroyed a texture or surface object that isn't there");
+    pthread_mutex_unlock(&fake.lock);
+    return FAKE_INVALID_HANDLE;
+  }
+
+  for (op = fake.head; op; op = op->next) {
+    for (i = 0u; !op->done && op->kernel && i < op->call.paramCount; i++) {
+      if (fakeObjectParam(&op->call, i) == handle)
+        fakeError("destroyed a texture or surface object that is still in use");
+    }
+  }
+
+  *link = object->next;
+  fake.live--;
+  pthread_mutex_unlock(&fake.lock);
+  free(object);
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuSurfObjectCreate(CUsurfObject *surface, const CUDA_RESOURCE_DESC *desc) {
+  return fakeCreateObject(surface, desc);
+}
+
+FAKE_API
+CUresult
+cuSurfObjectDestroy(CUsurfObject surface) {
+  return fakeDestroyObject(surface);
+}
+
+FAKE_API
+CUresult
+cuTexObjectCreate(CUtexObject                   *texture,
+                  const CUDA_RESOURCE_DESC      *resourceDesc,
+                  const CUDA_TEXTURE_DESC       *textureDesc,
+                  const CUDA_RESOURCE_VIEW_DESC *resourceViewDesc) {
+  (void)textureDesc;
+  (void)resourceViewDesc;
+
+  return fakeCreateObject(texture, resourceDesc);
+}
+
+FAKE_API
+CUresult
+cuTexObjectDestroy(CUtexObject texture) {
+  return fakeDestroyObject(texture);
+}
+
+/* in a describe, so locked */
+FAKE_API
+FakeAccess
+fakeCudaObject(uint64_t handle, bool write) {
+  const FakeObject *object;
+
+  if (!(object = *fakeFindObject(handle)))
+    return (FakeAccess){0};
+
+  return (FakeAccess){.address = object->address, .size = object->size, .write = write};
+}
+
+FAKE_API
+uint32_t
+fakeCudaObjects(void) {
+  const FakeObject *object;
+  uint32_t          count;
+
+  pthread_mutex_lock(&fake.lock);
+  count = 0u;
+
+  for (object = fake.objects; object; object = object->next) {
+    count++;
+  }
+
+  pthread_mutex_unlock(&fake.lock);
+
+  return count;
+}
+
 static CUresult
 fakeLaunch(const FakeEntry *entry,
            const uint32_t  *grid,
@@ -2285,9 +2593,8 @@ fakeLaunch(const FakeEntry *entry,
     return FAKE_NOT_FOUND;
   }
 
-  op         = fakeGive(stream, FAKE_OP_KERNEL, NULL);
-  op->kernel = kernel;
-  size       = 0u;
+  op   = fakeGive(stream, FAKE_OP_KERNEL, NULL);
+  size = 0u;
 
   for (i = 0u; i < entry->paramCount; i++) {
     size += (entry->paramSizes[i] + 15u) & ~15u;
@@ -2303,6 +2610,13 @@ fakeLaunch(const FakeEntry *entry,
     data += (entry->paramSizes[i] + 15u) & ~15u;
   }
 
+  if (!fakeObjectsValid(&op->call)) {
+    fakeError("%s launched with a texture or surface object that isn't there", entry->name);
+    pthread_mutex_unlock(&fake.lock);
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  op->kernel = kernel;
   memcpy(op->call.grid, grid, sizeof(op->call.grid));
   memcpy(op->call.block, block, sizeof(op->call.block));
   memcpy(op->call.cluster, cluster, sizeof(op->call.cluster));
@@ -2349,6 +2663,48 @@ fakeCudaFailCopy(void) {
   pthread_mutex_lock(&fake.lock);
   fake.failCopy = true;
   pthread_mutex_unlock(&fake.lock);
+}
+
+FAKE_API
+void
+fakeCudaFailFree(void) {
+  pthread_mutex_lock(&fake.lock);
+  fake.failFree = true;
+  pthread_mutex_unlock(&fake.lock);
+}
+
+FAKE_API
+void
+fakeCudaMeetStreams(void) {
+  pthread_mutex_lock(&fake.lock);
+  fake.meeting = 2u;
+  pthread_mutex_unlock(&fake.lock);
+}
+
+FAKE_API
+void
+fakeCudaLimitMemory(uint64_t bytes) {
+  uint32_t i;
+
+  pthread_mutex_lock(&fake.lock);
+
+  for (i = 0u; i < FAKE_MAX_DEVICES; i++) {
+    fake.memoryLimits[i] = bytes == UINT64_MAX ? 0u : fake.memoryUsed[i] + bytes;
+  }
+
+  pthread_mutex_unlock(&fake.lock);
+}
+
+FAKE_API
+uint32_t
+fakeCudaFrees(void) {
+  uint32_t count;
+
+  pthread_mutex_lock(&fake.lock);
+  count = fake.frees;
+  pthread_mutex_unlock(&fake.lock);
+
+  return count;
 }
 
 FAKE_API
@@ -2535,8 +2891,3 @@ cuOccupancyMaxActiveClusters(int *count, CUfunction function, const CUlaunchConf
 #define FAKE_UNSUPPORTED(name)                                                \
   FAKE_API CUresult name(void);                                               \
   FAKE_API CUresult name(void) { return FAKE_NOT_SUPPORTED; }
-
-FAKE_UNSUPPORTED(cuSurfObjectCreate)
-FAKE_UNSUPPORTED(cuSurfObjectDestroy)
-FAKE_UNSUPPORTED(cuTexObjectCreate)
-FAKE_UNSUPPORTED(cuTexObjectDestroy)

@@ -17,8 +17,8 @@
 /* small buffers placed in ranges of shared blocks, the device's or pinned
  * ones (api/suballoc): one driver allocation a block, not a buffer. a range
  * goes back once the work given before its destroy finished (the device's
- * retire list, api/retire_internal.h), as cuMemFree waits for the device;
- * the destroy doesn't wait. GPU_RESOURCE_POOL=0 turns the pool off. */
+ * retire list, api/retire_internal.h); the destroy doesn't wait.
+ * GPU_RESOURCE_POOL=0 turns the pool off. */
 
 #include "../common.h"
 #include "../../../api/suballoc_internal.h"
@@ -77,7 +77,7 @@ cuda__poolDestroyBlock(void *user, uint32_t key, uint64_t handle, void *mapped) 
     if (key == CUDA_POOL_HOST) {
       (void)native->driver->memFreeHost(mapped);
     } else {
-      (void)native->driver->memFree((CUdeviceptr)handle);
+      cuda_freeMemory(native, (CUdeviceptr)handle);
     }
 
     cuda_pop(native->driver);

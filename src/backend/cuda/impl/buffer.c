@@ -69,6 +69,81 @@ cuda_allocHost(GPUDeviceCuda *native, uint64_t size, void **outHost, CUdeviceptr
   return host != NULL;
 }
 
+static bool
+cuda__working(const GPUDeviceCuda *native) {
+  const GPURetireQueue *retire;
+  uint32_t              i;
+
+  for (i = 0u; i < native->queueCount; i++) {
+    retire = &native->queues[i].queue._retire;
+
+    if (gpuRetireLoad(&retire->given) > gpuRetireLoad(&retire->done))
+      return true;
+  }
+
+  return false;
+}
+
+/* the stream that frees, or NULL: nothing needed it yet */
+static CUstream
+cuda__madeFreeStream(GPUDeviceCuda *native) {
+#if defined(_WIN32) || defined(WIN32)
+  return InterlockedCompareExchangePointer((void *volatile *)&native->freeStream, NULL, NULL);
+#else
+  return __atomic_load_n(&native->freeStream, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static CUstream
+cuda__freeStream(GPUDeviceCuda *native) {
+  CUstream stream;
+  CUstream seen;
+
+  seen = cuda__madeFreeStream(native);
+
+  if (seen || native->driver->streamCreate(&stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS)
+    return seen;
+
+#if defined(_WIN32) || defined(WIN32)
+  seen = InterlockedCompareExchangePointer((void *volatile *)&native->freeStream, stream, NULL);
+#else
+  (void)__atomic_compare_exchange_n(&native->freeStream, &seen, stream, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+#endif
+
+  if (!seen)
+    return stream;
+
+  /* another thread's was first */
+  (void)native->driver->streamDestroy(stream);
+
+  return seen;
+}
+
+/* cuMemFree can wait for all the work of the context, here often on a queue's
+ * completion thread, whose next fences would be late. a stream's free waits
+ * for what is before it on the stream: nothing, on one of its own */
+void
+cuda_freeMemory(GPUDeviceCuda *native, CUdeviceptr address) {
+  CUstream stream;
+
+  if (native->streamFrees && cuda__working(native) && (stream = cuda__freeStream(native))
+      && native->driver->memFreeAsync(address, stream) == CUDA_SUCCESS) {
+    return;
+  }
+
+  (void)native->driver->memFree(address);
+}
+
+void
+cuda_reclaimMemory(GPUDeviceCuda *native) {
+  CUstream stream;
+
+  cuda_trimResourcePool(native, false);
+
+  if ((stream = cuda__madeFreeStream(native)))
+    (void)native->driver->streamSynchronize(stream);
+}
+
 /* host memory for what the host reads (HOST_READ), or for what only it can
  * write (COPY_SRC and nothing else): copies have no transfer of their own
  * between the two. false: neither, or there is none */
@@ -153,6 +228,12 @@ cuda_createBuffer(GPUDevice                 *__restrict device,
   }
 
   result = native->driver->memAlloc(&native->address, (size_t)info->sizeBytes);
+
+  if (result == CUDA_ERROR_OUT_OF_MEMORY) {
+    cuda_reclaimMemory(deviceNative);
+    result = native->driver->memAlloc(&native->address, (size_t)info->sizeBytes);
+  }
+
   cuda_pop(native->driver);
 
   if (result != CUDA_SUCCESS) {
@@ -170,7 +251,7 @@ cuda_createBuffer(GPUDevice                 *__restrict device,
 }
 
 static void
-cuda__freeHost(void *context, void *owner) {
+cuda__freeBuffer(void *context, void *owner) {
   GPUDeviceCuda *device;
   GPUBufferCuda *native;
 
@@ -178,7 +259,16 @@ cuda__freeHost(void *context, void *owner) {
   native = owner;
 
   if (cuda_push(device->driver, device->context) == GPU_OK) {
-    (void)device->driver->memFreeHost(native->host);
+    if (native->host) {
+      (void)device->driver->memFreeHost(native->host);
+    } else if (native->externalMemory) {
+      /* what is mapped from it goes by cuMemFree and before it */
+      (void)device->driver->memFree(native->address);
+      (void)device->driver->destroyExternalMemory(native->externalMemory);
+    } else {
+      cuda_freeMemory(device, native->address);
+    }
+
     cuda_pop(device->driver);
   }
 
@@ -193,38 +283,15 @@ cuda_destroyBuffer(GPUBuffer *__restrict buffer) {
   native = buffer ? buffer->_priv : NULL;
   device = buffer ? cuda_device(buffer->device) : NULL;
 
-  if (native && native->group) {
+  if (!native || !device || native->group) {
     free(native);
-    free(buffer);
-    return;
-  }
-
-  if (native && device && native->poolBlock) {
+  } else if (native->poolBlock) {
     cuda_poolRelease(device, native);
-    free(buffer);
-    return;
-  }
-
-  /* its free isn't said to wait for the device, as cuMemFree's is */
-  if (native && device && native->host) {
+  } else {
     cuda_endWrites(device);
-    gpuRetire(&device->retire, device->queueList, device->queueCount, &native->retired, native, cuda__freeHost);
-    free(buffer);
-    return;
+    gpuRetire(&device->retire, device->queueList, device->queueCount, &native->retired, native, cuda__freeBuffer);
   }
 
-  if (native && device
-      && cuda_push(native->driver, device->context) == GPU_OK) {
-    (void)native->driver->memFree(native->address);
-
-    if (native->externalMemory && native->driver->destroyExternalMemory) {
-      (void)native->driver->destroyExternalMemory(native->externalMemory);
-    }
-
-    cuda_pop(native->driver);
-  }
-
-  free(native);
   free(buffer);
 }
 

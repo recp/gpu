@@ -93,6 +93,7 @@ typedef struct GPUAdapterCuda {
   int      clusterLaunch;
   int      tensorMaps;
   int      syncDomains;
+  int      memoryPools;
 } GPUAdapterCuda;
 
 typedef struct GPUBufferCuda {
@@ -103,7 +104,7 @@ typedef struct GPUBufferCuda {
   void               *host;      /* pinned and device-mapped (HOST_READ, or only COPY_SRC), or NULL */
   uint64_t            poolOffset;
   uint64_t            poolSize;
-  GPURetired          retired; /* a pooled range or host memory waits here for the work using it */
+  GPURetired          retired; /* waits here for the work using it */
   GPUDeviceGroupCuda *group;   /* a handle to the memory of the group's device owner, or NULL: its own */
   uint32_t            owner;
   uint32_t            contentsSize; /* of the uniform data's copy, 0: none, or the device may have written the data */
@@ -136,6 +137,7 @@ typedef struct GPUTextureViewCuda {
   CUDA_RESOURCE_VIEW_DESC  resourceView;
   CUarray                  array;
   CUsurfObject             surface;
+  GPURetired               retired; /* its objects wait here for the work using them */
   uint32_t                 cacheCount;
   uint32_t                 cacheCapacity;
   bool                     cacheDynamic;
@@ -337,13 +339,15 @@ typedef struct GPUDeviceCuda {
   struct GPUSubAllocator *resourcePool; /* NULL: every buffer its own memory */
   GPURetireList           retire;       /* what was destroyed while in use */
   GPUQueue               *queueList[CUDA_MAX_QUEUE_COUNT]; /* queues[i].queue */
-  uint32_t      maxBlockDim[3];
-  uint32_t      maxGridDim[3];
-  uint32_t      queueCount;
-  uint32_t      maxThreadsPerBlock;
-  bool          clusterLaunch;
-  bool          tensorMaps;
-  bool          remoteDomain; /* a launch can keep its stores apart from the others' */
+  CUstream                freeStream; /* for cuda_freeMemory alone, made when it is first needed (atomic) */
+  uint32_t                maxBlockDim[3];
+  uint32_t                maxGridDim[3];
+  uint32_t                queueCount;
+  uint32_t                maxThreadsPerBlock;
+  bool                    clusterLaunch;
+  bool                    tensorMaps;
+  bool                    remoteDomain; /* a launch can keep its stores apart from the others' */
+  bool                    streamFrees;  /* a stream can free memory */
 } GPUDeviceCuda;
 
 /* small buffers in pooled blocks (impl/pool.c) */
@@ -356,6 +360,14 @@ cuda_trimResourcePool(GPUDeviceCuda *native, bool keepNewest);
 
 void
 cuda_trimDevice(GPUDevice *__restrict device, GPUTrimFlags flags);
+/* memory of cuMemAlloc that no work uses any more, without a wait for the work
+ * there is. both are in the device's context */
+void
+cuda_freeMemory(GPUDeviceCuda *native, CUdeviceptr address);
+/* memory ran out: empty blocks go back, and what is being freed is by the time
+ * it returns. nothing else is waited for */
+void
+cuda_reclaimMemory(GPUDeviceCuda *native);
 /* key: CUDA_POOL_DEVICE or CUDA_POOL_HOST */
 bool
 cuda_poolAllocate(GPUDeviceCuda *native, uint32_t key, uint64_t size, GPUBufferCuda *buffer);

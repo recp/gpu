@@ -378,6 +378,9 @@ cuda_getAvailableAdapters(GPUInstance *__restrict inst,
     (void)driver->deviceGetAttribute(&candidate.syncDomains,
                                      CU_DEVICE_ATTRIBUTE_MEM_SYNC_DOMAIN_COUNT,
                                      candidate.device);
+    (void)driver->deviceGetAttribute(&candidate.memoryPools,
+                                     CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED,
+                                     candidate.device);
 
     adapter = calloc(1, sizeof(*adapter));
     native  = malloc(sizeof(*native));
@@ -774,6 +777,7 @@ cuda_createDevice(GPUAdapter   *__restrict adapter,
                                && adapterNative->driver->functionGetAttribute;
   native->tensorMaps         = adapterNative->tensorMaps != 0 && adapterNative->driver->tensorMapEncodeTiled;
   native->remoteDomain       = adapterNative->syncDomains > 1 && adapterNative->driver->launchKernelEx;
+  native->streamFrees        = adapterNative->memoryPools != 0 && adapterNative->driver->memFreeAsync;
 
   for (uint32_t i = 0u; i < 3u; i++) {
     native->maxBlockDim[i] = (uint32_t)adapterNative->maxBlockDim[i];
@@ -936,6 +940,11 @@ cuda_destroyDevice(GPUDevice *__restrict device) {
   }
 
   gpuRetireDestroy(&native->retire);
+
+  if (native->freeStream && cuda_push(native->driver, native->context) == GPU_OK) {
+    (void)native->driver->streamDestroy(native->freeStream);
+    cuda_pop(native->driver);
+  }
 
   (void)native->driver->primaryCtxRelease(native->cudaDevice);
   free(native->queues);

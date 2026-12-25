@@ -354,6 +354,7 @@ enum {
   CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING       = 41,
   CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75,
   CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76,
+  CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED   = 115,
   CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH           = 120,
   CU_DEVICE_ATTRIBUTE_MEM_SYNC_DOMAIN_COUNT    = 126,
   CU_DEVICE_ATTRIBUTE_TENSOR_MAP_ACCESS        = 127,
@@ -461,6 +462,7 @@ typedef struct GPUCUDA {
   CUresult (CUDA_CALL *destroyExternalSemaphore)(CUexternalSemaphore externalSemaphore);
   CUresult (CUDA_CALL *memAlloc)(CUdeviceptr *address, size_t sizeBytes);
   CUresult (CUDA_CALL *memFree)(CUdeviceptr address);
+  CUresult (CUDA_CALL *memFreeAsync)(CUdeviceptr address, CUstream stream);
   CUresult (CUDA_CALL *memHostAlloc)(void **host, size_t sizeBytes, unsigned int flags);
   CUresult (CUDA_CALL *memFreeHost)(void *host);
   CUresult (CUDA_CALL *memHostGetDevicePointer)(CUdeviceptr *address, void *host, unsigned int flags);
