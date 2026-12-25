@@ -236,7 +236,7 @@ GPUCreateCollectiveEXT(GPUDeviceGroupEXT                *group,
           && info->chain.sType != GPU_STRUCTURE_TYPE_COLLECTIVE_CREATE_INFO_EXT)
       || (info->chain.structSize != 0u && info->chain.structSize < sizeof(*info))
       || (uint32_t)info->op > GPU_COLLECTIVE_BROADCAST_EXT || (uint32_t)info->reduceOp > GPU_COLLECTIVE_MAX_EXT
-      || (uint32_t)info->algorithm > GPU_COLLECTIVE_LIBRARY_EXT || (bits = tensorDataTypeBits(info->dataType)) == 0u
+      || (uint32_t)info->algorithm > GPU_COLLECTIVE_EXCHANGE_EXT || (bits = tensorDataTypeBits(info->dataType)) == 0u
       || info->elementCount > UINT64_MAX / 8u / bits / group->rankCount
       || info->elementCount * bits % 8u != 0u
       || (info->op == GPU_COLLECTIVE_BROADCAST_EXT && info->root >= group->rankCount)) {
@@ -247,7 +247,7 @@ GPUCreateCollectiveEXT(GPUDeviceGroupEXT                *group,
   block   = info->elementCount * bits / 8u;
   remote  = deviceGroupRemote(group);
 
-  if ((remote && (info->algorithm == GPU_COLLECTIVE_DIRECT_EXT || info->algorithm == GPU_COLLECTIVE_RING_EXT))
+  if ((remote && info->algorithm != GPU_COLLECTIVE_AUTO_EXT && info->algorithm != GPU_COLLECTIVE_LIBRARY_EXT)
       || info->chain.pNext || !group->api->deviceGroup.createCollective
       || (reduces && !collectiveTypeReduces(info->dataType, info->reduceOp))) {
     return GPU_ERROR_UNSUPPORTED;
@@ -289,6 +289,7 @@ GPUCreateCollectiveEXT(GPUDeviceGroupEXT                *group,
   planInfo.op         = info->op;
   planInfo.algorithm  = remote ? GPU_COLLECTIVE_LIBRARY_EXT : info->algorithm;
   planInfo.kernelCopy = !reduces && collectiveKernelCopies(group, info, block);
+  planInfo.exchange   = group->exchange;
 
   result = collectivePlan(&planInfo, &collective->plan);
   free(costs);

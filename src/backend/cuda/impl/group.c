@@ -16,6 +16,10 @@
 
 #include "../group.h"
 
+enum {
+  CUDA_EXCHANGE_DRIVER_VERSION = 12040 /* PTX 8.4: a store of 128 bits, for all devices to see */
+};
+
 static GPUCudaLock cudaOrder = CUDA_LOCK_INIT;
 
 static void
@@ -309,6 +313,8 @@ cuda_createDeviceGroup(GPUDeviceGroupEXT *group, const GPUDeviceWorldIdEXT *worl
   native->deviceCount = count;
   group->_priv        = native;
   group->concurrent   = cuda__concurrent(group);
+  group->exchange     = group->concurrent && native->driver->driverVersion >= CUDA_EXCHANGE_DRIVER_VERSION
+                        && native->driver->memsetD32Async && native->driver->memHostAlloc;
 
   for (i = 0u; i < count; i++) {
     uuids[i] = cuda_adapter(group->devices[i]->adapter)->uuid;

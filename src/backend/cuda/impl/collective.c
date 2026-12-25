@@ -26,7 +26,13 @@ enum {
   CUDA_REDUCE_BLOCK_SIZE  = 256u, /* the kernels' workgroup */
   CUDA_REDUCE_VECTOR      = 4u,   /* elements a thread takes */
   CUDA_REDUCE_PARAM_COUNT = GPU_COLLECTIVE_FAN * 2u + 1u,
-  CUDA_LIBRARY_ERROR      = 1 /* the library's number for a failed driver call */
+  CUDA_LIBRARY_ERROR      = 1, /* the library's number for a failed driver call */
+
+  CUDA_EXCHANGE_PARAM_COUNT = GPU_COLLECTIVE_FAN + 5u,
+  /* a kernel keeps its place while it waits, so all that can run at once have to fit: the driver starts from 32
+   * queues at most, and a processor holds eight of these workgroups */
+  CUDA_EXCHANGE_MAX_GROUPS = 64u,
+  CUDA_EXCHANGE_PROCESSORS = 4 /* to a workgroup, at least */
 };
 
 typedef struct GPUCudaReduceKernel {
@@ -45,12 +51,27 @@ typedef struct GPUCudaReducePush {
   float    scale;
 } GPUCudaReducePush;
 
+/* exchange.usl's */
+typedef struct GPUCudaExchangePush {
+  uint32_t words;
+  uint32_t slot; /* a rank's place in the scratch, in elements */
+  uint32_t rank;
+  uint32_t ranks;
+  uint32_t threads;
+  uint32_t round;
+  float    scale;
+} GPUCudaExchangePush;
+
 typedef struct GPUCudaCollective {
   CUfunction   *functions; /* each rank's kernel */
   CUdeviceptr  *addresses; /* the plan's refs */
   GPUCudaStage **stages;   /* a step's copy goes through, or NULL */
   uint32_t     *owners;    /* the rank a mark is recorded by */
   bool         *follows;   /* a step's lane was last on something else than its stage */
+  uint32_t     *stop;      /* an exchange's, in host memory: kernels that wait give up where it is set */
+  uint32_t      round;     /* an exchange's submits so far */
+  uint32_t      groupCount;
+  bool          cleared;   /* its scratch */
   uint32_t      elementBytes;
   float         scale;
   CUevent       marks[];
@@ -59,7 +80,7 @@ typedef struct GPUCudaCollective {
 #define CUDA_REDUCE_KERNEL(name, ptx, type, op) \
   {name, ptx, sizeof(ptx) - 1u, GPU_TENSOR_DATA_TYPE_##type##_EXT, GPU_COLLECTIVE_##op##_EXT}
 
-static const GPUCudaReduceKernel cudaReduceKernels[CUDA_REDUCE_KERNEL_COUNT] = {
+static const GPUCudaReduceKernel cudaReduceKernels[CUDA_COLLECTIVE_KERNEL_COUNT] = {
   CUDA_REDUCE_KERNEL("sum_f32",  cuda__sumF32,  F32,  SUM),
   CUDA_REDUCE_KERNEL("sum_f16",  cuda__sumF16,  F16,  SUM),
   CUDA_REDUCE_KERNEL("sum_bf16", cuda__sumBF16, BF16, SUM),
@@ -69,11 +90,21 @@ static const GPUCudaReduceKernel cudaReduceKernels[CUDA_REDUCE_KERNEL_COUNT] = {
   CUDA_REDUCE_KERNEL("min_u32",  cuda__minU32,  U32,  MIN),
   CUDA_REDUCE_KERNEL("max_f32",  cuda__maxF32,  F32,  MAX),
   CUDA_REDUCE_KERNEL("max_i32",  cuda__maxI32,  I32,  MAX),
-  CUDA_REDUCE_KERNEL("max_u32",  cuda__maxU32,  U32,  MAX)
+  CUDA_REDUCE_KERNEL("max_u32",  cuda__maxU32,  U32,  MAX),
+  CUDA_REDUCE_KERNEL("exchange_sum_f32",  cuda__exchangeSumF32,  F32,  SUM),
+  CUDA_REDUCE_KERNEL("exchange_sum_f16",  cuda__exchangeSumF16,  F16,  SUM),
+  CUDA_REDUCE_KERNEL("exchange_sum_bf16", cuda__exchangeSumBF16, BF16, SUM),
+  CUDA_REDUCE_KERNEL("exchange_sum_u32",  cuda__exchangeSumU32,  U32,  SUM),
+  CUDA_REDUCE_KERNEL("exchange_min_f32",  cuda__exchangeMinF32,  F32,  MIN),
+  CUDA_REDUCE_KERNEL("exchange_min_i32",  cuda__exchangeMinI32,  I32,  MIN),
+  CUDA_REDUCE_KERNEL("exchange_min_u32",  cuda__exchangeMinU32,  U32,  MIN),
+  CUDA_REDUCE_KERNEL("exchange_max_f32",  cuda__exchangeMaxF32,  F32,  MAX),
+  CUDA_REDUCE_KERNEL("exchange_max_i32",  cuda__exchangeMaxI32,  I32,  MAX),
+  CUDA_REDUCE_KERNEL("exchange_max_u32",  cuda__exchangeMaxU32,  U32,  MAX)
 };
 
-/* the index of the kernel for the collective's elements, or
- * CUDA_REDUCE_KERNEL_COUNT. one that only moves data takes it as words */
+/* the index of the kernel for the collective's elements. one that only moves
+ * data takes it as words */
 static uint32_t
 cuda__reduceKernel(const GPUCollectiveEXT *collective) {
   GPUCollectiveReduceOpEXT op;
@@ -94,7 +125,7 @@ cuda__reduceKernel(const GPUCollectiveEXT *collective) {
       break;
   }
 
-  return i;
+  return i + (collective->plan.algorithm == GPU_COLLECTIVE_EXCHANGE_EXT ? CUDA_REDUCE_KERNEL_COUNT : 0u);
 }
 
 /* the group's lock is held */
@@ -288,6 +319,54 @@ cuda__createMarks(GPUCollectiveEXT *collective) {
   return GPU_OK;
 }
 
+/* how wide its kernels are, and their stop */
+static GPUResult
+cuda__prepareExchange(GPUCollectiveEXT *collective) {
+  GPUDevice         *device;
+  GPUCudaCollective *native;
+  GPUCUDA           *driver;
+  void              *stop;
+  CUresult           result;
+  uint32_t           threads;
+  uint32_t           limit;
+  uint32_t           i;
+  int                processors;
+
+  native = collective->_priv;
+  driver = cuda_group(collective->group)->driver;
+  device = collective->group->devices[0];
+  limit  = CUDA_EXCHANGE_MAX_GROUPS;
+
+  for (i = 0u; i < collective->plan.rankCount; i++) {
+    processors = 0;
+    (void)driver->deviceGetAttribute(&processors,
+                                     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                                     cuda_adapter(collective->group->devices[i]->adapter)->device);
+    processors /= CUDA_EXCHANGE_PROCESSORS;
+    limit       = processors < (int)limit ? (uint32_t)(processors > 1 ? processors : 1) : limit;
+  }
+
+  threads            = (uint32_t)(collective->plan.steps[0].size / sizeof(uint32_t) + GPU_COLLECTIVE_WORDS - 1u)
+                       / GPU_COLLECTIVE_WORDS;
+  native->groupCount = (threads + CUDA_REDUCE_BLOCK_SIZE - 1u) / CUDA_REDUCE_BLOCK_SIZE;
+  native->groupCount = native->groupCount < limit ? native->groupCount : limit;
+
+  if ((result = driver->ctxPushCurrent(cuda_device(device)->context)) == CUDA_SUCCESS) {
+    result = driver->memHostAlloc(&stop, sizeof(*native->stop), CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP);
+    cuda_pop(driver);
+  }
+
+  if (result != CUDA_SUCCESS) {
+    cuda_report(device, result, "collective exchange");
+    return GPU_ERROR_BACKEND_FAILURE;
+  }
+
+  native->stop  = stop;
+  *native->stop = 0u;
+
+  return GPU_OK;
+}
+
 GPUResult
 cuda_createCollective(GPUCollectiveEXT *collective) {
   const GPUCollectivePlan *plan;
@@ -331,6 +410,9 @@ cuda_createCollective(GPUCollectiveEXT *collective) {
   if (result == GPU_OK)
     result = cuda__createMarks(collective);
 
+  if (result == GPU_OK && plan->algorithm == GPU_COLLECTIVE_EXCHANGE_EXT)
+    result = cuda__prepareExchange(collective);
+
   if (result != GPU_OK)
     cuda_destroyCollective(collective);
 
@@ -352,6 +434,12 @@ cuda_destroyCollective(GPUCollectiveEXT *collective) {
       (void)driver->eventDestroy(native->marks[i]);
       cuda_pop(driver);
     }
+  }
+
+  if (native->stop
+      && cuda_push(driver, cuda_device(collective->group->devices[0])->context) == GPU_OK) {
+    (void)driver->memFreeHost(native->stop);
+    cuda_pop(driver);
   }
 
   free(native);
@@ -379,7 +467,7 @@ cuda_destroyCollectiveObjects(GPUDeviceGroupCuda *group) {
       }
     }
 
-    for (j = 0u; j < CUDA_REDUCE_KERNEL_COUNT; j++) {
+    for (j = 0u; j < CUDA_COLLECTIVE_KERNEL_COUNT; j++) {
       cuda_releaseModule(device->modules[j]);
     }
   }
@@ -502,6 +590,143 @@ cuda__runSteps(GPUCollectiveEXT *collective) {
   return result;
 }
 
+/* the rank's kernel on its queue, which orders its rounds: two turns of the
+ * scratch are enough. it ends a round with everyone's values of it, and each
+ * of the others sent those after it was done with the round before */
+static CUresult
+cuda__launchExchange(GPUCUDA *driver, const GPUCollectiveEXT *collective, uint32_t rank) {
+  CUlaunchConfig           config;
+  void                    *parameters[CUDA_EXCHANGE_PARAM_COUNT];
+  CUdeviceptr              scratch[GPU_COLLECTIVE_FAN];
+  const GPUCollectivePlan *plan;
+  const GPUCudaCollective *native;
+  const GPUCollectiveStep *step;
+  GPUCudaExchangePush      push;
+  CUdeviceptr             *addresses;
+  CUdeviceptr              stop;
+  uint64_t                 turn;
+  uint32_t                 i;
+
+  plan      = &collective->plan;
+  native    = collective->_priv;
+  step      = &plan->steps[rank];
+  addresses = &native->addresses[step->firstRef];
+  turn      = native->round % GPU_COLLECTIVE_TURNS * plan->slotBytes * plan->rankCount;
+  stop      = (CUdeviceptr)(uintptr_t)native->stop;
+
+  push.words   = (uint32_t)(step->size / sizeof(uint32_t));
+  push.slot    = (uint32_t)(plan->slotBytes / GPU_COLLECTIVE_ALIGN);
+  push.rank    = rank;
+  push.ranks   = plan->rankCount;
+  push.threads = native->groupCount * CUDA_REDUCE_BLOCK_SIZE;
+  push.round   = native->round;
+  push.scale   = native->scale;
+
+  parameters[0] = &addresses[0];
+  parameters[1] = &addresses[1];
+  parameters[2] = &scratch[rank];
+  parameters[3] = &stop;
+
+  /* the ones the kernel doesn't use are set all the same */
+  for (i = 0u; i < GPU_COLLECTIVE_FAN; i++) {
+    scratch[i]         = addresses[2u + (i < plan->rankCount ? i : rank)] + turn;
+    parameters[4u + i] = &scratch[i];
+  }
+
+  parameters[CUDA_EXCHANGE_PARAM_COUNT - 1u] = &push;
+
+  config.gridDimX       = native->groupCount;
+  config.gridDimY       = 1u;
+  config.gridDimZ       = 1u;
+  config.blockDimX      = CUDA_REDUCE_BLOCK_SIZE;
+  config.blockDimY      = 1u;
+  config.blockDimZ      = 1u;
+  config.sharedMemBytes = 0u;
+  config.stream         = cuda_queue(collective->ranks[rank].info.queue)->stream;
+
+  return cuda_launch(driver,
+                     &config,
+                     NULL,
+                     native->functions[rank],
+                     parameters,
+                     cuda_device(collective->group->devices[rank])->remoteDomain);
+}
+
+/* before the first round: no scratch looks as if a round's values were there.
+ * a mark is where a rank's is clear, as an exchange has no other use for its
+ * marks, and all wait for all of them */
+static CUresult
+cuda__clearExchange(GPUCollectiveEXT *collective) {
+  const GPUCollectivePlan *plan;
+  GPUCudaCollective       *native;
+  GPUQueueCuda            *queue;
+  GPUCUDA                 *driver;
+  CUresult                 result;
+  uint32_t                 i;
+  uint32_t                 j;
+
+  plan   = &collective->plan;
+  native = collective->_priv;
+  driver = cuda_group(collective->group)->driver;
+  result = CUDA_SUCCESS;
+
+  for (i = 0u; i < plan->rankCount * 2u && result == CUDA_SUCCESS; i++) {
+    queue = cuda_queue(collective->ranks[i % plan->rankCount].info.queue);
+
+    if ((result = driver->ctxPushCurrent(queue->context)) != CUDA_SUCCESS)
+      break;
+
+    if (i < plan->rankCount) {
+      result = driver->memsetD32Async(native->addresses[plan->steps[i].firstRef + 2u + i],
+                                      0u,
+                                      (size_t)(plan->scratchBytes / sizeof(uint32_t)),
+                                      queue->stream);
+
+      if (result == CUDA_SUCCESS)
+        result = driver->eventRecord(native->marks[i], queue->stream);
+    }
+
+    for (j = 0u; i >= plan->rankCount && j < plan->rankCount && result == CUDA_SUCCESS; j++) {
+      result = driver->streamWaitEvent(queue->stream, native->marks[j], 0u);
+    }
+
+    cuda_pop(driver);
+  }
+
+  native->cleared = result == CUDA_SUCCESS;
+
+  return result;
+}
+
+static CUresult
+cuda__runExchange(GPUCollectiveEXT *collective) {
+  GPUCudaCollective *native;
+  GPUQueueCuda      *queue;
+  GPUCUDA           *driver;
+  CUresult           result;
+  uint32_t           i;
+
+  native = collective->_priv;
+  driver = cuda_group(collective->group)->driver;
+
+  native->round++;
+  cuda_orderLock();
+  result = native->cleared ? CUDA_SUCCESS : cuda__clearExchange(collective);
+
+  for (i = 0u; i < collective->plan.rankCount && result == CUDA_SUCCESS; i++) {
+    queue = cuda_queue(collective->ranks[i].info.queue);
+
+    if ((result = driver->ctxPushCurrent(queue->context)) == CUDA_SUCCESS) {
+      result = cuda__launchExchange(driver, collective, i);
+      cuda_pop(driver);
+    }
+  }
+
+  cuda_orderUnlock();
+
+  return result;
+}
+
 /* every rank's part to the library at once, between its waits and its mark */
 static GPUResult
 cuda__runLibrary(GPUCollectiveEXT *collective) {
@@ -578,12 +803,18 @@ cuda__runLibrary(GPUCollectiveEXT *collective) {
 static void
 cuda__abandon(GPUCollectiveEXT *collective) {
   GPUDeviceGroupCuda *group;
+  volatile uint32_t  *stop;
   GPUQueueCuda       *queue;
   GPUCudaLane        *lane;
   uint32_t            i;
   uint32_t            j;
 
   group = cuda_group(collective->group);
+  stop  = ((GPUCudaCollective *)collective->_priv)->stop;
+
+  /* some kernels wait for others that will not come */
+  if (stop)
+    *stop = 1u;
 
   for (i = 0u; i < group->deviceCount; i++) {
     queue = cuda_queue(collective->ranks[i].info.queue);
@@ -599,6 +830,9 @@ cuda__abandon(GPUCollectiveEXT *collective) {
     (void)group->driver->streamSynchronize(queue->stream);
     cuda_pop(group->driver);
   }
+
+  if (stop)
+    *stop = 0u;
 }
 
 GPUResult
@@ -611,6 +845,7 @@ cuda_submitCollective(GPUCollectiveEXT *collective, const GPUCollectiveRankSubmi
   GPUResult                ready;
   uint32_t                 finished;
   uint32_t                 i;
+  bool                     exchange;
   bool                     local;
 
   plan     = &collective->plan;
@@ -620,6 +855,7 @@ cuda_submitCollective(GPUCollectiveEXT *collective, const GPUCollectiveRankSubmi
   ready    = GPU_OK;
   result   = CUDA_SUCCESS;
   finished = 0u;
+  exchange = plan->algorithm == GPU_COLLECTIVE_EXCHANGE_EXT;
 
   for (i = 0u; i < plan->rankCount && ready == GPU_OK; i++) {
     ready = cuda_queueCheck(cuda_queue(collective->ranks[i].info.queue), submits ? &submits[i] : NULL);
@@ -629,10 +865,12 @@ cuda_submitCollective(GPUCollectiveEXT *collective, const GPUCollectiveRankSubmi
     for (i = 0u; i < plan->rankCount && result == CUDA_SUCCESS; i++) {
       result = cuda_queueStart(cuda_queue(collective->ranks[i].info.queue),
                                submits ? &submits[i] : NULL,
-                               native->marks[i]);
+                               exchange ? NULL : native->marks[i]);
     }
 
-    if (result == CUDA_SUCCESS) {
+    if (result == CUDA_SUCCESS && exchange) {
+      result = cuda__runExchange(collective);
+    } else if (result == CUDA_SUCCESS) {
       cuda_lock(&group->laneLock);
 
       /* the library's kernels wait for each other too. a world's order between

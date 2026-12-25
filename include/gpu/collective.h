@@ -47,10 +47,16 @@ typedef enum GPUCollectiveReduceOpEXT {
 } GPUCollectiveReduceOpEXT;
 
 typedef enum GPUCollectiveAlgorithmEXT {
-  GPU_COLLECTIVE_AUTO_EXT    = 0, /* by what lies between the devices, and the size. LIBRARY for other processes' */
-  GPU_COLLECTIVE_DIRECT_EXT  = 1, /* each pair at once. a reduction needs directAccess between all of them */
-  GPU_COLLECTIVE_RING_EXT    = 2, /* from each device to the next, in the order of the best links */
-  GPU_COLLECTIVE_LIBRARY_EXT = 3  /* the devices' vendor's own library, where it is installed */
+  GPU_COLLECTIVE_AUTO_EXT     = 0, /* by what lies between the devices, and the size. LIBRARY for other processes' */
+  GPU_COLLECTIVE_DIRECT_EXT   = 1, /* each pair at once. a reduction needs directAccess between all of them */
+  GPU_COLLECTIVE_RING_EXT     = 2, /* from each device to the next, in the order of the best links */
+  GPU_COLLECTIVE_LIBRARY_EXT  = 3, /* the devices' vendor's own library, where it is installed */
+  /* an all-reduce of up to 4 MB in one kernel on each device: it sends its
+   * values to the others' memory, and waits there for theirs as it runs. the
+   * soonest done where the data is small, as nothing goes back and forth. while
+   * another's queue isn't there yet, it holds a small part of its device. up to
+   * 8 devices, a link between all of them. it reduces in the order of the ranks */
+  GPU_COLLECTIVE_EXCHANGE_EXT = 4
 } GPUCollectiveAlgorithmEXT;
 
 /* the queue orders the rank's part: it comes after what was submitted there
@@ -83,9 +89,11 @@ typedef struct GPUCollectiveCreateInfoEXT {
  * offsets of 16 bytes (the blocks of a reduce-scatter as well); the others
  * COPY_SRC and COPY_DST, at any offset. the buffers and queues outlive the
  * collective.
- * the ranks end with the same bits: each element is reduced once.
- * GPU_ERROR_UNSUPPORTED: the algorithm needs directAccess or a library that
- * isn't there, or doesn't reach other processes, or can't reduce the type */
+ * the ranks end with the same bits: each element is reduced once, or by all
+ * of them in the same order.
+ * GPU_ERROR_UNSUPPORTED: the algorithm needs directAccess, links or a library
+ * that isn't there, or doesn't reach other processes, or can't reduce the
+ * type or as much */
 GPU_EXPORT
 GPUResult
 GPUCreateCollectiveEXT(GPUDeviceGroupEXT                *group,

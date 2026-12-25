@@ -30,6 +30,8 @@ enum {
   GPU_COLLECTIVE_ALIGN   = 16u, /* what a kernel's sources and targets start at */
   GPU_COLLECTIVE_LINK    = 64u, /* a pair's cost over one link of its own. what costs more shares its devices' bus */
   GPU_COLLECTIVE_FAR     = 1u << 16, /* a pair of this cost and more: copies only */
+  GPU_COLLECTIVE_WORDS   = 3u,  /* of data in an EXCHANGE's four: the last one is the round's number */
+  GPU_COLLECTIVE_TURNS   = 2u,
   GPU_COLLECTIVE_NO_MARK = UINT32_MAX
 };
 
@@ -54,7 +56,9 @@ typedef struct GPUCollectiveStep {
   uint16_t waitCount;
   uint8_t  sourceCount;
   uint8_t  targetCount;
-  bool     kernel; /* or a copy, from one source to one target; or with LIBRARY, a rank's whole part */
+  bool     kernel; /* or a copy, from one source to one target; or with LIBRARY, a rank's whole part. an
+                    * EXCHANGE has one kernel for each rank: its source is the rank's src, its targets the rank's
+                    * dst, then each rank's scratch where this one's values go, its own from the start */
   bool     last;   /* of a block's reduction: an average is scaled here */
 } GPUCollectiveStep;
 
@@ -70,6 +74,7 @@ typedef struct GPUCollectivePlan {
   GPUCollectiveEnd         *ends;  /* what a rank's memory is last used by, for each rank */
   uint64_t                  scratchBytes; /* each rank's */
   uint64_t                  chunkBytes;
+  uint64_t                  slotBytes; /* EXCHANGE: what a rank has of another's scratch, for each of two turns */
   uint32_t                  rankCount;
   uint32_t                  stepCount;
   uint32_t                  refCount;
@@ -89,6 +94,7 @@ typedef struct GPUCollectivePlanInfo {
   GPUCollectiveAlgorithmEXT algorithm;
   bool                      fabric;     /* links wide enough for larger chunks */
   bool                      kernelCopy; /* kernels can move the blocks: all are aligned words */
+  bool                      exchange;   /* a kernel sees what one on another device stores while both run */
 } GPUCollectivePlanInfo;
 
 /* GPU_ERROR_UNSUPPORTED: the algorithm needs a reach some pair doesn't have */

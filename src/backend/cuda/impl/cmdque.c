@@ -356,15 +356,17 @@ CUresult
 cuda_queueStart(GPUQueueCuda *queue, const GPUCollectiveRankSubmitEXT *submit, CUevent started) {
   CUresult result;
 
+  result = CUDA_SUCCESS;
   cuda_queueLock(queue);
 
-  if ((result = queue->driver->ctxPushCurrent(queue->context)) == CUDA_SUCCESS) {
+  if ((started || queue->uploads.open || (submit && submit->waitCount > 0u))
+      && (result = queue->driver->ctxPushCurrent(queue->context)) == CUDA_SUCCESS) {
     (void)cuda_closeUploads(queue);
 
     if (submit && submit->waitCount > 0u)
       result = cuda__waitSemaphores(queue, submit->pWaits, submit->waitCount);
 
-    if (result == CUDA_SUCCESS)
+    if (result == CUDA_SUCCESS && started)
       result = queue->driver->eventRecord(started, queue->stream);
 
     cuda_pop(queue->driver);

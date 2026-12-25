@@ -112,7 +112,8 @@ typedef enum FakeOpKind {
   FAKE_OP_COPY   = 0,
   FAKE_OP_KERNEL = 1,
   FAKE_OP_RECORD = 2,
-  FAKE_OP_WAIT   = 3
+  FAKE_OP_WAIT   = 3,
+  FAKE_OP_FILL   = 4
 } FakeOpKind;
 
 typedef struct FakeOp {

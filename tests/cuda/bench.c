@@ -95,7 +95,7 @@ checkFigures(const char *path, const FakeTopology *topology) {
   char     line[512];
   char     name[32];
   FILE    *file;
-  double   times[8];
+  double   times[9];
   double   reduced[SIZE_COUNT]; /* an all-reduce's times */
   double   ratio;
   double   part;
@@ -134,19 +134,23 @@ checkFigures(const char *path, const FakeTopology *topology) {
       overlaps++;
       ok = near(times[2], times[0] + times[1]) && ratio > 80.0 && ratio < 102.0;
     } else if (sscanf(line,
-                      "latency %u %llu %lf %lf %lf %lf",
+                      "latency %u %llu %lf %lf %lf %lf %lf %lf",
                       &ranks,
                       (unsigned long long *)&size,
                       &times[0],
                       &times[1],
                       &times[2],
-                      &times[3]) == 6) {
-      /* the host's time isn't in it, as it is in a round of them */
-      ok = ranks == DEVICE_COUNT && latencies < LATENCY_COUNT && times[0] > 1.0 && times[1] > 1.0 && times[2] > 0.0
-           && times[3] > 0.0 && times[0] < reduced[latencies] * 1.05;
+                      &times[3],
+                      &times[4],
+                      &times[5]) == 8) {
+      /* the host's time isn't in it, as it is in a round of them. a small one is a kernel on each device, not steps
+       * that wait for each other */
+      ok = ranks == DEVICE_COUNT && latencies < LATENCY_COUNT && times[0] > 0.9 && times[2] > 1.0 && times[3] > 0.0
+           && times[5] > 0.0 && times[0] < reduced[latencies] * 1.05
+           && (size > 1u << 16 || times[0] < times[1] * 0.7);
       latencies++;
     } else if (sscanf(line,
-                      "%31s %u %llu %lf %lf %lf %lf %lf %lf%% %lf %lf%% %lf",
+                      "%31s %u %llu %lf %lf %lf %lf %lf %lf %lf%% %lf %lf%% %lf",
                       name,
                       &ranks,
                       (unsigned long long *)&size,
@@ -158,7 +162,8 @@ checkFigures(const char *path, const FakeTopology *topology) {
                       &times[5],
                       &times[6],
                       &times[7],
-                      &ratio) == 12
+                      &times[8],
+                      &ratio) == 13
                && strcmp(name, "pair") != 0) {
       if (collectives < SIZE_COUNT)
         reduced[collectives] = times[0];
@@ -166,12 +171,13 @@ checkFigures(const char *path, const FakeTopology *topology) {
       collectives++;
       part = strcmp(name, "broadcast") == 0 ? 1.0 : (double)(DEVICE_COUNT - 1) / DEVICE_COUNT;
       part = strcmp(name, "all-reduce") == 0 ? 2.0 * part : part;
-      ok   = ranks == DEVICE_COUNT && times[0] > 0.0 && times[1] > 0.0 && times[2] > 0.0 && times[3] > 0.0;
+      ok   = ranks == DEVICE_COUNT && times[0] > 0.0 && times[1] > 0.0 && times[2] > 0.0 && times[3] > 0.0
+           && (times[4] > 0.0) == (strcmp(name, "all-reduce") == 0);
 
       /* by hand from the time, as far as the digits go */
       if (size > 1u << 16)
-        ok = ok && near(times[4], (double)size / times[0] * 1e-3)
-             && near(times[5], times[4] * part / rate * 100.0) && near(times[7], times[6] * part / rate * 100.0);
+        ok = ok && near(times[5], (double)size / times[0] * 1e-3)
+             && near(times[6], times[5] * part / rate * 100.0) && near(times[8], times[7] * part / rate * 100.0);
 
       /* each device sends every other one a block, all at once: that and a few microseconds of steps */
       if (strcmp(name, "all-gather") == 0 && size > 1u << 20) {

@@ -349,6 +349,7 @@ enum {
   CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y           = 6,
   CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z           = 7,
   CU_DEVICE_ATTRIBUTE_WARP_SIZE                = 10,
+  CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT     = 16,
   CU_DEVICE_ATTRIBUTE_TCC_DRIVER               = 35,
   CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING       = 41,
   CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75,
@@ -467,6 +468,7 @@ typedef struct GPUCUDA {
   CUresult (CUDA_CALL *memcpyHtoDAsync)(CUdeviceptr dst, const void *src, size_t sizeBytes, CUstream stream);
   CUresult (CUDA_CALL *memcpyDtoH)(void *dst, CUdeviceptr src, size_t sizeBytes);
   CUresult (CUDA_CALL *memcpyAsync)(CUdeviceptr dst, CUdeviceptr src, size_t sizeBytes, CUstream stream);
+  CUresult (CUDA_CALL *memsetD32Async)(CUdeviceptr dst, unsigned int value, size_t count, CUstream stream);
   CUresult (CUDA_CALL *array3DCreate)(CUarray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc);
   CUresult (CUDA_CALL *arrayDestroy)(CUarray array);
   CUresult (CUDA_CALL *mipmappedArrayCreate)(CUmipmappedArray              *array,

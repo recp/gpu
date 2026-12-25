@@ -22,6 +22,9 @@
 #include "../../src/api/collective_internal.h"
 #include "reduce.h"
 
+#include <pthread.h>
+#include <time.h>
+
 enum {
   OVERLAP_COUNT   = 4u << 20,
   WORK_BLOCK_SIZE = 256u
@@ -159,7 +162,8 @@ submitCopy(GPUQueue *queue, GPUBuffer *dst, uint64_t dstOffset, GPUBuffer *src, 
   return GPUQueueSubmit(queue, &submit) == GPU_OK;
 }
 
-/* runs it twice, the second time without a new object or a wait on the host.
+/* runs it four times, all but the first without a new object or a wait on the
+ * host, and the last two with nothing between them that sees the first done.
  * each rank's queue fills its buffers right before and takes its dst right
  * after, so a step that waits for neither shows */
 static bool
@@ -220,7 +224,7 @@ checkCase(GroupTest *test, Case *item) {
     CHECK(groupTestWrite(test, r, filled[r], data, 2u * size));
   }
 
-  for (run = 0u; run < 2u; run++) {
+  for (run = 0u; run < 3u; run++) {
     fakeCudaClearOps();
     fakeCudaHold(true);
 
@@ -232,6 +236,15 @@ checkCase(GroupTest *test, Case *item) {
     }
 
     CHECK(GPUSubmitCollectiveEXT(collective, NULL) == GPU_OK);
+
+    for (r = 0u; run == 2u && r < test->deviceCount; r++) {
+      CHECK(submitCopy(ranks[r].queue, ranks[r].dst, 0u, filled[r], 0u, size));
+
+      if (ranks[r].src)
+        CHECK(submitCopy(ranks[r].queue, ranks[r].src, 0u, filled[r], size, size));
+    }
+
+    CHECK(run != 2u || GPUSubmitCollectiveEXT(collective, NULL) == GPU_OK);
 
     for (r = 0u; r < test->deviceCount; r++) {
       CHECK(submitCopy(ranks[r].queue, taken[r], 0u, ranks[r].dst, 0u, size));
@@ -288,6 +301,22 @@ reaches(const FakeTopology *topology) {
   return topology->peerLimit == 0u || topology->peerLimit >= topology->deviceCount - 1u;
 }
 
+/* each has a link to all the others */
+static bool
+exchanges(const FakeTopology *topology) {
+  uint32_t i;
+  uint32_t j;
+
+  for (i = 0u; i < topology->deviceCount; i++) {
+    for (j = 0u; j < topology->deviceCount; j++) {
+      if (i != j && topology->switchLinks == 0u && topology->links[i][j] == 0u)
+        return false;
+    }
+  }
+
+  return topology->deviceCount <= 8u;
+}
+
 static bool
 checkValues(const char *name, const FakeTopology *topology) {
   static const uint32_t counts[] = {1u, 7u, 3001u, 600000u};
@@ -306,8 +335,13 @@ checkValues(const char *name, const FakeTopology *topology) {
   CHECK(groupTestCreate(&test, topology, NULL, NULL));
 
   for (op = 0u; op < 4u; op++) {
-    for (algorithm = 0u; algorithm < 4u; algorithm++) {
+    for (algorithm = 0u; algorithm < 5u; algorithm++) {
       reduces = op == GPU_COLLECTIVE_ALL_REDUCE_EXT || op == GPU_COLLECTIVE_REDUCE_SCATTER_EXT;
+
+      if (algorithm == GPU_COLLECTIVE_EXCHANGE_EXT
+          && (op != GPU_COLLECTIVE_ALL_REDUCE_EXT || !exchanges(topology))) {
+        continue;
+      }
 
       if (reduces && algorithm == GPU_COLLECTIVE_DIRECT_EXT && !reaches(topology))
         continue;
@@ -333,6 +367,10 @@ checkValues(const char *name, const FakeTopology *topology) {
           if (op == GPU_COLLECTIVE_REDUCE_SCATTER_EXT)
             item.info.elementCount = (item.info.elementCount + 7u) / 8u * 8u;
 
+          /* whole words */
+          if (algorithm == GPU_COLLECTIVE_EXCHANGE_EXT)
+            item.info.elementCount += item.info.elementCount % 2u;
+
           next++;
           cases++;
 
@@ -355,6 +393,356 @@ checkValues(const char *name, const FakeTopology *topology) {
 
   CHECK(groupTestDestroy(&test));
   printf("%s: %u collectives ok\n", name, cases);
+
+  return true;
+}
+
+typedef struct Exchange {
+  GPUCollectiveRankEXT ranks[FAKE_MAX_DEVICES];
+  GPUCollectiveEXT    *collective;
+} Exchange;
+
+static bool
+createExchange(GroupTest *test, Exchange *exchange, uint32_t count) {
+  GPUCollectiveCreateInfoEXT info = {0};
+  uint32_t                   i;
+
+  memset(exchange, 0, sizeof(*exchange));
+
+  for (i = 0u; i < test->deviceCount; i++) {
+    exchange->ranks[i].queue = test->devices[i].queues[1];
+    CHECK(exchange->ranks[i].src = groupTestBuffer(test, i, count * sizeof(float), GPU_BUFFER_USAGE_STORAGE));
+    CHECK(exchange->ranks[i].dst = groupTestBuffer(test, i, count * sizeof(float), GPU_BUFFER_USAGE_STORAGE));
+  }
+
+  info.pRanks       = exchange->ranks;
+  info.elementCount = count;
+  info.dataType     = GPU_TENSOR_DATA_TYPE_F32_EXT;
+  info.algorithm    = GPU_COLLECTIVE_EXCHANGE_EXT;
+
+  return GPUCreateCollectiveEXT(test->group, &info, &exchange->collective) == GPU_OK;
+}
+
+static void
+destroyExchange(GroupTest *test, Exchange *exchange) {
+  uint32_t i;
+
+  GPUDestroyCollectiveEXT(exchange->collective);
+
+  for (i = 0u; i < test->deviceCount; i++) {
+    GPUDestroyBuffer(exchange->ranks[i].src);
+    GPUDestroyBuffer(exchange->ranks[i].dst);
+  }
+}
+
+/* writes its values, runs it and reads what came of them */
+static bool
+runExchange(GroupTest *test, Exchange *exchange, uint32_t count, uint32_t round) {
+  float   *data;
+  float    sum;
+  uint32_t i;
+  uint32_t j;
+
+  CHECK(data = malloc(count * sizeof(*data)));
+
+  for (i = 0u; i < test->deviceCount; i++) {
+    for (j = 0u; j < count; j++) {
+      data[j] = (float)(j % 97u + i * round);
+    }
+
+    CHECK(groupTestWrite(test, i, exchange->ranks[i].src, data, count * sizeof(*data)));
+  }
+
+  CHECK(GPUSubmitCollectiveEXT(exchange->collective, NULL) == GPU_OK && groupTestWait(test));
+
+  for (i = 0u; i < test->deviceCount; i++) {
+    CHECK(groupTestRead(test, i, exchange->ranks[i].dst, data, count * sizeof(*data)));
+
+    for (j = 0u; j < count; j++) {
+      sum = (float)(j % 97u * test->deviceCount + round * test->deviceCount * (test->deviceCount - 1u) / 2u);
+      CHECK(data[j] == sum);
+    }
+  }
+
+  free(data);
+
+  return true;
+}
+
+/* a launch is refused with some of the ranks' kernels given: those end, the
+ * submit fails, and the next ones are as if it had never been */
+static bool
+checkExchangeStop(void) {
+  GroupTest    test;
+  Exchange     exchange;
+  FakeTopology topology;
+  uint32_t     rank;
+
+  fakeTopologySwitch(&topology, 4u, 18u);
+  CHECK(groupTestCreate(&test, &topology, NULL, NULL));
+  CHECK(createExchange(&test, &exchange, 5000u));
+
+  for (rank = 0u; rank < 4u; rank++) {
+    fakeCudaFailLaunch(rank);
+    CHECK(GPUSubmitCollectiveEXT(exchange.collective, NULL) == GPU_ERROR_BACKEND_FAILURE);
+    CHECK(fakeCudaErrors() == 0u);
+    CHECK(runExchange(&test, &exchange, 5000u, rank * 2u + 1u) && runExchange(&test, &exchange, 5000u, rank * 2u + 2u));
+  }
+
+  destroyExchange(&test, &exchange);
+  CHECK(groupTestDestroy(&test));
+
+  return true;
+}
+
+/* the pinned memory of a rank's writes is free when they are done, not when
+ * the exchange behind them is, so a mark is between the two */
+static bool
+checkExchangeWrites(void) {
+  GroupTest     test;
+  Exchange      exchange;
+  FakeTopology  topology;
+  const FakeOp *ops;
+  float         value;
+  uint32_t      count;
+  uint32_t      kernel;
+  uint32_t      i;
+
+  fakeTopologySwitch(&topology, 2u, 18u);
+  CHECK(groupTestCreate(&test, &topology, NULL, NULL));
+  CHECK(createExchange(&test, &exchange, 1024u) && runExchange(&test, &exchange, 1024u, 1u));
+
+  value = 3.0f;
+  fakeCudaHold(true);
+  fakeCudaClearOps();
+  CHECK(GPUQueueWriteBuffer(exchange.ranks[0].queue, exchange.ranks[0].src, 0u, &value, sizeof(value)) == GPU_OK);
+  CHECK(GPUSubmitCollectiveEXT(exchange.collective, NULL) == GPU_OK);
+  fakeCudaHold(false);
+  CHECK(groupTestWait(&test) && fakeCudaErrors() == 0u);
+  ops = fakeCudaOps(&count);
+
+  for (kernel = 0u; kernel < count && (ops[kernel].kind != FAKE_OP_KERNEL || ops[kernel].device != 0); kernel++) {}
+
+  for (i = kernel; i > 0u && (ops[i - 1u].device != 0 || ops[i - 1u].stream != ops[kernel].stream); i--) {}
+
+  CHECK(kernel < count && i > 1u && ops[i - 1u].kind == FAKE_OP_RECORD && ops[i - 2u].kind == FAKE_OP_COPY);
+
+  destroyExchange(&test, &exchange);
+  CHECK(groupTestDestroy(&test));
+
+  return true;
+}
+
+/* another thread's work: what the first device signals, the second waits for */
+typedef struct Meanwhile {
+  GroupTest      *test;
+  GPUSemaphore   *timeline[FAKE_MAX_DEVICES];
+  pthread_t       thread;
+  pthread_mutex_t lock;
+  pthread_cond_t  changed;
+  bool            given;
+  bool            ok;
+} Meanwhile;
+
+static bool
+submitTimeline(GPUQueue *queue, GPUSemaphore *wait, GPUSemaphore *signal, uint64_t value) {
+  GPUQueueSubmitExInfo    info       = {0};
+  GPUQueueSemaphoreWait   waitInfo   = {0};
+  GPUQueueSemaphoreSignal signalInfo = {0};
+  GPUCommandBuffer       *command;
+
+  CHECK(GPUAcquireCommandBuffer(queue, NULL, &command) == GPU_OK);
+  waitInfo.semaphore      = wait;
+  waitInfo.value          = value;
+  waitInfo.waitStages     = GPU_STAGE_COMPUTE;
+  signalInfo.semaphore    = signal;
+  signalInfo.value        = value;
+  info.chain.sType        = GPU_STRUCTURE_TYPE_QUEUE_SUBMIT_EX_INFO;
+  info.chain.structSize   = sizeof(info);
+  info.ppCommandBuffers   = &command;
+  info.commandBufferCount = 1u;
+  info.pWaits             = wait ? &waitInfo : NULL;
+  info.waitCount          = wait ? 1u : 0u;
+  info.pSignals           = signal ? &signalInfo : NULL;
+  info.signalCount        = signal ? 1u : 0u;
+
+  return GPUQueueSubmitEx(queue, &info) == GPU_OK;
+}
+
+static void*
+meanwhileRun(void *context) {
+  Meanwhile *work;
+  bool       ok;
+
+  work = context;
+  ok   = submitTimeline(work->test->devices[0].queues[0], NULL, work->timeline[0], 1u)
+         && submitTimeline(work->test->devices[1].queues[0], work->timeline[1], NULL, 1u);
+  pthread_mutex_lock(&work->lock);
+  work->ok    = ok;
+  work->given = true;
+  pthread_cond_signal(&work->changed);
+  pthread_mutex_unlock(&work->lock);
+
+  return NULL;
+}
+
+/* a rank waits for what another queue writes, and what comes after it waits for the rank */
+static bool
+checkExchangeSemaphores(void) {
+  GPUCollectiveRankSubmitEXT submits[2] = {{0}};
+  GPUQueueSemaphoreSignal    signal     = {0};
+  GPUQueueSemaphoreWait      wait       = {0};
+  GroupTest                  test;
+  Exchange                   exchange;
+  FakeTopology               topology;
+  GPUSemaphore              *timeline[2];
+  GPUBuffer                 *taken;
+  float                      values[256];
+  float                      sums[256];
+  uint32_t                   i;
+
+  fakeTopologySwitch(&topology, 2u, 18u);
+  CHECK(groupTestCreate(&test, &topology, NULL, NULL));
+  CHECK(createExchange(&test, &exchange, 256u) && runExchange(&test, &exchange, 256u, 1u));
+  CHECK(GPUCreateGroupSemaphoreEXT(test.group, NULL, timeline) == GPU_OK);
+  CHECK(taken = groupTestBuffer(&test, 0u, sizeof(sums), GPU_BUFFER_USAGE_STORAGE));
+
+  for (i = 0u; i < 256u; i++) {
+    values[i] = (float)(i * 5u);
+  }
+
+  signal.semaphore       = timeline[0];
+  signal.value           = 2u;
+  wait.semaphore         = timeline[0];
+  wait.value             = 1u;
+  wait.waitStages        = GPU_STAGE_COMPUTE;
+  submits[0].pWaits      = &wait;
+  submits[0].pSignals    = &signal;
+  submits[0].waitCount   = 1u;
+  submits[0].signalCount = 1u;
+
+  fakeCudaHold(true);
+  CHECK(GPUQueueWriteBuffer(test.devices[0].queues[0], exchange.ranks[0].src, 0u, values, sizeof(values)) == GPU_OK);
+  CHECK(submitTimeline(test.devices[0].queues[0], NULL, timeline[0], 1u));
+  CHECK(GPUSubmitCollectiveEXT(exchange.collective, submits) == GPU_OK);
+  CHECK(submitTimeline(test.devices[0].queues[0], timeline[0], NULL, 2u));
+  CHECK(submitCopy(test.devices[0].queues[0], taken, 0u, exchange.ranks[0].dst, 0u, sizeof(sums)));
+  fakeCudaHold(false);
+  CHECK(groupTestWait(&test) && fakeCudaErrors() == 0u);
+  CHECK(groupTestRead(&test, 0u, taken, sums, sizeof(sums)));
+
+  for (i = 0u; i < 256u; i++) {
+    CHECK(sums[i] == values[i] + (float)(i % 97u + 1u));
+  }
+
+  GPUDestroyBuffer(taken);
+  GPUDestroySemaphore(timeline[1]);
+  GPUDestroySemaphore(timeline[0]);
+  destroyExchange(&test, &exchange);
+  CHECK(groupTestDestroy(&test));
+
+  return true;
+}
+
+/* time enough for it to give its work, if nothing holds it back */
+static void
+meanwhileStart(void *context) {
+  Meanwhile      *work;
+  struct timespec until;
+  int             result;
+
+  work   = context;
+  result = 0;
+  clock_gettime(CLOCK_REALTIME, &until);
+  until.tv_nsec += 50000000;
+
+  if (until.tv_nsec >= 1000000000) {
+    until.tv_nsec -= 1000000000;
+    until.tv_sec++;
+  }
+
+  if (pthread_create(&work->thread, NULL, meanwhileRun, work) != 0)
+    return;
+
+  pthread_mutex_lock(&work->lock);
+
+  while (!work->given && result == 0) {
+    result = pthread_cond_timedwait(&work->changed, &work->lock, &until);
+  }
+
+  pthread_mutex_unlock(&work->lock);
+}
+
+/* each device's streams are on one queue, so all of them wait for the kernels
+ * that wait for each other: no wait may get between those that is for what is
+ * behind the first */
+static bool
+checkExchangeOrder(void) {
+  Meanwhile    work = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
+  GroupTest    test;
+  Exchange     exchange;
+  FakeTopology topology;
+  uint32_t     i;
+
+  fakeTopologySwitch(&topology, 2u, 18u);
+  topology.channels = 1u;
+  CHECK(groupTestCreate(&test, &topology, NULL, NULL));
+  CHECK(createExchange(&test, &exchange, 1024u));
+  CHECK(GPUCreateGroupSemaphoreEXT(test.group, NULL, work.timeline) == GPU_OK);
+  work.test = &test;
+
+  fakeCudaHold(true);
+  fakeCudaBetween(meanwhileStart, &work);
+  CHECK(GPUSubmitCollectiveEXT(exchange.collective, NULL) == GPU_OK);
+  CHECK(pthread_join(work.thread, NULL) == 0 && work.ok);
+  fakeCudaHold(false);
+  CHECK(groupTestWait(&test) && fakeCudaErrors() == 0u);
+  CHECK(runExchange(&test, &exchange, 1024u, 1u));
+
+  for (i = 0u; i < 2u; i++) {
+    GPUDestroySemaphore(work.timeline[i]);
+  }
+
+  destroyExchange(&test, &exchange);
+  CHECK(groupTestDestroy(&test));
+
+  return true;
+}
+
+/* where it isn't: launches that return only when they are done, devices
+ * without links between all of them, too many, and too much */
+static bool
+checkExchangeChoice(void) {
+  GroupTest    test;
+  Exchange     exchange;
+  FakeTopology topology;
+  uint32_t     i;
+
+  for (i = 0u; i < 4u; i++) {
+    fakeTopologySwitch(&topology, i == 1u ? 9u : 2u, 18u);
+
+    if (i == 2u)
+      fakeTopologyBus(&topology, 2u, true);
+
+    topology.computeMajor = i == 3u ? 6 : 9;
+
+    if (i == 0u)
+      setenv("CUDA_LAUNCH_BLOCKING", "1", 1);
+
+    CHECK(groupTestCreate(&test, &topology, NULL, NULL));
+    unsetenv("CUDA_LAUNCH_BLOCKING");
+    CHECK(!createExchange(&test, &exchange, 1024u) && !exchange.collective);
+    destroyExchange(&test, &exchange);
+    CHECK(groupTestDestroy(&test));
+  }
+
+  fakeTopologySwitch(&topology, 2u, 18u);
+  CHECK(groupTestCreate(&test, &topology, NULL, NULL));
+  CHECK(!createExchange(&test, &exchange, (1u << 20) + 1u) && !exchange.collective);
+  destroyExchange(&test, &exchange);
+  CHECK(createExchange(&test, &exchange, 1u << 20) && runExchange(&test, &exchange, 1u << 20, 1u));
+  destroyExchange(&test, &exchange);
+  CHECK(groupTestDestroy(&test));
 
   return true;
 }
@@ -776,6 +1164,9 @@ main(int argc, char **argv) {
 
   fakeCudaAddKernel(&workKernel);
 
+  /* the others are at the next one by then */
+  exchangeTaking = 20000.0;
+
   for (i = 0u; i < sizeof(switched) / sizeof(switched[0]); i++) {
     fakeTopologySwitch(&topology, switched[i], 18u);
     snprintf(name, sizeof(name), "switch, %u devices", switched[i]);
@@ -784,6 +1175,16 @@ main(int argc, char **argv) {
       return 1;
   }
 
+  /* all of a device's streams on one queue */
+  fakeTopologySwitch(&topology, 4u, 18u);
+  topology.channels = 1u;
+
+  if (!checkValues("switch, one queue a device", &topology) || !checkExchangeStop() || !checkExchangeWrites()
+      || !checkExchangeSemaphores() || !checkExchangeOrder() || !checkExchangeChoice()) {
+    return 1;
+  }
+
+  puts("exchanges ok");
   topologyLoop(&topology);
 
   if (!checkValues("links between neighbours", &topology)

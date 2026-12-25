@@ -145,6 +145,7 @@ cuda__load(void) {
   CUDA_LOAD_REQUIRED2(memcpyHtoDAsync, "cuMemcpyHtoDAsync_v2", "cuMemcpyHtoDAsync");
   CUDA_LOAD_REQUIRED2(memcpyDtoH, "cuMemcpyDtoH_v2", "cuMemcpyDtoH");
   CUDA_LOAD_REQUIRED(memcpyAsync, "cuMemcpyAsync");
+  CUDA_LOAD_OPTIONAL(memsetD32Async, "cuMemsetD32Async");
   CUDA_LOAD_REQUIRED(array3DCreate, "cuArray3DCreate_v2");
   CUDA_LOAD_REQUIRED(arrayDestroy, "cuArrayDestroy");
   CUDA_LOAD_REQUIRED(mipmappedArrayCreate, "cuMipmappedArrayCreate");

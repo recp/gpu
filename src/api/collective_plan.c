@@ -25,6 +25,8 @@ enum {
   PLAN_SMALL_BLOCK     = 64u << 10, /* an all-reduce's blocks aren't cut finer */
   PLAN_SMALL_TOTAL     = 1u << 20,  /* few steps are worth more than the best links */
   PLAN_KERNEL_BLOCK    = 1u << 20,  /* up to here a kernel hands its block out itself */
+  PLAN_EXCHANGE_BLOCK  = 4u << 20,  /* the most an exchange takes */
+  PLAN_EXCHANGE_TOTAL  = 2u << 20,  /* ... of all ranks together, where it is the best: each sends to every other */
   PLAN_MIN_CHUNK       = 256u << 10,
   PLAN_MAX_CHUNK       = 1u << 30,
   PLAN_FABRIC_INFLIGHT = 4u << 20, /* what a link moves while a step is started */
@@ -797,6 +799,73 @@ planLibrary(Planner *planner) {
   }
 }
 
+/* one kernel for each rank, and nothing between them that waits: they do */
+static void
+planExchange(Planner *planner) {
+  const GPUCollectivePlanInfo *info;
+  GPUCollectivePlan           *plan;
+  GPUCollectiveStep           *step;
+  GPUCollectiveRef            *refs;
+  uint64_t                     units;
+  uint32_t                     refCount;
+  uint32_t                     rank;
+  uint32_t                     i;
+
+  info               = planner->info;
+  plan               = planner->plan;
+  refCount           = info->rankCount + 2u;
+  units              = planRound(info->blockBytes, GPU_COLLECTIVE_WORDS * 4u) / (GPU_COLLECTIVE_WORDS * 4u);
+  plan->slotBytes    = planRound(units * GPU_COLLECTIVE_ALIGN, PLAN_BLOCK_ALIGN);
+  plan->scratchBytes = plan->slotBytes * info->rankCount * GPU_COLLECTIVE_TURNS;
+  plan->steps        = calloc(info->rankCount, sizeof(*plan->steps));
+  plan->refs         = calloc((size_t)info->rankCount * refCount, sizeof(*plan->refs));
+
+  if (!plan->steps || !plan->refs) {
+    planner->failed = true;
+    return;
+  }
+
+  plan->stepCount = info->rankCount;
+  plan->refCount  = info->rankCount * refCount;
+
+  for (rank = 0u; rank < info->rankCount; rank++) {
+    step              = &plan->steps[rank];
+    step->size        = info->blockBytes;
+    step->firstRef    = rank * refCount;
+    step->mark        = GPU_COLLECTIVE_NO_MARK;
+    step->lane        = rank * GPU_COLLECTIVE_LANES + PLAN_KERNEL_LANE;
+    step->sourceCount = 1u;
+    step->targetCount = (uint8_t)(refCount - 1u);
+    step->kernel      = true;
+    step->last        = true;
+    refs              = &plan->refs[step->firstRef];
+    refs[0]           = planRef(rank, GPU_COLLECTIVE_SPACE_SRC, 0u);
+    refs[1]           = planRef(rank, GPU_COLLECTIVE_SPACE_DST, 0u);
+
+    for (i = 0u; i < info->rankCount; i++) {
+      refs[2u + i] = planRef(i, GPU_COLLECTIVE_SPACE_SCRATCH, i == rank ? 0u : rank * plan->slotBytes);
+    }
+  }
+}
+
+/* links between all of them, as a store has to get there soon */
+static bool
+planExchanges(const GPUCollectivePlanInfo *info) {
+  uint32_t i;
+
+  if (!info->exchange || info->op != GPU_COLLECTIVE_ALL_REDUCE_EXT || info->rankCount > GPU_COLLECTIVE_FAN
+      || info->blockBytes > PLAN_EXCHANGE_BLOCK || info->blockBytes % sizeof(uint32_t) != 0u) {
+    return false;
+  }
+
+  for (i = 0u; i < info->rankCount * info->rankCount; i++) {
+    if (info->costs[i] > GPU_COLLECTIVE_LINK)
+      return false;
+  }
+
+  return true;
+}
+
 /* how long the busiest way takes for the blocks each algorithm sends over
  * it, two for a pair or 2 * (n - 1) from each rank to the next. links are the
  * pair's own; the bus is one for all of a device's pairs */
@@ -854,6 +923,11 @@ planAlgorithm(const GPUCollectivePlanInfo *info, const uint32_t *order) {
 
   if (info->algorithm != GPU_COLLECTIVE_AUTO_EXT)
     return info->algorithm;
+
+  if (info->blockBytes * info->rankCount <= PLAN_EXCHANGE_TOTAL
+      && (!info->chunkBytes || info->blockBytes <= info->chunkBytes) && planExchanges(info)) {
+    return GPU_COLLECTIVE_EXCHANGE_EXT;
+  }
 
   if (info->op == GPU_COLLECTIVE_BROADCAST_EXT)
     return info->blockBytes <= PLAN_SMALL_TOTAL || info->rankCount == 2u ? GPU_COLLECTIVE_DIRECT_EXT
@@ -954,6 +1028,11 @@ collectivePlan(const GPUCollectivePlanInfo *info, GPUCollectivePlan *plan) {
     }
   }
 
+  if (plan->algorithm == GPU_COLLECTIVE_EXCHANGE_EXT && !planExchanges(info)) {
+    free(order);
+    return GPU_ERROR_UNSUPPORTED;
+  }
+
   plan->ends      = calloc(info->rankCount, sizeof(*plan->ends));
   planner.seen    = calloc((size_t)planner.laneCount * planner.laneCount, sizeof(*planner.seen));
   planner.touched = calloc((size_t)planner.laneCount * info->rankCount, sizeof(*planner.touched));
@@ -963,6 +1042,8 @@ collectivePlan(const GPUCollectivePlanInfo *info, GPUCollectivePlan *plan) {
   if (!planner.failed && plan->algorithm == GPU_COLLECTIVE_LIBRARY_EXT) {
     planLibrary(&planner);
     planEnds(&planner);
+  } else if (!planner.failed && plan->algorithm == GPU_COLLECTIVE_EXCHANGE_EXT) {
+    planExchange(&planner);
   } else if (!planner.failed) {
     switch (info->op) {
       case GPU_COLLECTIVE_ALL_REDUCE_EXT:

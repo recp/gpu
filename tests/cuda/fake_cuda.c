@@ -152,6 +152,7 @@ struct FakeStreamOp {
   uint32_t          flowCount;
   uint32_t          logIndex;
   uint32_t          streamIndex;
+  uint32_t          fill;
   bool              started;
   bool              sent;
   bool              ready;
@@ -590,6 +591,7 @@ fakeMoveRegion(const CUDA_MEMCPY3D *region) {
 static void
 fakeFinishOp(uint32_t index) {
   FakeStreamOp *op;
+  uint64_t      i;
 
   op                         = fake.running[index];
   fake.running[index]        = fake.running[--fake.runningCount];
@@ -605,6 +607,10 @@ fakeFinishOp(uint32_t index) {
       memcpy((void *)(uintptr_t)op->call.accesses[1].address,
              (const void *)(uintptr_t)op->call.accesses[0].address,
              op->call.accesses[0].size);
+    }
+  } else if (fake.log[op->logIndex].kind == FAKE_OP_FILL) {
+    for (i = 0u; i < op->call.accesses[0].size; i += sizeof(op->fill)) {
+      memcpy((void *)(uintptr_t)(op->call.accesses[0].address + i), &op->fill, sizeof(op->fill));
     }
   } else if (op->kernel) {
     op->kernel->run(&op->call);
@@ -1129,6 +1135,9 @@ cuDeviceGetAttribute(int *value, int attribute, CUdevice device) {
     case CU_DEVICE_ATTRIBUTE_WARP_SIZE:
       *value = 32;
       break;
+    case CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT:
+      *value = 128;
+      break;
     case CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING:
       *value = 1;
       break;
@@ -1591,6 +1600,32 @@ fakePlace(FakeStreamOp *op, const char *what) {
   return true;
 }
 
+/* the owner of what a launch touches, for its flows */
+static void
+fakeKernelFlows(FakeStreamOp *op) {
+  const FakeAllocation *allocation;
+  const FakeAccess     *access;
+  uint32_t              i;
+  int                   device;
+
+  device = op->stream->context->device;
+
+  for (i = 0u; i < op->call.accessCount; i++) {
+    access = &op->call.accesses[i];
+
+    if (access->size == 0u || !(allocation = fakeFind(access->address, access->size)))
+      continue;
+
+    if (access->write) {
+      fakeAddFlow(op, device, allocation->device, access->size);
+    } else {
+      fakeAddFlow(op, allocation->device, device, access->size);
+    }
+
+    fake.log[op->logIndex].bytes += access->size;
+  }
+}
+
 /* region: the copy's to an array, dst and src are the bytes from its first to its last then */
 static CUresult
 fakeCopy(const FakeAccess *dst, const FakeAccess *src, const CUDA_MEMCPY3D *region, CUstream stream) {
@@ -1855,6 +1890,38 @@ FAKE_API
 CUresult
 cuArrayDestroy(CUarray array) {
   return cuMipmappedArrayDestroy((CUmipmappedArray)array);
+}
+
+FAKE_API
+CUresult
+cuMemsetD32Async(CUdeviceptr dst, unsigned int value, size_t count, CUstream stream) {
+  FakeStreamOp *op;
+  CUresult      result;
+
+  pthread_mutex_lock(&fake.lock);
+
+  if (!fakeStreamValid(stream, "a fill")) {
+    pthread_mutex_unlock(&fake.lock);
+    return FAKE_INVALID_HANDLE;
+  }
+
+  op                   = fakeGive(stream, FAKE_OP_FILL, NULL);
+  op->fill             = value;
+  op->call.accessCount = 1u;
+  op->call.accesses[0] = (FakeAccess){.address = dst, .size = count * sizeof(value), .write = true};
+  op->call.nanoseconds = kCopyNs;
+  result               = CUDA_SUCCESS;
+
+  if (fakePlace(op, "a fill")) {
+    fakeKernelFlows(op);
+  } else {
+    op->call.accesses[0].size = 0u;
+    result                    = CUDA_ERROR_INVALID_VALUE;
+  }
+
+  pthread_mutex_unlock(&fake.lock);
+
+  return result;
 }
 
 /* modules: the entries' names, parameters and clusters, read from the PTX */
@@ -2159,32 +2226,6 @@ cuTensorMapEncodeTiled(CUtensorMap    *map,
   memcpy(map, &description, sizeof(description));
 
   return CUDA_SUCCESS;
-}
-
-/* the owner of what a launch touches, for its flows */
-static void
-fakeKernelFlows(FakeStreamOp *op) {
-  const FakeAllocation *allocation;
-  const FakeAccess     *access;
-  uint32_t              i;
-  int                   device;
-
-  device = op->stream->context->device;
-
-  for (i = 0u; i < op->call.accessCount; i++) {
-    access = &op->call.accesses[i];
-
-    if (access->size == 0u || !(allocation = fakeFind(access->address, access->size)))
-      continue;
-
-    if (access->write) {
-      fakeAddFlow(op, device, allocation->device, access->size);
-    } else {
-      fakeAddFlow(op, allocation->device, device, access->size);
-    }
-
-    fake.log[op->logIndex].bytes += access->size;
-  }
 }
 
 static CUresult

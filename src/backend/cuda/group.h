@@ -22,9 +22,10 @@
 #include "../../api/device_group_internal.h"
 
 enum {
-  CUDA_STAGE_SLOT_COUNT    = 4u,
-  CUDA_STAGE_SLOT_BYTES    = 4u << 20,
-  CUDA_REDUCE_KERNEL_COUNT = 10u
+  CUDA_STAGE_SLOT_COUNT        = 4u,
+  CUDA_STAGE_SLOT_BYTES        = 4u << 20,
+  CUDA_REDUCE_KERNEL_COUNT     = 10u,
+  CUDA_COLLECTIVE_KERNEL_COUNT = CUDA_REDUCE_KERNEL_COUNT * 2u /* and as many that exchange */
 };
 
 #if defined(_WIN32) || defined(WIN32)
@@ -71,8 +72,8 @@ typedef struct ncclComm *GPUCudaComm;
 /* what collectives have on a device, made when the first one needs it */
 typedef struct GPUCudaGroupDevice {
   GPUCudaLane    lanes[GPU_COLLECTIVE_LANES];
-  GPUCudaModule *modules[CUDA_REDUCE_KERNEL_COUNT];
-  CUfunction     functions[CUDA_REDUCE_KERNEL_COUNT];
+  GPUCudaModule *modules[CUDA_COLLECTIVE_KERNEL_COUNT];
+  CUfunction     functions[CUDA_COLLECTIVE_KERNEL_COUNT];
 } GPUCudaGroupDevice;
 
 struct GPUDeviceGroupCuda {
@@ -242,7 +243,7 @@ cuda_worldEnd(GPUDeviceGroupCuda *group, uint32_t rank, int error);
  * and signals can be given, */
 GPUResult
 cuda_queueCheck(GPUQueueCuda *queue, const GPUCollectiveRankSubmitEXT *submit);
-/* its waits, and an event for what the lanes do after them, */
+/* its waits, and an event (or NULL) for what the lanes do after them, */
 CUresult
 cuda_queueStart(GPUQueueCuda *queue, const GPUCollectiveRankSubmitEXT *submit, CUevent started);
 /* and the end: after the marks the lanes left, its signals and the command's

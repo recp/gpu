@@ -1,0 +1,330 @@
+/*
+ * Copyright (C) 2026 Recep Aslantas
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* an all-reduce in one kernel on each device, all of them running at once. a
+ * thread takes three words of the values: it stores them in every other
+ * device's memory, with the round's number as the fourth in the same store,
+ * and then reads the same three of each from its own memory, over and over
+ * until they carry that number. so nothing else has to say that they are
+ * there, and no store has to come before another.
+ *
+ * a thread sends all of its values before it waits for the first one: no two
+ * devices wait for what the other has yet to send.
+ *
+ * reduce_ptx.inc is made from this: build the target gpu-cuda-reduce-ptx
+ * after a change */
+
+const SUM: uint = 0u
+const MIN: uint = 1u
+const MAX: uint = 2u
+
+/* reads between two looks at the stop word, which is far */
+const PATIENCE: uint = 0xffffu
+
+#function_constant(0)
+spec const OP: uint = SUM
+
+/* the 16-bit elements are bfloats */
+#function_constant(1)
+spec const BFLOAT: bool = false
+
+struct Push {
+  words:   uint
+  slot:    uint  /* a rank's place in the inbox, in elements */
+  rank:    uint
+  ranks:   uint
+  threads: uint
+  round:   uint
+  scale:   float /* of a sum of floats */
+}
+
+fn join<T>(a: T, b: T) -> T {
+  if OP == MIN {
+    return min(a, b)
+  }
+
+  if OP == MAX {
+    return max(a, b)
+  }
+
+  return a + b
+}
+
+/* the last three words can be fewer */
+fn words(src: &[uint], push: Push, at: uint) -> uint3 {
+  let i = at * 3u
+  var v = uint3(src[i], 0u, 0u)
+
+  if i + 1u < push.words {
+    v.y = src[i + 1u]
+  }
+
+  if i + 2u < push.words {
+    v.z = src[i + 2u]
+  }
+
+  return v
+}
+
+fn put(dst: &mut [uint], push: Push, at: uint, v: uint3) {
+  let i = at * 3u
+
+  dst[i] = v.x
+
+  if i + 1u < push.words {
+    dst[i + 1u] = v.y
+  }
+
+  if i + 2u < push.words {
+    dst[i + 2u] = v.z
+  }
+}
+
+/* a rank's words of this round, once they are there: own for this device's,
+ * which nobody sends. 0s if the host says that some never will be */
+fn take(inbox: &mut [uint4], stop: &mut [uint], push: Push, sender: uint, at: uint, own: uint3) -> uint3 {
+  if sender == push.rank {
+    return own
+  }
+
+  let i     = sender * push.slot + at
+  var v     = inbox.coherent_load(i)
+  var reads = 0u
+
+  while v.w != push.round {
+    reads += 1u
+
+    if (reads & PATIENCE) == 0u && stop.coherent_load(0u) != 0u {
+      return uint3(0u)
+    }
+
+    v = inbox.coherent_load(i)
+  }
+
+  return v.xyz
+}
+
+/* in the order of the ranks, so all of them end with the same bits */
+fn reduce32<T>(inbox: &mut [uint4], stop: &mut [uint], push: Push, at: uint, own: uint3) -> T {
+  var v = bitcast<T>(take(inbox, stop, push, 0u, at, own))
+
+  for i in 1u..push.ranks {
+    v = join(v, bitcast<T>(take(inbox, stop, push, i, at, own)))
+  }
+
+  return v
+}
+
+fn scaled(v: float3, push: Push) -> float3 {
+  return OP == SUM ? v * push.scale : v
+}
+
+/* three words of 16-bit elements as floats: the low ones and the high ones */
+struct Halves {
+  low:  float3
+  high: float3
+}
+
+fn widen(v: uint3) -> Halves {
+  var h: Halves
+
+  if BFLOAT {
+    h.low  = bitcast<float3>(v << 16u)
+    h.high = bitcast<float3>(v & 0xffff0000u)
+  } else {
+    h.low  = float3(bitcast<half3>(ushort3(v & 0xffffu)))
+    h.high = float3(bitcast<half3>(ushort3(v >> 16u)))
+  }
+
+  return h
+}
+
+/* to the nearest, ties to even. a NaN stays one: told by its bits, as a
+ * compiler may take v for a number */
+fn narrow(v: float3) -> uint3 {
+  if BFLOAT {
+    let bits = bitcast<uint3>(v)
+    let near = (bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u
+
+    return (bits & 0x7fffffffu) > uint3(0x7f800000u) ? uint3(0x7fc0u) : near
+  }
+
+  return uint3(bitcast<ushort3>(half3(v)))
+}
+
+/* in floats, so a sum is rounded to 16 bits once */
+fn sum16(inbox: &mut [uint4], stop: &mut [uint], push: Push, at: uint, own: uint3) -> uint3 {
+  var sum = widen(take(inbox, stop, push, 0u, at, own))
+
+  for i in 1u..push.ranks {
+    let v = widen(take(inbox, stop, push, i, at, own))
+
+    sum.low  += v.low
+    sum.high += v.high
+  }
+
+  return narrow(sum.low * push.scale) | (narrow(sum.high * push.scale) << 16u)
+}
+
+fn send(to0: &mut [uint4], to1: &mut [uint4], to2: &mut [uint4], to3: &mut [uint4],
+        to4: &mut [uint4], to5: &mut [uint4], to6: &mut [uint4], to7: &mut [uint4],
+        push: Push, at: uint, own: uint3) {
+  let v = uint4(own, push.round)
+
+  if push.rank != 0u {
+    to0.coherent_store(at, v)
+  }
+
+  if push.rank != 1u {
+    to1.coherent_store(at, v)
+  }
+
+  if push.ranks > 2u {
+    if push.rank != 2u {
+      to2.coherent_store(at, v)
+    }
+
+    if push.ranks > 3u && push.rank != 3u {
+      to3.coherent_store(at, v)
+    }
+
+    if push.ranks > 4u {
+      if push.rank != 4u {
+        to4.coherent_store(at, v)
+      }
+
+      if push.ranks > 5u && push.rank != 5u {
+        to5.coherent_store(at, v)
+      }
+
+      if push.ranks > 6u && push.rank != 6u {
+        to6.coherent_store(at, v)
+      }
+
+      if push.ranks > 7u && push.rank != 7u {
+        to7.coherent_store(at, v)
+      }
+    }
+  }
+}
+
+kern(256) exchange_f32(
+  src: [uint] #buffer(0),
+  inout dst: [uint] #buffer(1),
+  inout inbox: [uint4] #buffer(2),
+  inout stop: [uint] #buffer(3),
+  inout to0: [uint4] #buffer(4),
+  inout to1: [uint4] #buffer(5),
+  inout to2: [uint4] #buffer(6),
+  inout to3: [uint4] #buffer(7),
+  inout to4: [uint4] #buffer(8),
+  inout to5: [uint4] #buffer(9),
+  inout to6: [uint4] #buffer(10),
+  inout to7: [uint4] #buffer(11),
+  push: Push #push_constant,
+  i:    uint #global_id
+) {
+  let count = (push.words + 2u) / 3u
+
+  for (var at = i; at < count; at += push.threads) {
+    send(to0, to1, to2, to3, to4, to5, to6, to7, push, at, words(src, push, at))
+  }
+
+  for (var at = i; at < count; at += push.threads) {
+    put(dst, push, at, bitcast<uint3>(scaled(reduce32<float3>(inbox, stop, push, at, words(src, push, at)), push)))
+  }
+}
+
+kern(256) exchange_i32(
+  src: [uint] #buffer(0),
+  inout dst: [uint] #buffer(1),
+  inout inbox: [uint4] #buffer(2),
+  inout stop: [uint] #buffer(3),
+  inout to0: [uint4] #buffer(4),
+  inout to1: [uint4] #buffer(5),
+  inout to2: [uint4] #buffer(6),
+  inout to3: [uint4] #buffer(7),
+  inout to4: [uint4] #buffer(8),
+  inout to5: [uint4] #buffer(9),
+  inout to6: [uint4] #buffer(10),
+  inout to7: [uint4] #buffer(11),
+  push: Push #push_constant,
+  i:    uint #global_id
+) {
+  let count = (push.words + 2u) / 3u
+
+  for (var at = i; at < count; at += push.threads) {
+    send(to0, to1, to2, to3, to4, to5, to6, to7, push, at, words(src, push, at))
+  }
+
+  for (var at = i; at < count; at += push.threads) {
+    put(dst, push, at, bitcast<uint3>(reduce32<int3>(inbox, stop, push, at, words(src, push, at))))
+  }
+}
+
+kern(256) exchange_u32(
+  src: [uint] #buffer(0),
+  inout dst: [uint] #buffer(1),
+  inout inbox: [uint4] #buffer(2),
+  inout stop: [uint] #buffer(3),
+  inout to0: [uint4] #buffer(4),
+  inout to1: [uint4] #buffer(5),
+  inout to2: [uint4] #buffer(6),
+  inout to3: [uint4] #buffer(7),
+  inout to4: [uint4] #buffer(8),
+  inout to5: [uint4] #buffer(9),
+  inout to6: [uint4] #buffer(10),
+  inout to7: [uint4] #buffer(11),
+  push: Push #push_constant,
+  i:    uint #global_id
+) {
+  let count = (push.words + 2u) / 3u
+
+  for (var at = i; at < count; at += push.threads) {
+    send(to0, to1, to2, to3, to4, to5, to6, to7, push, at, words(src, push, at))
+  }
+
+  for (var at = i; at < count; at += push.threads) {
+    put(dst, push, at, reduce32<uint3>(inbox, stop, push, at, words(src, push, at)))
+  }
+}
+
+kern(256) exchange_16(
+  src: [uint] #buffer(0),
+  inout dst: [uint] #buffer(1),
+  inout inbox: [uint4] #buffer(2),
+  inout stop: [uint] #buffer(3),
+  inout to0: [uint4] #buffer(4),
+  inout to1: [uint4] #buffer(5),
+  inout to2: [uint4] #buffer(6),
+  inout to3: [uint4] #buffer(7),
+  inout to4: [uint4] #buffer(8),
+  inout to5: [uint4] #buffer(9),
+  inout to6: [uint4] #buffer(10),
+  inout to7: [uint4] #buffer(11),
+  push: Push #push_constant,
+  i:    uint #global_id
+) {
+  let count = (push.words + 2u) / 3u
+
+  for (var at = i; at < count; at += push.threads) {
+    send(to0, to1, to2, to3, to4, to5, to6, to7, push, at, words(src, push, at))
+  }
+
+  for (var at = i; at < count; at += push.threads) {
+    put(dst, push, at, sum16(inbox, stop, push, at, words(src, push, at)))
+  }
+}

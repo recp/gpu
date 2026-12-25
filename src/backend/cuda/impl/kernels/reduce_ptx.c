@@ -14,11 +14,12 @@
  * limitations under the License.
  */
 
-/* writes reduce_ptx.inc: the PTX USL makes of reduce.usl, for each element
- * type and operation. PTX of the first devices whose memory peers reach at
- * full speed: the driver compiles it for the one that is there.
+/* writes reduce_ptx.inc: the PTX USL makes of reduce.usl and exchange.usl, for
+ * each element type and operation. PTX of the first devices that can run it:
+ * the driver compiles it for the one that is there. exchange.usl's needs a
+ * driver that knows PTX 8.4, for loads and stores of 16 bytes at once.
  *
- *   gpu-cuda-reduce-ptx reduce.us reduce_ptx.inc
+ *   gpu-cuda-reduce-ptx reduce.us exchange.us reduce_ptx.inc
  */
 
 #include <us/us.h>
@@ -29,7 +30,9 @@
 #include <string.h>
 
 enum {
-  REDUCE_LINE_LENGTH = 112
+  REDUCE_LINE_LENGTH    = 112,
+  REDUCE_ARTIFACT_COUNT = 2,
+  REDUCE_EXCHANGE       = 1 /* the second artifact */
 };
 
 typedef struct ReduceKernel {
@@ -37,20 +40,31 @@ typedef struct ReduceKernel {
   const char *name;
   const char *symbol;
   uint32_t    op;
+  uint32_t    artifact;
   bool        bfloat;
 } ReduceKernel;
 
 static const ReduceKernel reduceKernels[] = {
-  {"reduce_f32",  "sum_f32",  "cuda__sumF32",  0u, false},
-  {"reduce_f16",  "sum_f16",  "cuda__sumF16",  0u, false},
-  {"reduce_bf16", "sum_bf16", "cuda__sumBF16", 0u, true},
-  {"reduce_u32",  "sum_u32",  "cuda__sumU32",  0u, false},
-  {"reduce_f32",  "min_f32",  "cuda__minF32",  1u, false},
-  {"reduce_i32",  "min_i32",  "cuda__minI32",  1u, false},
-  {"reduce_u32",  "min_u32",  "cuda__minU32",  1u, false},
-  {"reduce_f32",  "max_f32",  "cuda__maxF32",  2u, false},
-  {"reduce_i32",  "max_i32",  "cuda__maxI32",  2u, false},
-  {"reduce_u32",  "max_u32",  "cuda__maxU32",  2u, false}
+  {"reduce_f32",   "sum_f32",           "cuda__sumF32",          0u, 0u, false},
+  {"reduce_f16",   "sum_f16",           "cuda__sumF16",          0u, 0u, false},
+  {"reduce_bf16",  "sum_bf16",          "cuda__sumBF16",         0u, 0u, true},
+  {"reduce_u32",   "sum_u32",           "cuda__sumU32",          0u, 0u, false},
+  {"reduce_f32",   "min_f32",           "cuda__minF32",          1u, 0u, false},
+  {"reduce_i32",   "min_i32",           "cuda__minI32",          1u, 0u, false},
+  {"reduce_u32",   "min_u32",           "cuda__minU32",          1u, 0u, false},
+  {"reduce_f32",   "max_f32",           "cuda__maxF32",          2u, 0u, false},
+  {"reduce_i32",   "max_i32",           "cuda__maxI32",          2u, 0u, false},
+  {"reduce_u32",   "max_u32",           "cuda__maxU32",          2u, 0u, false},
+  {"exchange_f32", "exchange_sum_f32",  "cuda__exchangeSumF32",  0u, 1u, false},
+  {"exchange_16",  "exchange_sum_f16",  "cuda__exchangeSumF16",  0u, 1u, false},
+  {"exchange_16",  "exchange_sum_bf16", "cuda__exchangeSumBF16", 0u, 1u, true},
+  {"exchange_u32", "exchange_sum_u32",  "cuda__exchangeSumU32",  0u, 1u, false},
+  {"exchange_f32", "exchange_min_f32",  "cuda__exchangeMinF32",  1u, 1u, false},
+  {"exchange_i32", "exchange_min_i32",  "cuda__exchangeMinI32",  1u, 1u, false},
+  {"exchange_u32", "exchange_min_u32",  "cuda__exchangeMinU32",  1u, 1u, false},
+  {"exchange_f32", "exchange_max_f32",  "cuda__exchangeMaxF32",  2u, 1u, false},
+  {"exchange_i32", "exchange_max_i32",  "cuda__exchangeMaxI32",  2u, 1u, false},
+  {"exchange_u32", "exchange_max_u32",  "cuda__exchangeMaxU32",  2u, 1u, false}
 };
 
 static void*
@@ -127,50 +141,61 @@ reduceWrite(FILE *output, const ReduceKernel *kernel, const char *ptx, size_t si
 
 int
 main(int argc, char **argv) {
-  USCompileInput    input  = {0};
-  USCompileOutput   result = {0};
-  USLCompileOptions options;
-  USLTargetSpec     target;
-  USConstant        constants[2] = {0};
-  FILE             *output;
-  void             *artifact;
-  size_t            size;
-  uint32_t          floatMode;
-  uint32_t          i;
-  bool              ok;
+  USCompileInput        input  = {0};
+  USCompileOutput       result = {0};
+  USLCapabilityAtomDesc atoms[2];
+  USLCompileOptions     options;
+  USLTargetSpec         targets[REDUCE_ARTIFACT_COUNT];
+  USConstant            constants[2] = {0};
+  FILE                 *output;
+  void                 *artifacts[REDUCE_ARTIFACT_COUNT] = {0};
+  size_t                sizes[REDUCE_ARTIFACT_COUNT];
+  uint32_t              floatModes[REDUCE_ARTIFACT_COUNT];
+  uint32_t              flags;
+  uint32_t              i;
+  bool                  ok;
 
-  if (argc != 3 || !(artifact = reduceRead(argv[1], &size))) {
-    fprintf(stderr, "usage: %s reduce.us reduce_ptx.inc\n", argv[0]);
+  ok = argc == REDUCE_ARTIFACT_COUNT + 2;
+
+  for (i = 0u; i < REDUCE_ARTIFACT_COUNT && ok; i++) {
+    ok = (artifacts[i] = reduceRead(argv[i + 1u], &sizes[i]))
+         && us_artifact_float_mode(artifacts[i], sizes[i], &floatModes[i]) == USLOk;
+  }
+
+  for (i = 0u; i < REDUCE_ARTIFACT_COUNT && ok; i++) {
+    ok = us_target_init(&targets[i], USL_BACKEND_PTX, USL_TARGET_PROFILE_NONE) == USLOk;
+  }
+
+  if (!ok || us_cap_atom_text(&atoms[0], "ptx_8_4") != USLOk || us_cap_atom_text(&atoms[1], "sm_70") != USLOk
+      || us_target_extra_atoms(&targets[REDUCE_EXCHANGE], atoms, 2u) != USLOk
+      || us_compile_options_default(&options) != USLOk || !(output = fopen(argv[REDUCE_ARTIFACT_COUNT + 1], "wb"))) {
+    fprintf(stderr, "usage: %s reduce.us exchange.us reduce_ptx.inc\n", argv[0]);
+    free(artifacts[1]);
+    free(artifacts[0]);
     return 2;
   }
 
-  if (us_target_init(&target, USL_BACKEND_PTX, USL_TARGET_PROFILE_NONE) != USLOk
-      || us_compile_options_default(&options) != USLOk
-      || us_artifact_float_mode(artifact, size, &floatMode) != USLOk || !(output = fopen(argv[2], "wb"))) {
-    free(artifact);
-    return 1;
-  }
-
-  options.flags       |= floatMode;
+  flags                = options.flags;
   constants[0].id      = 0u;
   constants[0].type    = USL_RUNTIME_TYPE_U32;
   constants[1].id      = 1u;
   constants[1].type    = USL_RUNTIME_TYPE_BOOL;
   input.abi_version    = US_COMPILE_INPUT_VERSION;
   input.flags          = US_COMPILE_INPUT_FLAG_DISABLE_DISK_CACHE;
-  input.artifact       = artifact;
-  input.artifact_size  = size;
-  input.target         = &target;
   input.options        = &options;
   input.constants      = constants;
   input.constant_count = 2u;
-  ok                   = fputs("/* made from reduce.usl by reduce_ptx.c */\n", output) >= 0;
+  ok                   = fputs("/* made from reduce.usl and exchange.usl by reduce_ptx.c */\n", output) >= 0;
 
   for (i = 0u; i < sizeof(reduceKernels) / sizeof(reduceKernels[0]) && ok; i++) {
     constants[0].value.u32     = reduceKernels[i].op;
     constants[1].value.boolean = reduceKernels[i].bfloat;
     input.entry_point_names    = &reduceKernels[i].entry;
     input.entry_point_count    = 1u;
+    input.target               = &targets[reduceKernels[i].artifact];
+    input.artifact             = artifacts[reduceKernels[i].artifact];
+    input.artifact_size        = sizes[reduceKernels[i].artifact];
+    options.flags              = flags | floatModes[reduceKernels[i].artifact];
 
     if ((ok = us_compile(&input, &result) == USLOk)) {
       ok = reduceWrite(output, &reduceKernels[i], result.backend_data, result.backend_size);
@@ -183,7 +208,8 @@ main(int argc, char **argv) {
   }
 
   ok = fclose(output) == 0 && ok;
-  free(artifact);
+  free(artifacts[1]);
+  free(artifacts[0]);
 
   return ok ? 0 : 1;
 }

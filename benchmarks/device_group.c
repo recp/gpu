@@ -41,9 +41,9 @@ enum {
   MAX_DEVICES     = 16,
   MAX_ROUNDS      = 64,
   WORK_COUNT      = 2,
-  ALGORITHM_COUNT = 4,
+  ALGORITHM_COUNT = 5,
   OP_COUNT        = 4,
-  LATENCY_COUNT   = 2,
+  LATENCY_COUNT   = 3,
   STEP_COUNT      = 8,    /* of work, each with a collective */
   CHAIN_COUNT     = 64,   /* small kernels in a row. more than a stream holds would make the host wait */
   GATE_LIMIT      = 4096, /* dispatches */
@@ -129,15 +129,16 @@ static const char *const kOpNames[OP_COUNT] = {
 };
 
 static const char *const kAlgorithmNames[ALGORITHM_COUNT] = {
-  [GPU_COLLECTIVE_AUTO_EXT]    = "auto",
-  [GPU_COLLECTIVE_DIRECT_EXT]  = "direct",
-  [GPU_COLLECTIVE_RING_EXT]    = "ring",
-  [GPU_COLLECTIVE_LIBRARY_EXT] = "library"
+  [GPU_COLLECTIVE_AUTO_EXT]     = "auto",
+  [GPU_COLLECTIVE_DIRECT_EXT]   = "direct",
+  [GPU_COLLECTIVE_RING_EXT]     = "ring",
+  [GPU_COLLECTIVE_LIBRARY_EXT]  = "library",
+  [GPU_COLLECTIVE_EXCHANGE_EXT] = "exchange"
 };
 
 /* what a small sum is measured with */
 static const GPUCollectiveAlgorithmEXT kLatencyAlgorithms[LATENCY_COUNT] = {
-  GPU_COLLECTIVE_AUTO_EXT, GPU_COLLECTIVE_LIBRARY_EXT
+  GPU_COLLECTIVE_AUTO_EXT, GPU_COLLECTIVE_DIRECT_EXT, GPU_COLLECTIVE_LIBRARY_EXT
 };
 
 static const char *const kWorkNames[WORK_COUNT] = {"arithmetic", "memory"};

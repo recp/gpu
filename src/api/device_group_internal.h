@@ -31,6 +31,7 @@ struct GPUDeviceGroupEXT {
   uint32_t   rankCount; /* its world's; without one its own */
   uint32_t   firstRank;
   bool       concurrent; /* what is given to a device starts by itself, and beside what runs there */
+  bool       exchange;   /* and a store of 16 bytes is whole for every device that looks */
   GPUDevice *devices[];
 };
 

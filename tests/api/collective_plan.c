@@ -345,6 +345,80 @@ runPlan(const GPUCollectivePlan *plan, Memory *memory) {
   return true;
 }
 
+/* an exchange by hand, twice: all ranks send, then all take. every rank finds
+ * each one's values where its kernel looks for them, slot after slot from the
+ * start of its own scratch, and no two ranks nor turns share a line */
+static bool
+checkExchange(const GPUCollectivePlanInfo *info, const GPUCollectivePlan *plan, Memory *memory) {
+  const GPUCollectiveStep *step;
+  const GPUCollectiveRef  *refs;
+  uint8_t                 *seen; /* a rank's scratch, by lines */
+  uint64_t                 turn;
+  uint64_t                 used;
+  uint64_t                 begin;
+  uint64_t                 value;
+  uint64_t                 i;
+  uint32_t                 rank;
+  uint32_t                 other;
+  uint32_t                 t;
+
+  turn = plan->slotBytes * plan->rankCount;
+  used = (info->blockBytes + 11u) / 12u * 16u;
+  CHECK(plan->stepCount == info->rankCount && plan->waitCount == 0u && plan->scratchBytes == 2u * turn);
+  CHECK(plan->slotBytes % 256u == 0u && used <= plan->slotBytes);
+  CHECK(seen = calloc((size_t)info->rankCount, (size_t)(plan->scratchBytes / 256u)));
+
+  for (t = 0u; t < 2u; t++) {
+    for (rank = 0u; rank < info->rankCount; rank++) {
+      step = &plan->steps[rank];
+      refs = &plan->refs[step->firstRef];
+      CHECK(step->lane == rank * GPU_COLLECTIVE_LANES && step->kernel && step->last && step->waitCount == 0u);
+      CHECK(step->size == info->blockBytes && step->mark == GPU_COLLECTIVE_NO_MARK && step->sourceCount == 1u);
+      CHECK(step->targetCount == info->rankCount + 1u && plan->ends[rank].waitCount == 0u);
+      CHECK(refs[0].rank == rank && refs[0].space == GPU_COLLECTIVE_SPACE_SRC && refs[0].offset == 0u);
+      CHECK(refs[1].rank == rank && refs[1].space == GPU_COLLECTIVE_SPACE_DST && refs[1].offset == 0u);
+
+      for (other = 0u; other < info->rankCount; other++) {
+        CHECK(refs[2u + other].rank == other && refs[2u + other].space == GPU_COLLECTIVE_SPACE_SCRATCH);
+        begin = refs[2u + other].offset + t * turn;
+        CHECK(begin + used <= plan->scratchBytes);
+
+        if (other == rank) {
+          CHECK(refs[2u + other].offset == 0u);
+          continue;
+        }
+
+        for (i = begin / 256u; i < (begin + used + 255u) / 256u; i++) {
+          CHECK(!seen[other * (plan->scratchBytes / 256u) + i]);
+          seen[other * (plan->scratchBytes / 256u) + i] = 1u;
+        }
+
+        for (i = 0u; i < info->blockBytes / ELEMENT_BYTES; i++) {
+          memory[other].words[(memory[other].base[GPU_COLLECTIVE_SPACE_SCRATCH] + begin) / ELEMENT_BYTES + i] =
+            element(rank, i);
+        }
+      }
+    }
+
+    for (rank = 0u; rank < info->rankCount; rank++) {
+      for (i = 0u; i < info->blockBytes / ELEMENT_BYTES; i++) {
+        value = 0u;
+
+        for (other = 0u; other < info->rankCount; other++) {
+          begin  = memory[rank].base[GPU_COLLECTIVE_SPACE_SCRATCH] + t * turn + other * plan->slotBytes;
+          value += other == rank ? element(rank, i) : memory[rank].words[begin / ELEMENT_BYTES + i];
+        }
+
+        memory[rank].words[memory[rank].base[GPU_COLLECTIVE_SPACE_DST] / ELEMENT_BYTES + i] = value * SCALE;
+      }
+    }
+  }
+
+  free(seen);
+
+  return true;
+}
+
 static uint64_t
 expected(const GPUCollectivePlanInfo *info, uint32_t rank, uint64_t index) {
   uint64_t sum;
@@ -369,6 +443,59 @@ expected(const GPUCollectivePlanInfo *info, uint32_t rank, uint64_t index) {
   return info->rankCount > 1u ? sum * SCALE : sum;
 }
 
+/* whether AUTO exchanges, at the sizes and between the devices it is for */
+static bool
+checkChoice(void) {
+  GPUCollectivePlanInfo info       = {0};
+  GPUCollectivePlan     plan;
+  uint32_t              costs[81];
+  uint32_t              i;
+  uint32_t              ranks;
+
+  for (i = 0u; i < 81u; i++) {
+    costs[i] = 5u;
+  }
+
+  info.costs    = costs;
+  info.fabric   = true;
+  info.exchange = true;
+
+  for (ranks = 2u; ranks <= 9u; ranks++) {
+    info.rankCount  = ranks;
+    info.blockBytes = (2u << 20) / ranks & ~7u;
+    CHECK(collectivePlan(&info, &plan) == GPU_OK);
+    CHECK((plan.algorithm == GPU_COLLECTIVE_EXCHANGE_EXT) == (ranks <= 8u));
+    collectivePlanFree(&plan);
+    info.blockBytes += 8u;
+    CHECK(collectivePlan(&info, &plan) == GPU_OK && plan.algorithm == GPU_COLLECTIVE_DIRECT_EXT);
+    collectivePlanFree(&plan);
+  }
+
+  info.rankCount  = 4u;
+  info.blockBytes = 4096u;
+  info.chunkBytes = 2048u;
+  CHECK(collectivePlan(&info, &plan) == GPU_OK && plan.algorithm == GPU_COLLECTIVE_DIRECT_EXT);
+  collectivePlanFree(&plan);
+  info.chunkBytes = 0u;
+  costs[6]        = GPU_COLLECTIVE_LINK + 1u;
+  CHECK(collectivePlan(&info, &plan) == GPU_OK && plan.algorithm == GPU_COLLECTIVE_DIRECT_EXT);
+  collectivePlanFree(&plan);
+  info.algorithm = GPU_COLLECTIVE_EXCHANGE_EXT;
+  CHECK(collectivePlan(&info, &plan) == GPU_ERROR_UNSUPPORTED);
+  costs[6]        = 5u;
+  info.blockBytes = 4098u;
+  CHECK(collectivePlan(&info, &plan) == GPU_ERROR_UNSUPPORTED);
+  info.blockBytes = (4u << 20) + 4u;
+  CHECK(collectivePlan(&info, &plan) == GPU_ERROR_UNSUPPORTED);
+  info.blockBytes = 4u << 20;
+  CHECK(collectivePlan(&info, &plan) == GPU_OK && plan.algorithm == GPU_COLLECTIVE_EXCHANGE_EXT);
+  collectivePlanFree(&plan);
+  info.exchange = false;
+  CHECK(collectivePlan(&info, &plan) == GPU_ERROR_UNSUPPORTED);
+
+  return true;
+}
+
 static bool
 checkPlan(const GPUCollectivePlanInfo *info, GPUResult expectedResult, uint32_t *outSteps) {
   GPUCollectivePlan plan;
@@ -389,9 +516,13 @@ checkPlan(const GPUCollectivePlanInfo *info, GPUResult expectedResult, uint32_t 
     CHECK(createMemory(info, &plan, rank, &memory[rank]));
   }
 
-  CHECK(checkSteps(info, &plan));
-  CHECK(checkOrder(info, &plan, memory));
-  CHECK(runPlan(&plan, memory));
+  if (plan.algorithm == GPU_COLLECTIVE_EXCHANGE_EXT) {
+    CHECK(checkExchange(info, &plan, memory));
+  } else {
+    CHECK(checkSteps(info, &plan));
+    CHECK(checkOrder(info, &plan, memory));
+    CHECK(runPlan(&plan, memory));
+  }
 
   for (rank = 0u; rank < info->rankCount; rank++) {
     for (i = 0u; i < count; i++) {
@@ -424,10 +555,16 @@ main(void) {
   uint32_t              kind;
   uint32_t              op;
   uint32_t              algorithm;
+  uint32_t              exchangeCount;
   bool                  apart;
+  bool                  linked;
 
-  planCount = 0u;
-  stepCount = 0u;
+  if (!checkChoice())
+    return 1;
+
+  exchangeCount = 0u;
+  planCount     = 0u;
+  stepCount     = 0u;
 
   if (!(costs = malloc(MAX_RANKS * MAX_RANKS * sizeof(*costs))))
     return 1;
@@ -439,6 +576,7 @@ main(void) {
     for (kind = 0u; kind < 5u; kind++) {
       info.rankCount = rankCounts[n];
       apart          = false;
+      linked         = true;
 
       for (i = 0u; i < info.rankCount * info.rankCount; i++) {
         costs[i] = i % (info.rankCount + 1u) == 0u ? 0u : kind == 0u ? 5u : 1u + (uint32_t)(randomNext() % 200u);
@@ -450,10 +588,15 @@ main(void) {
           costs[i] += GPU_COLLECTIVE_FAR;
           apart     = true;
         }
+
+        linked = linked && costs[i] <= GPU_COLLECTIVE_LINK;
       }
 
       for (op = 0u; op < 4u; op++) {
-        for (algorithm = 0u; algorithm < 3u; algorithm++) {
+        for (algorithm = 0u; algorithm < 5u; algorithm++) {
+          if (algorithm == GPU_COLLECTIVE_LIBRARY_EXT)
+            continue;
+
           for (e = 0u; e < sizeof(elements) / sizeof(elements[0]); e++) {
             for (round = 0u; round < 4u; round++) {
               /* many ranks have many steps: a few of their plans will do */
@@ -468,9 +611,17 @@ main(void) {
               info.root       = (uint32_t)(randomNext() % info.rankCount);
               info.fabric     = randomNext() % 2u == 0u;
               info.kernelCopy = info.blockBytes % 16u == 0u && randomNext() % 2u == 0u;
+              info.exchange   = randomNext() % 4u != 0u;
               result          = apart && algorithm == GPU_COLLECTIVE_DIRECT_EXT
                                 && (op == GPU_COLLECTIVE_ALL_REDUCE_EXT || op == GPU_COLLECTIVE_REDUCE_SCATTER_EXT)
                                   ? GPU_ERROR_UNSUPPORTED : GPU_OK;
+
+              if (algorithm == GPU_COLLECTIVE_EXCHANGE_EXT && info.rankCount > 1u) {
+                result = info.exchange && linked && op == GPU_COLLECTIVE_ALL_REDUCE_EXT && info.rankCount <= 8u
+                           ? GPU_OK : GPU_ERROR_UNSUPPORTED;
+                exchangeCount += result == GPU_OK ? 1u : 0u;
+              }
+
               planCount++;
 
               if (!checkPlan(&info, result, &stepCount)) {
@@ -494,7 +645,7 @@ main(void) {
   }
 
   free(costs);
-  printf("%u plans, %u steps ok\n", planCount, stepCount);
+  printf("%u plans, %u of them exchanges, %u steps ok\n", planCount, exchangeCount, stepCount);
 
   return 0;
 }
