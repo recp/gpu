@@ -57,6 +57,13 @@ enum {
   CUDA_MAX_PARAM_DATA_BYTES          = GPU_SHADER_PTX_MAX_PARAM_BYTES + CUDA_MAX_TENSOR_MAP_BUFFERS * 8u
 };
 
+/* a pipeline's kernels: the plain one, and for grids that divide into them one whose groups run in clusters */
+enum {
+  CUDA_KERNEL_PLAIN    = 0u,
+  CUDA_KERNEL_CLUSTERS = 1u,
+  CUDA_KERNEL_COUNT    = 2u
+};
+
 typedef struct GPUCudaStage       GPUCudaStage;
 typedef struct GPUCudaTimeline    GPUCudaTimeline;
 typedef struct GPUDeviceGroupCuda GPUDeviceGroupCuda;
@@ -168,6 +175,12 @@ typedef struct GPUCudaNumber {
 #define CUDA_NUMBER_VALUE  UINT32_MAX
 #define CUDA_NUMBER_PUSHED (UINT32_MAX - 1u)
 
+typedef struct GPUCudaKernel {
+  GPUCudaModule *module;
+  CUfunction     function;   /* NULL: the pipeline has no such kernel */
+  uint32_t       cluster[3]; /* the blocks of a cluster, 0: it has none */
+} GPUCudaKernel;
+
 /* a matrix the kernel's tiles are copied from, or a batch of them: only the kernel knows which one it takes */
 typedef struct GPUCudaTensorMap {
   uint32_t      param;  /* its address */
@@ -178,14 +191,14 @@ typedef struct GPUCudaTensorMap {
   GPUCudaNumber numbers[CUDA_MAX_TENSOR_MAP_NUMBERS]; /* first element, columns, rows and stride */
 } GPUCudaTensorMap;
 
-/* what a kernel has the host describe to the copy engine at each launch (impl/tensor_map.c) */
+/* what a pipeline's kernels have the host describe to the copy engine at each launch (impl/tensor_map.c) */
 typedef struct GPUCudaTensorMaps {
   uint32_t         bufferOffset; /* in a dispatch's parameters, 8 bytes for each of the buffers: a uniform buffer's
                                   * GPUBufferCuda*, or how many bytes a storage buffer has from its address on */
   uint32_t         bufferCount;
   uint32_t         buffers[CUDA_MAX_TENSOR_MAP_BUFFERS]; /* the parameters with numbers, or with a batch */
-  uint32_t         count;
-  GPUCudaTensorMap maps[];
+  uint32_t         counts[CUDA_KERNEL_COUNT]; /* 0: the kernel has no parameter for maps */
+  GPUCudaTensorMap maps[]; /* the plain kernel's, then the other's: its boxes, and so how many it has, can differ */
 } GPUCudaTensorMaps;
 
 /* the kernel's last parameter: bit k of made says that map k is there */
@@ -199,11 +212,9 @@ _Static_assert(offsetof(GPUCudaTensorMapParam, maps) == 64u, "tensor map paramet
 typedef struct GPUComputePipelineCuda {
   GPUComputePipelineState base;
   GPUComputePipeline     *pipeline;
-  GPUCudaModule          *module;
   CUDA_TEXTURE_DESC      *staticSamplers;
-  GPUCudaTensorMaps      *tensorMaps; /* NULL: the kernel has none */
-  CUfunction              function;
-  uint32_t                cluster[3]; /* the blocks of a cluster, 0: the kernel has none */
+  GPUCudaTensorMaps      *tensorMaps; /* NULL: the kernels have none */
+  GPUCudaKernel           kernels[CUDA_KERNEL_COUNT]; /* with the same parameters, but for the maps */
   uint32_t                paramCount;
   uint32_t                paramDataSize; /* with what the tensor maps need of the buffers */
   uint32_t                staticSamplerCount;
@@ -216,6 +227,7 @@ typedef struct GPUDispatchCuda {
   uint32_t            block[3];
   uint32_t            paramDataOffset;
   uint32_t            paramDataSize;
+  uint32_t            kernel; /* of the pipeline's */
   bool                remote; /* it can write other devices' memory */
   uint8_t             inlineParams[CUDA_INLINE_PARAM_BYTES];
 } GPUDispatchCuda;
@@ -332,12 +344,15 @@ CUresult
 cuda_getModuleFunction(GPUCudaModule *module,
                        const char    *name,
                        CUfunction    *outFunction);
-/* what the entry's module says of its tensor maps; none is GPU_OK too */
+/* what a kernel's module says of its tensor maps, the plain one's first; none is GPU_OK too */
 GPUResult
-cuda_readTensorMaps(GPUComputePipelineCuda *pipeline, const char *entryPoint);
+cuda_readTensorMaps(GPUComputePipelineCuda *pipeline, uint32_t kernel, const char *entryPoint);
 /* the maps of one launch, from its parameters. in the device's context */
 void
-cuda_makeTensorMaps(const GPUComputePipelineCuda *pipeline, const uint8_t *paramData, GPUCudaTensorMapParam *outParam);
+cuda_makeTensorMaps(const GPUComputePipelineCuda *pipeline,
+                    uint32_t                      kernel,
+                    const uint8_t                *paramData,
+                    GPUCudaTensorMapParam        *outParam);
 /* the device may write the buffer from now on: its copy on the host says nothing */
 void
 cuda_forgetContents(GPUBufferCuda *buffer);

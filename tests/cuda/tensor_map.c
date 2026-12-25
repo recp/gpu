@@ -15,7 +15,9 @@
  */
 
 /* the descriptions of a kernel's matrices for the copy engine: they hold what
- * the kernel reads when it runs, or aren't there. over the fake driver */
+ * the kernel reads when it runs, or aren't there. and the kernel's second
+ * version for clusters, whose tiles differ: the grid picks one of the two. over
+ * the fake driver */
 
 #include "group_test.h"
 
@@ -28,7 +30,9 @@ enum {
   UNIFORM_SIZE   = 512u,
   UNIFORM_OFFSET = 256u,
   BATCH_OFFSET   = 512u, /* of the left matrices in their buffer */
-  BOTH_MADE      = 3u
+  BOTH_MADE      = 3u,
+  GRIDS          = 16u,
+  KERNEL_OBJECTS = 2u /* the module and its table */
 };
 
 typedef enum Writer {
@@ -62,6 +66,20 @@ typedef struct Place {
   uint32_t made;
 } Place;
 
+/* a device, what GPU_CUDA_CLUSTER says, and the clusters its grids run in then */
+typedef struct ClusterCase {
+  const char *setting;
+  uint32_t    cluster;
+  uint32_t    maxCluster;
+  int         computeMajor;
+} ClusterCase;
+
+/* objects of the driver */
+typedef struct Objects {
+  uint32_t made;
+  uint32_t kept;
+} Objects;
+
 typedef struct TileTest {
   GroupTest     group;
   GPUBindGroup *bindings;
@@ -75,6 +93,8 @@ typedef struct TileTest {
 static uint32_t gRuns;
 static uint32_t gWrong;
 static uint32_t gMade;
+static uint32_t gCluster;   /* the device's, 0: none */
+static uint32_t gClustered; /* launches in one */
 static bool     gHasMaps;
 static Kind     gKind;
 
@@ -116,9 +136,34 @@ tileDescribe(FakeCall *call) {
   call->accesses[3] = (FakeAccess){.address = *(const uint64_t *)call->params[3], .size = sizeof(Shape)};
 }
 
-/* apart: of a batch, whose matrices all lie in the elements there are, and one more wouldn't */
+/* a square has no second matrix */
+static void
+squareDescribe(FakeCall *call) {
+  call->accessCount = 3u;
+  call->accesses[0] = (FakeAccess){.address = *(const uint64_t *)call->params[0], .size = LHS_COUNT * 2u};
+  call->accesses[1] = (FakeAccess){.address = *(const uint64_t *)call->params[1], .size = 64u, .write = true};
+  call->accesses[2] = (FakeAccess){.address = *(const uint64_t *)call->params[2], .size = sizeof(Shape)};
+}
+
+/* the grid alone decides between the two kernels. returns the groups that share a side */
+static uint32_t
+noteLaunch(const FakeCall *call) {
+  uint32_t cluster;
+
+  cluster = gCluster > 0u && call->grid[0] % gCluster == 0u ? gCluster : 0u;
+  gRuns++;
+  gWrong     += call->cluster[0] != cluster;
+  gClustered += call->cluster[0] > 0u;
+  gMade       = 0u;
+
+  return cluster > 0u ? cluster : 1u;
+}
+
+/* sharing: how many groups fetch a tile's rows together.
+ * apart: of a batch, whose matrices all lie in the elements there are, and one more wouldn't */
 static bool
 mapMatches(const FakeTensorMap *map,
+           uint32_t             sharing,
            uint64_t             address,
            uint32_t             elements,
            uint32_t             first,
@@ -140,10 +185,10 @@ mapMatches(const FakeTensorMap *map,
   /* two in a byte */
   if (gKind == KIND_PACKED)
     return map->address == address + first / 2u && map->rowBytes == stride / 2u && map->columns == (columns + 1u) / 2u
-           && map->rows == rows && map->bits == 8u && map->box[0] == 128u && map->box[1] == 128u;
+           && map->rows == rows && map->bits == 8u && map->box[0] == 128u && map->box[1] == 128u / sharing;
 
   return map->address == address + first * 2u && map->rowBytes == stride * 2u && map->columns == columns
-         && map->rows == rows && map->bits == 16u && map->box[0] == 64u;
+         && map->rows == rows && map->bits == 16u && map->box[0] == 64u && map->box[1] == 64u / sharing;
 }
 
 /* as the kernel would, it reads its numbers now */
@@ -152,11 +197,11 @@ tileRun(FakeCall *call) {
   FakeTensorMap map;
   const uint8_t *maps;
   const Shape   *shape;
+  uint32_t       sharing;
   uint32_t       last;
 
-  last = gKind == KIND_PACKED ? 6u : 4u;
-  gRuns++;
-  gMade    = 0u;
+  sharing  = noteLaunch(call);
+  last     = gKind == KIND_PACKED ? 6u : 4u;
   gHasMaps = call->paramCount == last + 1u;
 
   if (!gHasMaps)
@@ -166,10 +211,12 @@ tileRun(FakeCall *call) {
   maps  = call->params[last];
   gWrong += call->paramSizes[last] != 64u + 2u * 128u;
   memcpy(&gMade, maps, sizeof(gMade));
+  gWrong += gCluster > 0u && gMade != BOTH_MADE;
 
   if ((gMade & 1u) != 0u) {
     memcpy(&map, maps + 64u, sizeof(map));
     gWrong += !mapMatches(&map,
+                          sharing,
                           *(const uint64_t *)call->params[0],
                           LHS_COUNT - lhsOffset() / 2u,
                           shape->aOffset,
@@ -182,6 +229,7 @@ tileRun(FakeCall *call) {
   if ((gMade & 2u) != 0u) {
     memcpy(&map, maps + 192u, sizeof(map));
     gWrong += !mapMatches(&map,
+                          1u,
                           *(const uint64_t *)call->params[1],
                           RHS_COUNT,
                           shape->bOffset,
@@ -189,6 +237,43 @@ tileRun(FakeCall *call) {
                           gKind == KIND_PACKED ? shape->n : shape->k,
                           shape->bStride,
                           (uint64_t)shape->extra * 4u);
+  }
+}
+
+/* the plain kernel fetches both sides by one map, a cluster's needs two */
+static void
+squareRun(FakeCall *call) {
+  FakeTensorMap map;
+  const uint8_t *maps;
+  const Shape   *shape;
+  uint32_t       sharing;
+  uint32_t       count;
+  uint32_t       i;
+
+  sharing = noteLaunch(call);
+  count   = sharing > 1u ? 2u : 1u;
+  shape   = *(const Shape *const *)call->params[2];
+  maps    = call->params[3];
+
+  if (call->paramCount != 4u || call->paramSizes[3] != 64u + count * 128u) {
+    gWrong++;
+    return;
+  }
+
+  memcpy(&gMade, maps, sizeof(gMade));
+  gWrong += gMade != (1u << count) - 1u;
+
+  for (i = 0u; i < count; i++) {
+    memcpy(&map, maps + 64u + i * 128u, sizeof(map));
+    gWrong += !mapMatches(&map,
+                          i == 0u ? sharing : 1u,
+                          *(const uint64_t *)call->params[0],
+                          LHS_COUNT,
+                          shape->aOffset,
+                          shape->k,
+                          shape->k,
+                          shape->aStride,
+                          0u);
   }
 }
 
@@ -234,9 +319,9 @@ bindTile(TileTest *test, GPUBuffer *output, GPUBindGroup **outGroup) {
 }
 
 static bool
-openTile(TileTest *test, const FakeTopology *topology, const char *artifact) {
+openKernel(TileTest *test, const FakeTopology *topology, const char *artifact, const char *entry) {
   memset(test, 0, sizeof(*test));
-  CHECK(groupTestCreate(&test->group, topology, artifact, "tile"));
+  CHECK(groupTestCreate(&test->group, topology, artifact, entry));
   CHECK(test->lhs = groupTestBuffer(&test->group, 0u, LHS_COUNT * 2u, GPU_BUFFER_USAGE_STORAGE));
   CHECK(test->rhs = groupTestBuffer(&test->group, 0u, RHS_COUNT * 2u, GPU_BUFFER_USAGE_STORAGE));
   CHECK(test->output = groupTestBuffer(&test->group, 0u, OUTPUT_COUNT * 4u, GPU_BUFFER_USAGE_STORAGE));
@@ -250,6 +335,11 @@ openTile(TileTest *test, const FakeTopology *topology, const char *artifact) {
 }
 
 static bool
+openTile(TileTest *test, const FakeTopology *topology, const char *artifact) {
+  return openKernel(test, topology, artifact, "tile");
+}
+
+static bool
 closeTile(TileTest *test) {
   GPUDestroyBindGroup(test->bindings);
   GPUDestroyBuffer(test->lhs);
@@ -260,20 +350,25 @@ closeTile(TileTest *test) {
   return groupTestDestroy(&test->group);
 }
 
-/* copy: from the output into the uniform buffer, after the launch */
+/* a launch of each grid from 1 to grids. copy: from the output into the uniform buffer, after them */
 static bool
-record(TileTest *test, GPUBindGroup *bindings, bool copy, GPUCommandBuffer **outCommand) {
+record(TileTest *test, GPUBindGroup *bindings, uint32_t grids, bool copy, GPUCommandBuffer **outCommand) {
   GPUBufferCopyRegion     region = {0};
   GroupDevice            *device;
   GPUComputePassEncoder  *pass;
   GPUTransferPassEncoder *transfer;
+  uint32_t                i;
 
   device = &test->group.devices[0];
   CHECK(GPUAcquireCommandBuffer(device->queues[0], "tile", outCommand) == GPU_OK);
   CHECK(pass = GPUBeginComputePass(*outCommand, "tile"));
   GPUBindComputePipeline(pass, device->pipeline);
   GPUBindComputeGroup(pass, 0u, bindings, 0u, NULL);
-  GPUDispatch(pass, 1u, 1u, 1u);
+
+  for (i = 1u; i <= grids; i++) {
+    GPUDispatch(pass, i, 1u, 1u);
+  }
+
   GPUEndComputePass(pass);
 
   if (copy) {
@@ -306,7 +401,7 @@ launch(TileTest *test, GPUBindGroup *bindings, uint32_t made) {
   uint32_t          runs;
 
   runs = gRuns;
-  CHECK(record(test, bindings, false, &command));
+  CHECK(record(test, bindings, 1u, false, &command));
   CHECK(submit(test, command));
   CHECK(groupTestWait(&test->group));
   CHECK(gRuns == runs + 1u);
@@ -357,7 +452,7 @@ checkUniform(const char *artifact) {
   shape         = kShape;
   shape.m       = 40u;
   shape.aStride = 96u;
-  CHECK(record(&test, test.bindings, false, &commands[0]));
+  CHECK(record(&test, test.bindings, 1u, false, &commands[0]));
   CHECK(writeShape(&test, &shape));
   slow = fakeCudaSlowCalls();
   CHECK(submit(&test, commands[0]));
@@ -366,8 +461,8 @@ checkUniform(const char *artifact) {
   CHECK(gWrong == 0u && gMade == BOTH_MADE);
 
   /* a copy writes the numbers: recorded before a launch's submit, it can run before the launch too */
-  CHECK(record(&test, test.bindings, false, &commands[0]));
-  CHECK(record(&test, test.bindings, true, &commands[1]));
+  CHECK(record(&test, test.bindings, 1u, false, &commands[0]));
+  CHECK(record(&test, test.bindings, 1u, true, &commands[1]));
   CHECK(submit(&test, commands[1]));
   CHECK(submit(&test, commands[0]));
   CHECK(groupTestWait(&test.group));
@@ -437,6 +532,51 @@ checkWriter(const char *artifact, Writer writer) {
   return closeTile(&test);
 }
 
+/* every grid on a device, in one pass. outObjects: with the pipeline there */
+static bool
+runGrids(const char *artifact, const char *entry, const ClusterCase *info, Objects *outObjects) {
+  FakeTopology      topology;
+  TileTest          test;
+  Shape             shape;
+  GPUCommandBuffer *command;
+  uint32_t          clustered;
+  uint32_t          runs;
+  uint32_t          slow;
+
+  CHECK((info->setting ? setenv("GPU_CUDA_CLUSTER", info->setting, 1) : unsetenv("GPU_CUDA_CLUSTER")) == 0);
+  fakeTopologySwitch(&topology, 1u, 0u);
+  topology.computeMajor = info->computeMajor;
+  topology.maxCluster   = info->maxCluster;
+  gCluster              = info->cluster;
+  runs                  = gRuns;
+  clustered             = gClustered;
+  slow                  = fakeCudaSlowCalls();
+  CHECK(openKernel(&test, &topology, artifact, entry));
+  outObjects->made = fakeCudaSlowCalls() - slow;
+  outObjects->kept = fakeCudaLive();
+  shape            = gKind == KIND_PACKED ? kPacked : kShape;
+  CHECK(writeShape(&test, &shape));
+  CHECK(record(&test, test.bindings, GRIDS, false, &command));
+
+  /* both kernels' numbers are those of the submit */
+  shape.k        = 16u;
+  shape.aStride += 32u;
+  shape.aOffset  = 32u;
+  CHECK(writeShape(&test, &shape));
+  slow = fakeCudaSlowCalls();
+  CHECK(submit(&test, command));
+  CHECK(fakeCudaSlowCalls() == slow);
+  CHECK(groupTestWait(&test.group));
+  CHECK(gRuns == runs + GRIDS);
+  CHECK(gWrong == 0u);
+  CHECK(gClustered - clustered == (gCluster > 0u ? GRIDS / gCluster : 0u));
+  CHECK(closeTile(&test));
+  gCluster = 0u;
+  CHECK(unsetenv("GPU_CUDA_CLUSTER") == 0);
+
+  return true;
+}
+
 /* elements of 4 bits are described as bytes. a first one or a row that ends inside a byte can't be */
 static bool
 checkPacked(const char *artifact) {
@@ -446,9 +586,11 @@ checkPacked(const char *artifact) {
     {offsetof(Shape, aOffset), 33u, 2u},  {offsetof(Shape, bOffset), 16u, 1u},  {offsetof(Shape, bOffset), 1u, 1u},
     {offsetof(Shape, bOffset), 224u, 3u}, {offsetof(Shape, m), 0u, 2u},         {offsetof(Shape, k), 0u, 0u}
   };
+  static const ClusterCase clusters[2] = {{"2", 2u, 0u, 10}, {"8", 8u, 0u, 10}};
 
   FakeTopology topology;
   TileTest     test;
+  Objects      objects;
 
   fakeTopologySwitch(&topology, 1u, 0u);
   topology.computeMajor = 10;
@@ -460,6 +602,8 @@ checkPacked(const char *artifact) {
   CHECK(gHasMaps);
   CHECK(checkPlaces(&test, &kPacked, places, sizeof(places) / sizeof(places[0])));
   CHECK(closeTile(&test));
+  CHECK(runGrids(artifact, "tile", &clusters[0], &objects));
+  CHECK(runGrids(artifact, "tile", &clusters[1], &objects));
   gKind = KIND_ALONE;
 
   return true;
@@ -489,7 +633,6 @@ checkBatch(const char *artifact) {
     {offsetof(Shape, extra), (1u << 30u) + 16u, 1u},
     {offsetof(Shape, extra), (1u << 30u) - 4u, 3u}
   };
-
   FakeTopology topology;
   TileTest     test;
 
@@ -567,16 +710,60 @@ checkWithout(const char *artifact) {
   return closeTile(&test);
 }
 
+/* a grid that divides runs in clusters of the device's size, any other without them */
+static bool
+checkClusters(const char *artifact) {
+  static const ClusterCase cases[] = {
+    {"2", 2u, 0u, 9},  {"4", 4u, 0u, 9}, {"8", 8u, 0u, 9}, {NULL, 2u, 0u, 9}, {"", 2u, 0u, 9}, {"3", 2u, 0u, 9},
+    {"82", 2u, 0u, 9}, {"8", 8u, 8u, 9}, {"8", 0u, 4u, 9}, {NULL, 0u, 1u, 9}, {"0", 0u, 0u, 9}
+  };
+  static const ClusterCase none = {"0", 0u, 0u, 9};
+  static const ClusterCase old  = {"4", 0u, 0u, 8};
+  ClusterCase              apart;
+  Objects                  plain;
+  Objects                  objects;
+  uint32_t                 i;
+
+  CHECK(runGrids(artifact, "tile", &none, &plain));
+
+  for (i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    CHECK(runGrids(artifact, "tile", &cases[i], &objects));
+    CHECK(objects.kept == plain.kept + (cases[i].cluster > 0u ? KERNEL_OBJECTS : 0u));
+    CHECK(runGrids(artifact, "square", &cases[i], &objects));
+  }
+
+  CHECK(runGrids(artifact, "tile", &old, &objects));
+
+  /* neighbours that share nothing: no second module, not even for a moment */
+  for (i = 0u; i < 3u; i++) {
+    apart         = cases[i];
+    apart.cluster = 0u;
+    CHECK(runGrids(artifact, "apart", &apart, &objects));
+    CHECK(objects.made == plain.made && objects.kept == plain.kept);
+  }
+
+  return true;
+}
+
 int
 main(int argc, char **argv) {
-  static const FakeKernel kernel = {.name = "tile", .describe = tileDescribe, .run = tileRun};
+  static const FakeKernel kernels[3] = {
+    {.name = "tile", .describe = tileDescribe, .run = tileRun},
+    {.name = "square", .describe = squareDescribe, .run = squareRun},
+    {.name = "apart", .describe = tileDescribe, .run = tileRun}
+  };
+  uint32_t i;
 
   if (argc != 4) {
     fprintf(stderr, "usage: gpu-cuda-tensor-map-test artifact.us packed.us batch.us\n");
     return 1;
   }
 
-  fakeCudaAddKernel(&kernel);
+  unsetenv("GPU_CUDA_CLUSTER");
+
+  for (i = 0u; i < 3u; i++) {
+    fakeCudaAddKernel(&kernels[i]);
+  }
 
   if (!checkUniform(argv[1]) || !checkWriter(argv[1], WRITER_KERNEL) || !checkWriter(argv[1], WRITER_PEER)
       || !checkWriter(argv[1], WRITER_COLLECTIVE)) {
@@ -604,6 +791,11 @@ main(int argc, char **argv) {
     return 1;
 
   puts("no maps ok");
+
+  if (!checkClusters(argv[1]))
+    return 1;
+
+  puts("clusters ok");
 
   return 0;
 }

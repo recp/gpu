@@ -17,6 +17,24 @@
 #include "../common.h"
 #include "../../../api/usl_target.h"
 
+/* how many groups along x run as a cluster, for kernels whose tiles have a side
+ * in common there: it is read once and sent to each. two, as that already
+ * saves half of the side's reads and each doubling after it half as much as
+ * the one before, every even grid divides into them, and two processors are
+ * free together sooner than four. that is reasoning, not a measurement: with
+ * GPU_CUDA_CLUSTER=0, 2, 4 or 8 a device can tell (0: none) */
+static uint32_t
+cuda__clusterSize(const GPUDeviceCuda *native) {
+  const char *env;
+
+  if (!native->clusterLaunch || !native->tensorMaps || !native->driver->occupancyMaxActiveClusters)
+    return 0u;
+
+  env = getenv("GPU_CUDA_CLUSTER");
+
+  return env && env[0] && !env[1] && strchr("0248", env[0]) ? (uint32_t)(env[0] - '0') : 2u;
+}
+
 static void
 cuda__queueWait(GPUQueueCuda *queue) {
 #if defined(_WIN32) || defined(WIN32)
@@ -725,6 +743,7 @@ cuda_createDevice(GPUAdapter   *__restrict adapter,
   device->uslTargetArchitecture = (uint32_t)(adapterNative->computeMajor * 10 + adapterNative->computeMinor);
   device->uslTargetVersion      = uslCUDAPTXVersion(adapterNative->driver->driverVersion);
   device->uslTensorMaps         = native->tensorMaps;
+  device->uslCluster            = cuda__clusterSize(native);
 
   if (device->uslTargetVersion == 0u) {
     free(native->queues);

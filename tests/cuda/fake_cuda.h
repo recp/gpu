@@ -55,6 +55,7 @@ typedef struct FakeTopology {
   uint32_t channels;
   int      computeMajor;                                 /* 0: 9.0 */
   int      computeMinor;
+  uint32_t maxCluster;   /* the most groups that fit in one, as on a share of a device. 0: 8 */
   bool     noManagement; /* NVML isn't there */
 } FakeTopology;
 

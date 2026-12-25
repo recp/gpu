@@ -116,14 +116,14 @@ cuda__readTable(const GPUCudaModule *module,
   return GPU_OK;
 }
 
-/* the index of param in the maps' buffers */
+/* the index of param in the maps' buffers. CUDA_MAX_TENSOR_MAP_BUFFERS: no room for it */
 static uint32_t
 cuda__useBuffer(GPUCudaTensorMaps *maps, uint32_t param) {
   uint32_t i;
 
   for (i = 0u; i < maps->bufferCount && maps->buffers[i] != param; i++) {}
 
-  if (i == maps->bufferCount)
+  if (i == maps->bufferCount && i < CUDA_MAX_TENSOR_MAP_BUFFERS)
     maps->buffers[maps->bufferCount++] = param;
 
   return i;
@@ -161,31 +161,30 @@ cuda__placeNumber(const GPUComputePipelineCuda *pipeline,
 
   outNumber->source = cuda__useBuffer(maps, param);
 
-  return true;
+  return outNumber->source < CUDA_MAX_TENSOR_MAP_BUFFERS;
 }
 
 GPUResult
-cuda_readTensorMaps(GPUComputePipelineCuda *pipeline, const char *entryPoint) {
+cuda_readTensorMaps(GPUComputePipelineCuda *pipeline, uint32_t kernel, const char *entryPoint) {
   uint32_t           table[CUDA__TABLE_MAX_WORDS];
   uint32_t           batches[CUDA__BATCH_MAX_WORDS];
+  GPUCudaModule     *module;
   GPUCudaTensorMaps *maps;
   GPUCudaTensorMap  *map;
   const uint32_t    *words;
   const uint32_t    *batch;
   GPUResult          result;
+  uint32_t           bufferCount;
   uint32_t           wordCount;
   uint32_t           batchWords;
+  uint32_t           first;
   uint32_t           count;
   uint32_t           i;
   uint32_t           j;
   bool               valid;
 
-  result = cuda__readTable(pipeline->module,
-                           "tensor_maps_",
-                           entryPoint,
-                           CUDA__TABLE_MAX_WORDS,
-                           table,
-                           &wordCount);
+  module = pipeline->kernels[kernel].module;
+  result = cuda__readTable(module, "tensor_maps_", entryPoint, CUDA__TABLE_MAX_WORDS, table, &wordCount);
 
   if (result != GPU_OK || wordCount == 0u)
     return result;
@@ -202,27 +201,32 @@ cuda_readTensorMaps(GPUComputePipelineCuda *pipeline, const char *entryPoint) {
 
   /* one of another layout is as good as none: its maps are left out */
   if (i < count) {
-    result = cuda__readTable(pipeline->module,
-                             "tensor_batches_",
-                             entryPoint,
-                             CUDA__BATCH_MAX_WORDS,
-                             batches,
-                             &batchWords);
+    result = cuda__readTable(module, "tensor_batches_", entryPoint, CUDA__BATCH_MAX_WORDS, batches, &batchWords);
 
     if (result != GPU_OK && result != GPU_ERROR_UNSUPPORTED)
       return result;
   }
 
-  if (!(maps = calloc(1, sizeof(*maps) + count * sizeof(maps->maps[0]))))
+  maps  = pipeline->tensorMaps;
+  first = maps ? maps->counts[CUDA_KERNEL_PLAIN] : 0u;
+
+  if (!(maps = realloc(maps, sizeof(*maps) + (first + count) * sizeof(maps->maps[0]))))
     return GPU_ERROR_OUT_OF_MEMORY;
 
-  maps->count = count;
-  valid       = true;
+  if (!pipeline->tensorMaps) {
+    memset(maps, 0, sizeof(*maps));
+    maps->bufferOffset = (pipeline->paramDataSize + 7u) & ~7u;
+  }
+
+  pipeline->tensorMaps = maps;
+  bufferCount          = maps->bufferCount;
+  valid                = true;
+  memset(&maps->maps[first], 0, count * sizeof(maps->maps[0]));
 
   for (i = 0u; i < count && valid; i++) {
     words       = &table[2u + i * CUDA__TABLE_MAP_WORDS];
     batch       = &batches[i * CUDA__BATCH_WORDS];
-    map         = &maps->maps[i];
+    map         = &maps->maps[first + i];
     map->param  = words[0];
     map->box[0] = words[1] == 4u ? words[2] / 2u : words[2];
     map->box[1] = words[3];
@@ -256,6 +260,7 @@ cuda_readTensorMaps(GPUComputePipelineCuda *pipeline, const char *entryPoint) {
     }
 
     map->room = cuda__useBuffer(maps, map->param);
+    valid     = map->room < CUDA_MAX_TENSOR_MAP_BUFFERS;
 
     for (j = 0u; j < CUDA_TENSOR_BATCH_NUMBERS && valid; j++) {
       valid = cuda__placeNumber(pipeline,
@@ -267,13 +272,12 @@ cuda_readTensorMaps(GPUComputePipelineCuda *pipeline, const char *entryPoint) {
   }
 
   if (!valid) {
-    free(maps);
+    maps->bufferCount = bufferCount;
     return GPU_ERROR_UNSUPPORTED;
   }
 
-  maps->bufferOffset      = (pipeline->paramDataSize + 7u) & ~7u;
+  maps->counts[kernel]    = count;
   pipeline->paramDataSize = maps->bufferOffset + maps->bufferCount * (uint32_t)sizeof(uint64_t);
-  pipeline->tensorMaps    = maps;
 
   return GPU_OK;
 }
@@ -349,7 +353,10 @@ cuda__batch(const GPUCudaTensorMap *map,
 }
 
 void
-cuda_makeTensorMaps(const GPUComputePipelineCuda *pipeline, const uint8_t *paramData, GPUCudaTensorMapParam *outParam) {
+cuda_makeTensorMaps(const GPUComputePipelineCuda *pipeline,
+                    uint32_t                      kernel,
+                    const uint8_t                *paramData,
+                    GPUCudaTensorMapParam        *outParam) {
   static const uint32_t    everyElement[3] = {1u, 1u, 1u};
   const GPUCudaTensorMaps *maps;
   const GPUCudaTensorMap  *map;
@@ -362,21 +369,22 @@ cuda_makeTensorMaps(const GPUComputePipelineCuda *pipeline, const uint8_t *param
   uint64_t                 rowBits;
   uint64_t                 apart;
   uint32_t                 numbers[CUDA_MAX_TENSOR_MAP_NUMBERS];
+  uint32_t                 mapCount;
   uint32_t                 count;
   uint32_t                 i;
   uint32_t                 j;
 
-  driver = pipeline->module->driver;
-  maps   = pipeline->tensorMaps;
-  memset(outParam, 0, offsetof(GPUCudaTensorMapParam, maps) + maps->count * sizeof(outParam->maps[0]));
+  driver   = pipeline->kernels[kernel].module->driver;
+  maps     = pipeline->tensorMaps;
+  map      = &maps->maps[kernel == CUDA_KERNEL_PLAIN ? 0u : maps->counts[CUDA_KERNEL_PLAIN]];
+  mapCount = maps->counts[kernel];
+  memset(outParam, 0, offsetof(GPUCudaTensorMapParam, maps) + mapCount * sizeof(outParam->maps[0]));
 
   /* a module from elsewhere, on a driver without maps */
   if (!driver->tensorMapEncodeTiled)
     return;
 
-  for (i = 0u; i < maps->count; i++) {
-    map = &maps->maps[i];
-
+  for (i = 0u; i < mapCount; i++, map++) {
     if (map->bits == 0u)
       continue;
 

@@ -277,6 +277,9 @@ fakeCudaSetTopology(const FakeTopology *topology) {
   if (fake.topology.computeMajor == 0)
     fake.topology.computeMajor = 9;
 
+  if (fake.topology.maxCluster == 0u)
+    fake.topology.maxCluster = FAKE_MAX_CLUSTER;
+
   for (i = 0u; i < FAKE_MAX_DEVICES; i++) {
     fake.contexts[i].device            = (int)i;
     fake.contexts[i].peers             = 0u;
@@ -1853,7 +1856,7 @@ fakeLaunch(const FakeEntry *entry,
   for (i = 0u; i < 3u; i++) {
     if ((entry->cluster[i] != 0u && entry->cluster[i] != cluster[i])
         || (cluster[i] != 0u
-            && (grid[i] % cluster[i] != 0u || cluster[0] * cluster[1] * cluster[2] > FAKE_MAX_CLUSTER))) {
+            && (grid[i] % cluster[i] != 0u || cluster[0] * cluster[1] * cluster[2] > fake.topology.maxCluster))) {
       fakeError("%s launched with a cluster its grid or entry doesn't allow", entry->name);
       pthread_mutex_unlock(&fake.lock);
       return CUDA_ERROR_INVALID_VALUE;
@@ -2081,6 +2084,36 @@ cuFuncGetAttribute(int *value, int attribute, CUfunction function) {
     default:
       return CUDA_ERROR_INVALID_VALUE;
   }
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuOccupancyMaxActiveClusters(int *count, CUfunction function, const CUlaunchConfig *config) {
+  const FakeEntry *entry;
+  uint32_t         size;
+  uint32_t         i;
+
+  entry = (const FakeEntry *)function;
+  size  = 0u;
+
+  for (i = 0u; i < config->attributeCount; i++) {
+    if (config->attributes[i].id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION) {
+      if (config->attributes[i].value.clusterDim.x != entry->cluster[0]
+          || config->attributes[i].value.clusterDim.y != entry->cluster[1]
+          || config->attributes[i].value.clusterDim.z != entry->cluster[2]) {
+        return CUDA_ERROR_INVALID_VALUE;
+      }
+
+      size = entry->cluster[0] * entry->cluster[1] * entry->cluster[2];
+    }
+  }
+
+  if (size == 0u)
+    return CUDA_ERROR_INVALID_VALUE;
+
+  *count = (int)(fake.topology.maxCluster / size);
 
   return CUDA_SUCCESS;
 }

@@ -18,6 +18,7 @@
  * clusters, over the fake driver */
 
 #include "group_test.h"
+#include "../../src/api/library_internal.h"
 
 #include <stddef.h>
 
@@ -191,6 +192,32 @@ checkLaunch(const char     *artifact,
   return groupTestDestroy(&test);
 }
 
+/* kernels without tensor maps have nothing to share: they load as much as without clusters, and keep no source */
+static bool
+checkModules(const char *artifact, const char *entry) {
+  static const char *const sizes[2] = {"0", "8"};
+  FakeTopology             topology;
+  GroupTest                test;
+  uint32_t                 loaded[2];
+  uint32_t                 i;
+
+  fakeTopologySwitch(&topology, 1u, 0u);
+
+  for (i = 0u; i < 2u; i++) {
+    CHECK(setenv("GPU_CUDA_CLUSTER", sizes[i], 1) == 0);
+    loaded[i] = fakeCudaSlowCalls();
+    CHECK(groupTestCreate(&test, &topology, artifact, entry));
+    loaded[i] = fakeCudaSlowCalls() - loaded[i];
+    CHECK(!test.devices[0].library->_uslSource);
+    CHECK(groupTestDestroy(&test));
+  }
+
+  CHECK(loaded[0] == loaded[1]);
+  CHECK(unsetenv("GPU_CUDA_CLUSTER") == 0);
+
+  return true;
+}
+
 int
 main(int argc, char **argv) {
   static const FakeKernel kernels[2] = {
@@ -217,6 +244,11 @@ main(int argc, char **argv) {
     return 1;
 
   puts("clusters ok");
+
+  if (!checkModules(argv[1], "pushed") || !checkModules(argv[1], "pushedPair"))
+    return 1;
+
+  puts("modules ok");
 
   return 0;
 }

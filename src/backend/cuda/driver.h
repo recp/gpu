@@ -504,6 +504,7 @@ typedef struct GPUCUDA {
                                        void                **kernelParams,
                                        void                **extra);
   CUresult (CUDA_CALL *functionGetAttribute)(int *value, int attribute, CUfunction function);
+  CUresult (CUDA_CALL *occupancyMaxActiveClusters)(int *count, CUfunction function, const CUlaunchConfig *config);
   CUresult (CUDA_CALL *tensorMapEncodeTiled)(CUtensorMap    *map,
                                              int             dataType,
                                              uint32_t        rank,

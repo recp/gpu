@@ -110,6 +110,7 @@ cuda__launchDispatch(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t inde
   CUlaunchConfig          config;
   void                   *parameters[GPU_SHADER_PTX_MAX_PARAM_COUNT + 1u];
   GPUComputePipelineCuda *pipeline;
+  const GPUCudaKernel    *kernel;
   GPUDispatchCuda        *dispatch;
   uint8_t                *paramData;
   uint32_t                i;
@@ -138,8 +139,8 @@ cuda__launchDispatch(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t inde
     parameters[i] = paramData + pipeline->params[i].dataOffset;
   }
 
-  if (pipeline->tensorMaps) {
-    cuda_makeTensorMaps(pipeline, paramData, &maps);
+  if (pipeline->tensorMaps && pipeline->tensorMaps->counts[dispatch->kernel] > 0u) {
+    cuda_makeTensorMaps(pipeline, dispatch->kernel, paramData, &maps);
     parameters[i] = &maps;
   }
 
@@ -151,11 +152,12 @@ cuda__launchDispatch(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t inde
   config.blockDimZ      = dispatch->block[2];
   config.sharedMemBytes = 0u;
   config.stream         = queue->stream;
+  kernel                = &pipeline->kernels[dispatch->kernel];
 
   return cuda_launch(queue->driver,
                      &config,
-                     pipeline->cluster,
-                     pipeline->function,
+                     kernel->cluster,
+                     kernel->function,
                      pipeline->paramCount > 0u ? parameters : NULL,
                      dispatch->remote && alone);
 }

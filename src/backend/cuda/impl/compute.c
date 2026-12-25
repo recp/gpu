@@ -104,7 +104,7 @@ cuda__validComputeInterface(const GPUDevice                    *device,
 
 /* the cluster the entry was compiled for: a launch has to say it again */
 static GPUResult
-cuda__readCluster(const GPUDeviceCuda *device, GPUComputePipelineCuda *pipeline) {
+cuda__readCluster(const GPUDeviceCuda *device, GPUCudaKernel *kernel) {
   GPUCUDA *driver;
   int      required;
   int      size[3];
@@ -117,13 +117,13 @@ cuda__readCluster(const GPUDeviceCuda *device, GPUComputePipelineCuda *pipeline)
   if (!device->clusterLaunch)
     return GPU_OK;
 
-  if (driver->functionGetAttribute(&size[0], CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH, pipeline->function)
+  if (driver->functionGetAttribute(&size[0], CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH, kernel->function)
         != CUDA_SUCCESS
-      || driver->functionGetAttribute(&size[1], CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT, pipeline->function)
+      || driver->functionGetAttribute(&size[1], CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT, kernel->function)
            != CUDA_SUCCESS
-      || driver->functionGetAttribute(&size[2], CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH, pipeline->function)
+      || driver->functionGetAttribute(&size[2], CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH, kernel->function)
            != CUDA_SUCCESS
-      || driver->functionGetAttribute(&required, CU_FUNC_ATTRIBUTE_CLUSTER_SIZE_MUST_BE_SET, pipeline->function)
+      || driver->functionGetAttribute(&required, CU_FUNC_ATTRIBUTE_CLUSTER_SIZE_MUST_BE_SET, kernel->function)
            != CUDA_SUCCESS) {
     return GPU_ERROR_BACKEND_FAILURE;
   }
@@ -132,11 +132,97 @@ cuda__readCluster(const GPUDeviceCuda *device, GPUComputePipelineCuda *pipeline)
     return required ? GPU_ERROR_UNSUPPORTED : GPU_OK;
   }
 
-  pipeline->cluster[0] = (uint32_t)size[0];
-  pipeline->cluster[1] = size[1] > 0 ? (uint32_t)size[1] : 1u;
-  pipeline->cluster[2] = size[2] > 0 ? (uint32_t)size[2] : 1u;
+  kernel->cluster[0] = (uint32_t)size[0];
+  kernel->cluster[1] = size[1] > 0 ? (uint32_t)size[1] : 1u;
+  kernel->cluster[2] = size[2] > 0 ? (uint32_t)size[2] : 1u;
 
   return GPU_OK;
+}
+
+/* a cluster runs on a part of the device, and that of a small share of one may have too few processors for it */
+static bool
+cuda__clusterFits(const GPUDeviceCuda *device, const GPUCudaKernel *kernel, const uint32_t block[3]) {
+  CUlaunchAttribute attribute;
+  CUlaunchConfig    config;
+  CUresult          result;
+  int               count;
+
+  memset(&attribute, 0, sizeof(attribute));
+  memset(&config, 0, sizeof(config));
+  attribute.id                 = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+  attribute.value.clusterDim.x = kernel->cluster[0];
+  attribute.value.clusterDim.y = kernel->cluster[1];
+  attribute.value.clusterDim.z = kernel->cluster[2];
+  config.gridDimX              = kernel->cluster[0];
+  config.gridDimY              = kernel->cluster[1];
+  config.gridDimZ              = kernel->cluster[2];
+  config.blockDimX             = block[0];
+  config.blockDimY             = block[1];
+  config.blockDimZ             = block[2];
+  config.attributes            = &attribute;
+  config.attributeCount        = 1u;
+  count                        = 0;
+
+  if (cuda_push(device->driver, device->context) != GPU_OK)
+    return false;
+
+  result = device->driver->occupancyMaxActiveClusters(&count, kernel->function, &config);
+  cuda_pop(device->driver);
+
+  return result == CUDA_SUCCESS && count > 0;
+}
+
+/* a second kernel for the grids that divide into clusters, where the entry's
+ * tiles have something for a cluster to share. only an entry with tensor maps
+ * can, so no other is compiled again, and nothing is loaded for one that
+ * can't. whatever fails here, the plain kernel runs every grid */
+static void
+cuda__addClusters(GPUDevice                          *device,
+                  const GPUComputePipelineCreateInfo *info,
+                  const uint32_t                      block[3],
+                  GPUComputePipelineCuda             *pipeline) {
+  GPUShaderSourceBlob  source;
+  const GPUDeviceCuda *deviceNative;
+  GPUCudaKernel       *kernel;
+
+  if (device->uslCluster == 0u || !pipeline->tensorMaps
+      || compileShaderLibraryClusters(info->library, info->entryPoint, pipelineConstants(info->chain.pNext), &source)
+           != GPU_OK
+      || !source.data) {
+    return;
+  }
+
+  deviceNative   = cuda_device(device);
+  kernel         = &pipeline->kernels[CUDA_KERNEL_CLUSTERS];
+  kernel->module = cuda_createModule(device, source.data, source.size);
+  freeShaderSourceBlob(&source);
+
+  if (kernel->module && cuda_getModuleFunction(kernel->module, info->entryPoint, &kernel->function) == CUDA_SUCCESS
+      && cuda__readCluster(deviceNative, kernel) == GPU_OK && kernel->cluster[0] > 0u
+      && cuda__clusterFits(deviceNative, kernel, block)
+      && cuda_readTensorMaps(pipeline, CUDA_KERNEL_CLUSTERS, info->entryPoint) == GPU_OK) {
+    return;
+  }
+
+  if (getenv("GPU_USL_LOG"))
+    fprintf(stderr, "GPU: %s runs without clusters of %u here\n", info->entryPoint, (unsigned)device->uslCluster);
+
+  /* what the driver said of it is about no pipeline that failed */
+  pipelineDriverMessage(NULL);
+  cuda_releaseModule(kernel->module);
+  memset(kernel, 0, sizeof(*kernel));
+}
+
+static void
+cuda__freePipeline(GPUComputePipelineCuda *pipeline) {
+  uint32_t i;
+
+  for (i = 0u; i < CUDA_KERNEL_COUNT; i++) {
+    cuda_releaseModule(pipeline->kernels[i].module);
+  }
+
+  free(pipeline->tensorMaps);
+  free(pipeline);
 }
 
 static GPUResult
@@ -150,6 +236,7 @@ cuda_createComputePipeline(GPUDevice                          *device,
   GPUDeviceCuda                    *deviceNative;
   GPUShaderLibraryCuda             *library;
   GPUCudaModule                    *module;
+  GPUCudaKernel                    *kernel;
   const GPUPipelineConstants        *constants;
   const GPUShaderStaticSamplerInfo *staticSamplers;
   GPUShaderPTXParamInfo            *param;
@@ -246,22 +333,21 @@ cuda_createComputePipeline(GPUDevice                          *device,
     cuda_retainModule(module);
   }
 
-  result = cuda_getModuleFunction(module, info->entryPoint, &native->function);
+  kernel         = &native->kernels[CUDA_KERNEL_PLAIN];
+  kernel->module = module;
+  result         = cuda_getModuleFunction(module, info->entryPoint, &kernel->function);
 
   if (result != CUDA_SUCCESS) {
     cuda_report(device, result, "PTX entry lookup");
-    cuda_releaseModule(module);
-    free(native);
+    cuda__freePipeline(native);
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
-  if ((compiled = cuda__readCluster(deviceNative, native)) != GPU_OK) {
-    cuda_releaseModule(module);
-    free(native);
+  if ((compiled = cuda__readCluster(deviceNative, kernel)) != GPU_OK) {
+    cuda__freePipeline(native);
     return compiled;
   }
 
-  native->module         = module;
   native->paramCount     = ptx.paramCount;
   native->paramDataSize  = ptx.paramDataSize;
   native->staticSamplers = (CUDA_TEXTURE_DESC *)((uint8_t *)native->params + paramBytes);
@@ -279,8 +365,7 @@ cuda_createComputePipeline(GPUDevice                          *device,
 
     if (!cuda_staticSamplerTextureDesc(&staticSamplers[i].desc,
                                        &native->staticSamplers[native->staticSamplerCount])) {
-      cuda_releaseModule(native->module);
-      free(native);
+      cuda__freePipeline(native);
       return GPU_ERROR_UNSUPPORTED;
     }
 
@@ -299,8 +384,7 @@ cuda_createComputePipeline(GPUDevice                          *device,
 
     if (sourceIndex >= staticSamplerCount
         || !shaderEntrySetHas(&staticSamplers[sourceIndex].entries, entryIndex)) {
-      cuda_releaseModule(native->module);
-      free(native);
+      cuda__freePipeline(native);
       return GPU_ERROR_UNSUPPORTED;
     }
 
@@ -311,19 +395,19 @@ cuda_createComputePipeline(GPUDevice                          *device,
     }
 
     if (samplerIndex >= native->staticSamplerCount) {
-      cuda_releaseModule(native->module);
-      free(native);
+      cuda__freePipeline(native);
       return GPU_ERROR_UNSUPPORTED;
     }
 
     param->staticSamplerId = samplerIndex;
   }
 
-  if ((compiled = cuda_readTensorMaps(native, info->entryPoint)) != GPU_OK) {
-    cuda_releaseModule(native->module);
-    free(native);
+  if ((compiled = cuda_readTensorMaps(native, CUDA_KERNEL_PLAIN, info->entryPoint)) != GPU_OK) {
+    cuda__freePipeline(native);
     return compiled;
   }
+
+  cuda__addClusters(device, info, block, native);
 
   native->base._priv            = native;
   native->base.workgroupSize[0] = block[0];
@@ -337,16 +421,9 @@ cuda_createComputePipeline(GPUDevice                          *device,
 
 static void
 cuda_destroyComputePipeline(GPUComputePipeline *pipeline) {
-  GPUComputePipelineCuda *native;
+  if (pipeline && pipeline->_priv)
+    cuda__freePipeline(pipeline->_priv);
 
-  native = pipeline ? pipeline->_state : NULL;
-
-  if (native) {
-    cuda_releaseModule(native->module);
-    free(native->tensorMaps);
-  }
-
-  free(native);
   free(pipeline);
 }
 
@@ -408,7 +485,7 @@ cuda_setComputePipeline(GPUComputePassEncoder   *encoder,
   command = encoder ? encoder->_priv : NULL;
   native  = state ? state->_priv : NULL;
 
-  if (!command || !native || !native->function) {
+  if (!command || !native || !native->kernels[CUDA_KERNEL_PLAIN].function) {
     if (command) {
       command->recordResult = GPU_ERROR_INVALID_ARGUMENT;
     }
@@ -500,6 +577,12 @@ cuda__reserveParamData(GPUComputePassEncoder *encoder,
   return data;
 }
 
+static bool
+cuda__divides(const GPUCudaKernel *kernel, uint32_t x, uint32_t y, uint32_t z) {
+  return kernel->cluster[0] == 0u
+         || (x % kernel->cluster[0] == 0u && y % kernel->cluster[1] == 0u && z % kernel->cluster[2] == 0u);
+}
+
 static void
 cuda_dispatch(GPUComputePassEncoder *encoder,
               uint32_t               x,
@@ -512,10 +595,17 @@ cuda_dispatch(GPUComputePassEncoder *encoder,
   uint8_t         *paramData;
   size_t           size;
   uint32_t         capacity;
+  uint32_t         kernel;
   uint32_t         i;
 
   command = encoder ? encoder->_priv : NULL;
   device  = encoder ? cuda_device(encoder->_device) : NULL;
+  kernel  = CUDA_KERNEL_PLAIN;
+
+  if (command && command->pipeline && command->pipeline->kernels[CUDA_KERNEL_CLUSTERS].function
+      && cuda__divides(&command->pipeline->kernels[CUDA_KERNEL_CLUSTERS], x, y, z)) {
+    kernel = CUDA_KERNEL_CLUSTERS;
+  }
 
   if (!command || command->recordResult != GPU_OK || !command->pipeline
       || !cuda__paramsBound(command) || !device
@@ -524,10 +614,7 @@ cuda_dispatch(GPUComputePassEncoder *encoder,
       || encoder->_workgroupSize[2] == 0u
       || x > device->maxGridDim[0] || y > device->maxGridDim[1]
       || z > device->maxGridDim[2]
-      || (command->pipeline->cluster[0] > 0u
-          && (x % command->pipeline->cluster[0] != 0u
-              || y % command->pipeline->cluster[1] != 0u
-              || z % command->pipeline->cluster[2] != 0u))) {
+      || !cuda__divides(&command->pipeline->kernels[kernel], x, y, z)) {
     if (command) {
       command->recordResult = GPU_ERROR_INVALID_ARGUMENT;
     }
@@ -582,6 +669,7 @@ cuda_dispatch(GPUComputePassEncoder *encoder,
 
   command->dispatchCount++;
   dispatch->pipeline = command->pipeline->pipeline;
+  dispatch->kernel   = kernel;
   dispatch->grid[0]  = x;
   dispatch->grid[1]  = y;
   dispatch->grid[2]  = z;
