@@ -373,7 +373,7 @@ onDeviceError(GPUDevice *device, const GPUDeviceErrorInfo *error, void *userData
 }
 
 static GPUBindGroup*
-bindPair(IndirectTest *test, GPUBuffer *input, GPUBuffer *output) {
+bindPair(IndirectTest *test, uint32_t device, GPUBuffer *input, GPUBuffer *output) {
   GPUBindGroupCreateInfo info       = {0};
   GPUBindGroupEntry      entries[2] = {0};
   GPUBindGroup          *group;
@@ -387,12 +387,12 @@ bindPair(IndirectTest *test, GPUBuffer *input, GPUBuffer *output) {
   entries[1].buffer.size   = output->sizeBytes;
   info.chain.sType         = GPU_STRUCTURE_TYPE_BIND_GROUP_CREATE_INFO;
   info.chain.structSize    = sizeof(info);
-  info.layout              = test->group.devices[0].layout->bindGroupLayouts[0];
+  info.layout              = test->group.devices[device].layout->bindGroupLayouts[0];
   info.pEntries            = entries;
   info.entryCount          = 2u;
   group                    = NULL;
 
-  return GPUCreateBindGroup(test->device, &info, &group) == GPU_OK ? group : NULL;
+  return GPUCreateBindGroup(test->group.handles[device], &info, &group) == GPU_OK ? group : NULL;
 }
 
 /* usage: of the buffer with the counts */
@@ -430,11 +430,11 @@ openIndirect(IndirectTest *test, const char *artifact, const char *entry, uint32
   CHECK(test->args = groupTestBuffer(&test->group, 0u, sizeof(values), usage | GPU_BUFFER_USAGE_INDIRECT));
 
   if ((usage & GPU_BUFFER_USAGE_STORAGE) != 0u)
-    CHECK(test->toArgs = bindPair(test, test->numbers, test->args));
+    CHECK(test->toArgs = bindPair(test, 0u, test->numbers, test->args));
 
   for (i = 0u; i < STAGE_COUNT; i++) {
     CHECK(test->stages[i] = groupTestBuffer(&test->group, 0u, sizeof(values), GPU_BUFFER_USAGE_STORAGE));
-    CHECK(i == 0u || (test->steps[i - 1u] = bindPair(test, test->stages[i - 1u], test->stages[i])));
+    CHECK(i == 0u || (test->steps[i - 1u] = bindPair(test, 0u, test->stages[i - 1u], test->stages[i])));
   }
 
   for (i = 0u; i < VALUE_COUNT; i++) {
@@ -1021,6 +1021,76 @@ smallTexture(IndirectTest *test) {
   return GPUCreateTexture(test->device, &info, &texture) == GPU_OK ? texture : NULL;
 }
 
+/* a device waits for one that is behind its counts, by a timeline of the group whose handles go in between: the
+ * signaller's before the other waits for it, or both after that, in either order */
+static bool
+checkGroupTimeline(const char *artifact) {
+  const Scale            push = {0u, VALUE_COUNT, 3.0f};
+  IndirectTest           test;
+  IndirectTest           sides[2];
+  GPUComputePassEncoder *pass;
+  GPUCommandBuffer      *command;
+  GPUSemaphore          *handles[2];
+  GPUBindGroup          *group;
+  GPUBuffer             *output;
+  GPUBuffer             *peer;
+  float                  values[VALUE_COUNT];
+  uint32_t               round;
+  uint32_t               i;
+
+  CHECK(openIndirect(&test, artifact, "pushed", 2u, GPU_BUFFER_USAGE_STORAGE));
+  CHECK(giveNumbers(&test, VALUE_COUNT / BLOCK_SIZE, 1u, 1u));
+  CHECK(output = groupTestBuffer(&test.group, 1u, sizeof(values), GPU_BUFFER_USAGE_STORAGE));
+  CHECK(GPUCreatePeerBufferEXT(test.group.group, test.stages[1], 1u, &peer) == GPU_OK);
+  CHECK(group = bindPair(&test, 1u, peer, output));
+
+  for (round = 0u; round < 3u; round++) {
+    memset(values, 0, sizeof(values));
+    CHECK(groupTestWrite(&test.group, 0u, test.stages[1], values, sizeof(values)));
+    CHECK(GPUCreateGroupSemaphoreEXT(test.group.group, NULL, handles) == GPU_OK);
+    sides[0]           = test;
+    sides[0].timeline  = handles[0];
+    sides[1]           = test;
+    sides[1].timeline  = handles[1];
+    sides[1].queues[0] = test.group.devices[1].queues[0];
+    fakeCudaClearOps();
+    setClosed(true);
+
+    CHECK(recordIndirect(&test, 0u, &command));
+    CHECK(submitStep(&sides[0], 0u, command, 0u, 1u, NULL) == GPU_OK);
+
+    if (round == 0u)
+      GPUDestroySemaphore(handles[0]);
+
+    CHECK(pass = beginPass(sides[1].queues[0], &command));
+    GPUBindComputePipeline(pass, test.group.devices[1].pipeline);
+    GPUBindComputeGroup(pass, 0u, group, 0u, NULL);
+    GPUSetComputePushConstants(pass, 0u, sizeof(push), &push);
+    GPUDispatch(pass, VALUE_COUNT / BLOCK_SIZE, 1u, 1u);
+    GPUEndComputePass(pass);
+    CHECK(submitStep(&sides[1], 0u, command, 1u, 0u, NULL) == GPU_OK);
+
+    if (round > 0u)
+      GPUDestroySemaphore(handles[round - 1u]);
+
+    GPUDestroySemaphore(handles[round < 2u]);
+    CHECK(opCount(FAKE_OP_KERNEL, "pushed", 0) == 0u);
+    setClosed(false);
+    CHECK(groupTestRead(&test.group, 1u, output, values, sizeof(values)));
+
+    for (i = 0u; i < VALUE_COUNT; i++) {
+      CHECK(values[i] == (float)(i + 1u) * 2.0f * 3.0f);
+    }
+  }
+
+  CHECK(test.errors == 0u);
+  GPUDestroyBindGroup(group);
+  GPUDestroyBuffer(peer);
+  GPUDestroyBuffer(output);
+
+  return closeIndirect(&test);
+}
+
 /* everything a queue is given behind counts that aren't there: the calls return, nothing overtakes, other queues wait
  * for what they were told to, and what is destroyed stays until it isn't used. pooled: memory isn't the driver's to
  * take back */
@@ -1061,8 +1131,8 @@ checkHeld(const char *artifact, bool pooled) {
   for (round = 0u; round < 3u; round++) {
     /* a buffer that is gone before it is used, and so is the first texture */
     CHECK(large = groupTestBuffer(&test.group, 0u, 4u * sizeof(values), GPU_BUFFER_USAGE_STORAGE));
-    CHECK(toLarge = bindPair(&test, test.stages[1], large));
-    CHECK(fromLarge = bindPair(&test, large, test.stages[2]));
+    CHECK(toLarge = bindPair(&test, 0u, test.stages[1], large));
+    CHECK(fromLarge = bindPair(&test, 0u, large, test.stages[2]));
     CHECK(textures[0] = smallTexture(&test));
     CHECK(textures[1] = smallTexture(&test));
     memcpy(untouched, fakeCudaArrayData(0u, &size), sizeof(untouched));
@@ -1468,8 +1538,8 @@ runThread(IndirectThread *thread) {
                                        GPU_BUFFER_USAGE_STORAGE | (i == 1u ? GPU_BUFFER_USAGE_INDIRECT : 0u)));
   }
 
-  CHECK(toArgs = bindPair(test, buffers[0], buffers[1]));
-  CHECK(step = bindPair(test, buffers[2], buffers[3]));
+  CHECK(toArgs = bindPair(test, 0u, buffers[0], buffers[1]));
+  CHECK(step = bindPair(test, 0u, buffers[2], buffers[3]));
 
   for (round = 0u; round < THREAD_ROUNDS; round++) {
     numbers[0] = (float)((round + thread->index) % 16u);
@@ -1606,8 +1676,8 @@ main(int argc, char **argv) {
   puts("indirect grids ok");
 
   if (!checkManyGrids(argv[1]) || !checkNeighbours(argv[1]) || !checkOrder(argv[1]) || !checkRefused(argv[1])
-      || !checkHeld(argv[1], true) || !checkHeld(argv[1], false) || !checkFailed(argv[1]) || !checkFailedWrite(argv[1])
-      || !checkCompletion(argv[1])) {
+      || !checkHeld(argv[1], true) || !checkHeld(argv[1], false) || !checkGroupTimeline(argv[1])
+      || !checkFailed(argv[1]) || !checkFailedWrite(argv[1]) || !checkCompletion(argv[1])) {
     return 1;
   }
 
