@@ -631,7 +631,7 @@ runGrids(const char *artifact, const char *entry, const ClusterCase *info, Objec
   outObjects->kept = fakeCudaLive();
 
   for (i = 1u; i <= 2u; i++) {
-    shape = gKind == KIND_PACKED ? kPacked : kShape;
+    shape = gKind == KIND_PACKED ? kPacked : gKind == KIND_BATCH ? kBatch : kShape;
     CHECK(writeShape(&test, &shape));
     CHECK(record(&test, test.bindings, GRIDS, false, &command));
 
@@ -712,8 +712,11 @@ checkBatch(const char *artifact) {
     {offsetof(Shape, extra), (1u << 30u) + 16u, 1u},
     {offsetof(Shape, extra), (1u << 30u) - 4u, 3u}
   };
+  static const ClusterCase clusters[2] = {{"2", 2u, 0u, 9}, {"4", 4u, 0u, 9}};
+
   FakeTopology topology;
   TileTest     test;
+  Objects      objects;
 
   gKind = KIND_BATCH;
   fakeTopologySwitch(&topology, 1u, 0u);
@@ -723,6 +726,8 @@ checkBatch(const char *artifact) {
   CHECK(gHasMaps);
   CHECK(checkPlaces(&test, &kBatch, places, sizeof(places) / sizeof(places[0])));
   CHECK(closeTile(&test));
+  CHECK(runGrids(artifact, "tile", &clusters[0], &objects));
+  CHECK(runGrids(artifact, "tile", &clusters[1], &objects));
   gKind = KIND_ALONE;
 
   return true;
