@@ -27,8 +27,10 @@
 #include <unistd.h>
 
 enum {
-  DEVICE_COUNT = 4,
-  LINK_COUNT   = 6
+  DEVICE_COUNT  = 4,
+  LINK_COUNT    = 6,
+  SIZE_COUNT    = 9, /* from 128 bytes to 4 MB */
+  LATENCY_COUNT = 8  /* to 1 MB */
 };
 
 static const double kWorkNanoseconds = 5000.0;
@@ -94,35 +96,57 @@ checkFigures(const char *path, const FakeTopology *topology) {
   char     name[32];
   FILE    *file;
   double   times[8];
+  double   reduced[SIZE_COUNT]; /* an all-reduce's times */
   double   ratio;
+  double   part;
+  double   rate; /* a device's, as it was measured */
   double   device;
   double   ideal;
   uint64_t size;
   uint32_t copies;
   uint32_t collectives;
   uint32_t overlaps;
+  uint32_t latencies;
   uint32_t ranks;
   bool     ok;
 
   copies      = 0u;
   collectives = 0u;
   overlaps    = 0u;
+  latencies   = 0u;
+  rate        = 0.0;
   device      = topology->linkBytesPerNs * topology->switchLinks;
   ok          = (file = fopen(path, "r")) != NULL;
+  memset(reduced, 0, sizeof(reduced));
 
   while (ok && fgets(line, sizeof(line), file)) {
     if (sscanf(line, "copy %*u %*u %lf %lf %lf %lf", &times[0], &times[1], &times[2], &times[3]) == 4) {
       copies++;
       ok = near(times[0], device) && near(times[1], device) && near(times[2], topology->linkBytesPerNs)
            && near(times[3], device);
-    } else if (sscanf(line, "circle %lf", &times[0]) == 1) {
+    } else if (sscanf(line, "circle %lf", &times[0]) == 1 ) {
       ok = near(times[0], device);
+    } else if (sscanf(line, "all %lf", &rate) == 1) {
+      /* in pieces of a megabyte, whose starts count */
+      ok = rate > device * 0.85 && rate < device * 1.01;
     } else if (sscanf(line, "overlap %*s %*s %lf %lf %lf %lf %lf", &times[0], &times[1], &times[2], &times[3], &ratio)
                == 5) {
       overlaps++;
       ok = near(times[2], times[0] + times[1]) && ratio > 80.0 && ratio < 102.0;
     } else if (sscanf(line,
-                      "%31s %u %llu %lf %lf %lf %lf %lf %lf %lf %lf %lf",
+                      "latency %u %llu %lf %lf %lf %lf",
+                      &ranks,
+                      (unsigned long long *)&size,
+                      &times[0],
+                      &times[1],
+                      &times[2],
+                      &times[3]) == 6) {
+      /* the host's time isn't in it, as it is in a round of them */
+      ok = ranks == DEVICE_COUNT && latencies < LATENCY_COUNT && times[0] > 1.0 && times[1] > 1.0 && times[2] > 0.0
+           && times[3] > 0.0 && times[0] < reduced[latencies] * 1.05;
+      latencies++;
+    } else if (sscanf(line,
+                      "%31s %u %llu %lf %lf %lf %lf %lf %lf%% %lf %lf%% %lf",
                       name,
                       &ranks,
                       (unsigned long long *)&size,
@@ -136,14 +160,23 @@ checkFigures(const char *path, const FakeTopology *topology) {
                       &times[7],
                       &ratio) == 12
                && strcmp(name, "pair") != 0) {
+      if (collectives < SIZE_COUNT)
+        reduced[collectives] = times[0];
+
       collectives++;
-      ok = ranks == DEVICE_COUNT && times[0] > 0.0 && times[2] > 0.0 && times[4] > 0.0 && times[6] > 0.0
-           && near(times[1], (double)size / times[0] * 1e-3);
+      part = strcmp(name, "broadcast") == 0 ? 1.0 : (double)(DEVICE_COUNT - 1) / DEVICE_COUNT;
+      part = strcmp(name, "all-reduce") == 0 ? 2.0 * part : part;
+      ok   = ranks == DEVICE_COUNT && times[0] > 0.0 && times[1] > 0.0 && times[2] > 0.0 && times[3] > 0.0;
+
+      /* by hand from the time, as far as the digits go */
+      if (size > 1u << 16)
+        ok = ok && near(times[4], (double)size / times[0] * 1e-3)
+             && near(times[5], times[4] * part / rate * 100.0) && near(times[7], times[6] * part / rate * 100.0);
 
       /* each device sends every other one a block, all at once: that and a few microseconds of steps */
       if (strcmp(name, "all-gather") == 0 && size > 1u << 20) {
         ideal = (double)size / DEVICE_COUNT * (DEVICE_COUNT - 1) / device * 1e-3;
-        ok    = ok && times[2] > ideal && times[2] < ideal + 5.0;
+        ok    = ok && times[1] > ideal && times[1] < ideal + 5.0;
       }
     }
   }
@@ -154,8 +187,9 @@ checkFigures(const char *path, const FakeTopology *topology) {
   if (file)
     fclose(file);
 
-  if (!ok || copies != DEVICE_COUNT * (DEVICE_COUNT - 1u) || collectives != 4u * 6u || overlaps != 4u) {
-    fprintf(stderr, "%u copies, %u collectives, %u overlaps\n", copies, collectives, overlaps);
+  if (!ok || copies != DEVICE_COUNT * (DEVICE_COUNT - 1u) || collectives != 4u * SIZE_COUNT
+      || latencies != LATENCY_COUNT || overlaps != 4u) {
+    fprintf(stderr, "%u copies, %u collectives, %u latencies, %u overlaps\n", copies, collectives, latencies, overlaps);
     return false;
   }
 
@@ -222,6 +256,7 @@ main(int argc, char **argv) {
 
   result = run(argv[1], "copies", "16");
   result = result == 0 ? run(argv[1], "collectives", "4") : result;
+  result = result == 0 ? run(argv[1], "latency", "4") : result;
   result = result == 0 ? run(argv[1], "overlap", "4") : result;
   fflush(stdout);
 

@@ -15,8 +15,9 @@
  */
 
 /* a group of devices: how fast each pair's copies are, the collectives beside
- * those of the devices' own library, and what is left of a collective's time
- * when other work runs beside it.
+ * those of the devices' own library, what a small one adds between two
+ * kernels, and what is left of a large one's time when other work runs beside
+ * it.
  *
  * gpu-device-group-bench <device_group.us> [options], see usage(). devices
  * are picked by the driver's own means (CUDA_VISIBLE_DEVICES). rates are in
@@ -42,20 +43,27 @@ enum {
   WORK_COUNT      = 2,
   ALGORITHM_COUNT = 4,
   OP_COUNT        = 4,
+  LATENCY_COUNT   = 2,
   STEP_COUNT      = 8,    /* of work, each with a collective */
-  COPY_COUNT      = 4,    /* in one command buffer */
+  CHAIN_COUNT     = 64,   /* small kernels in a row. more than a stream holds would make the host wait */
+  GATE_LIMIT      = 4096, /* dispatches */
+  COPY_MIN        = 4,    /* in one command buffer */
+  COPY_MAX        = 64,
   CHECK_COUNT     = 1024, /* elements compared at once */
   THREADS         = 256,  /* the kernels' */
-  MAX_TIMES       = 200
+  MAX_TIMES       = 200,
+  MAX_FLOWS       = MAX_DEVICES * (MAX_DEVICES - 1)
 };
 
 static const uint64_t kMegabyte      = 1ull << 20;
-static const uint64_t kFirstSize     = 4096u;
+static const uint64_t kFirstSize     = 128u;
+static const uint64_t kLatencyMax    = 1u << 20;
+static const uint64_t kFlowSize      = 64u << 20;   /* what is moved at least, so that a copy's start is little of it */
 static const uint32_t kArithmeticMax = 1u << 22;    /* threads: more only make the kernel longer */
 
 typedef struct BenchDevice {
   GPUDevice          *device;
-  GPUQueue           *queues[2]; /* work, and what runs beside it */
+  GPUQueue           *queues[MAX_DEVICES]; /* work, and what runs beside it: one for each peer */
   GPUShaderLibrary   *library;
   GPUShaderLayout    *layout;
   GPUComputePipeline *pipelines[WORK_COUNT];
@@ -67,6 +75,7 @@ typedef struct BenchDevice {
   GPUBuffer          *peerDst[MAX_DEVICES]; /* the others' buffers, as this device's */
   GPUBuffer          *peerSrc[MAX_DEVICES];
   GPUSemaphore       *timeline;
+  GPUFence           *fence;
   uint64_t            timelineValue;
 } BenchDevice;
 
@@ -83,21 +92,33 @@ typedef struct Bench {
   uint64_t           workSize;
   uint64_t           chunkSize;
   uint64_t           roundSize; /* what a round moves, of small sizes many times */
+  double             deviceRate; /* what a device sends to all others at once, 1e9 bytes a second. 0: not known */
   uint32_t           deviceCount;
   uint32_t           deviceLimit;
+  uint32_t           queueCount; /* each device's */
   uint32_t           rounds;
   uint32_t           rankCount; /* of the world, or the devices */
   uint32_t           firstRank;
   bool               copies;
   bool               collectives;
+  bool               latency;
   bool               overlap;
 } Bench;
 
+/* what is told when work ends */
+typedef enum WorkEnd {
+  WORK_END_NONE     = 0,
+  WORK_END_TIMELINE = 1,
+  WORK_END_FENCE    = 2
+} WorkEnd;
+
 /* a copy between two devices, by one of them */
 typedef struct Flow {
+  uint64_t offset; /* in both */
   uint32_t src;
   uint32_t dst;
   uint32_t by;
+  uint32_t queue;
 } Flow;
 
 static const char *const kOpNames[OP_COUNT] = {
@@ -112,6 +133,11 @@ static const char *const kAlgorithmNames[ALGORITHM_COUNT] = {
   [GPU_COLLECTIVE_DIRECT_EXT]  = "direct",
   [GPU_COLLECTIVE_RING_EXT]    = "ring",
   [GPU_COLLECTIVE_LIBRARY_EXT] = "library"
+};
+
+/* what a small sum is measured with */
+static const GPUCollectiveAlgorithmEXT kLatencyAlgorithms[LATENCY_COUNT] = {
+  GPU_COLLECTIVE_AUTO_EXT, GPU_COLLECTIVE_LIBRARY_EXT
 };
 
 static const char *const kWorkNames[WORK_COUNT] = {"arithmetic", "memory"};
@@ -133,7 +159,8 @@ usage(void) {
         "  --chunk-kb <n>    the collectives' chunks (chosen)\n"
         "  --rounds <n>      a figure is their median (5)\n"
         "  --round-mb <n>    what a round moves, by several collectives if they are smaller (64)\n"
-        "  --only copies|collectives|overlap\n"
+        "  --rate <n>        1e9 bytes a second that a device can send at once, for the shares (measured)\n"
+        "  --only copies|collectives|latency|overlap\n"
         "  --world <file> <first rank> <ranks>\n"
         "                    collectives with other processes: each has its own devices, and the file, which isn't\n"
         "                    there before, takes the world's id from the first rank's to the others\n",
@@ -143,10 +170,12 @@ usage(void) {
 static bool
 waitAll(Bench *bench) {
   uint32_t i;
+  uint32_t j;
 
   for (i = 0u; i < bench->deviceCount; i++) {
-    CHECK(GPUQueueWaitIdle(bench->devices[i].queues[0]) == GPU_OK);
-    CHECK(GPUQueueWaitIdle(bench->devices[i].queues[1]) == GPU_OK);
+    for (j = 0u; j < bench->queueCount; j++) {
+      CHECK(GPUQueueWaitIdle(bench->devices[i].queues[j]) == GPU_OK);
+    }
   }
 
   return true;
@@ -174,19 +203,22 @@ createDevice(Bench *bench, GPUAdapter *adapter, BenchDevice *device) {
   uint32_t                     i;
 
   queues.type           = GPU_QUEUE_COMPUTE_BIT;
-  queues.count          = 2u;
+  queues.count          = bench->queueCount;
   info.chain.sType      = GPU_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
   info.chain.structSize = sizeof(info);
   info.queues.pRequests = &queues;
 
   info.queues.requestCount = 1u;
   CHECK(GPUCreateDevice(adapter, &info, &device->device) == GPU_OK);
-  CHECK(device->queues[0] = GPUGetQueue(device->device, GPU_QUEUE_COMPUTE_BIT, 0u));
-  CHECK(device->queues[1] = GPUGetQueue(device->device, GPU_QUEUE_COMPUTE_BIT, 1u));
+
+  for (i = 0u; i < bench->queueCount; i++) {
+    CHECK(device->queues[i] = GPUGetQueue(device->device, GPU_QUEUE_COMPUTE_BIT, i));
+  }
+
   CHECK(createBuffer(device->device, bench->maxSize, &device->src));
   CHECK(createBuffer(device->device, bench->maxSize, &device->dst));
 
-  if (!bench->overlap)
+  if (!bench->overlap && !bench->latency)
     return true;
 
   CHECK(GPUCreateShaderLibraryFromUSL(device->device, bench->artifact, bench->artifactSize, &device->library)
@@ -205,6 +237,7 @@ createDevice(Bench *bench, GPUAdapter *adapter, BenchDevice *device) {
   CHECK(createBuffer(device->device, bench->workSize, &device->values));
   CHECK(createBuffer(device->device, bench->workSize, &device->output));
   CHECK(GPUCreateSemaphore(device->device, NULL, &device->timeline) == GPU_OK);
+  CHECK(GPUCreateFence(device->device, NULL, &device->fence) == GPU_OK);
 
   entries[0].bindingType     = GPU_BINDING_READ_ONLY_STORAGE_BUFFER;
   entries[0].buffer.buffer   = device->values;
@@ -308,12 +341,15 @@ createBench(Bench *bench) {
   info.chain.structSize = sizeof(info);
   info.preferredBackend = GPU_BACKEND_CUDA;
   bench->deviceCount    = MAX_DEVICES;
-  CHECK(!bench->overlap || (bench->artifact = bench_read(bench->artifactPath, &bench->artifactSize)));
+  CHECK((!bench->overlap && !bench->latency)
+        || (bench->artifact = bench_read(bench->artifactPath, &bench->artifactSize)));
   CHECK(GPUCreateInstance(&info, &bench->instance) == GPU_OK);
   CHECK(GPUEnumerateAdapters(bench->instance, &bench->deviceCount, adapters) == GPU_OK);
 
   if (bench->deviceLimit != 0u && bench->deviceLimit < bench->deviceCount)
     bench->deviceCount = bench->deviceLimit;
+
+  bench->queueCount = bench->deviceCount > 2u ? bench->deviceCount - 1u : 2u;
 
   puts("# device name");
 
@@ -364,6 +400,7 @@ destroyBench(Bench *bench) {
     device = &bench->devices[i];
     GPUDestroyBindGroup(device->workGroup);
     GPUDestroySemaphore(device->timeline);
+    GPUDestroyFence(device->fence);
     GPUDestroyBuffer(device->src);
     GPUDestroyBuffer(device->dst);
     GPUDestroyBuffer(device->values);
@@ -389,24 +426,29 @@ measureFlows(Bench *bench, const Flow *flows, uint32_t flowCount, uint64_t size,
   GPUBufferCopyRegion     region = {.sizeBytes = size};
   GPUQueueSubmitInfo      submit = {0};
   GPUTransferPassEncoder *pass;
-  GPUCommandBuffer       *commands[MAX_DEVICES];
+  GPUCommandBuffer       *commands[MAX_FLOWS];
   BenchDevice            *device;
   double                  start;
+  uint32_t                count;
   uint32_t                round;
   uint32_t                i;
   uint32_t                j;
 
+  count                     = (uint32_t)(kFlowSize / size);
+  count                     = count < COPY_MIN ? COPY_MIN : count > COPY_MAX ? COPY_MAX : count;
   submit.chain.sType        = GPU_STRUCTURE_TYPE_QUEUE_SUBMIT_INFO;
   submit.chain.structSize   = sizeof(submit);
   submit.commandBufferCount = 1u;
 
   for (round = 0u; round <= bench->rounds; round++) {
     for (i = 0u; i < flowCount; i++) {
-      device = &bench->devices[flows[i].by];
-      CHECK(GPUAcquireCommandBuffer(device->queues[1], "copies", &commands[i]) == GPU_OK);
+      device           = &bench->devices[flows[i].by];
+      region.srcOffset = flows[i].offset;
+      region.dstOffset = flows[i].offset;
+      CHECK(GPUAcquireCommandBuffer(device->queues[flows[i].queue], "copies", &commands[i]) == GPU_OK);
       CHECK(pass = GPUBeginTransferPass(commands[i], "copies"));
 
-      for (j = 0u; j < COPY_COUNT; j++) {
+      for (j = 0u; j < count; j++) {
         GPUCopyBufferToBuffer(pass,
                               flows[i].src == flows[i].by ? device->src : device->peerSrc[flows[i].src],
                               flows[i].dst == flows[i].by ? device->dst : device->peerDst[flows[i].dst],
@@ -420,7 +462,7 @@ measureFlows(Bench *bench, const Flow *flows, uint32_t flowCount, uint64_t size,
 
     for (i = 0u; i < flowCount; i++) {
       submit.ppCommandBuffers = &commands[i];
-      CHECK(GPUQueueSubmit(bench->devices[flows[i].by].queues[1], &submit) == GPU_OK);
+      CHECK(GPUQueueSubmit(bench->devices[flows[i].by].queues[flows[i].queue], &submit) == GPU_OK);
     }
 
     CHECK(waitAll(bench));
@@ -430,7 +472,57 @@ measureFlows(Bench *bench, const Flow *flows, uint32_t flowCount, uint64_t size,
       times[round - 1u] = bench_now() - start;
   }
 
-  *outRate = (double)size * COPY_COUNT / bench_percentile(times, bench->rounds, 0.5) * 1e-9;
+  *outRate = (double)size * count / bench_percentile(times, bench->rounds, 0.5) * 1e-9;
+
+  return true;
+}
+
+static uint64_t
+copySize(const Bench *bench) {
+  return bench->maxSize < 256u * kMegabyte ? bench->maxSize : 256u * kMegabyte;
+}
+
+/* each device's buffers as the others see them, and how much it sends when it
+ * sends to all of them at once: what the collectives' shares are of */
+static bool
+measureDevices(Bench *bench) {
+  Flow     flows[MAX_FLOWS];
+  double   rate;
+  uint64_t size;
+  uint32_t count;
+  uint32_t i;
+  uint32_t j;
+
+  if (bench->worldPath || bench->deviceCount < 2u)
+    return true;
+
+  count = 0u;
+  size  = copySize(bench) / bench->deviceCount & ~(uint64_t)15u;
+
+  for (i = 0u; i < bench->deviceCount; i++) {
+    for (j = 0u; j < bench->deviceCount; j++) {
+      if (i == j)
+        continue;
+
+      CHECK(GPUCreatePeerBufferEXT(bench->group, bench->devices[j].dst, i, &bench->devices[i].peerDst[j]) == GPU_OK);
+      CHECK(GPUCreatePeerBufferEXT(bench->group, bench->devices[j].src, i, &bench->devices[i].peerSrc[j]) == GPU_OK);
+    }
+  }
+
+  for (i = 0u; i < bench->deviceCount; i++) {
+    for (j = 1u; j < bench->deviceCount; j++) {
+      flows[count++] = (Flow){
+        .offset = i * size, .src = i, .dst = (i + j) % bench->deviceCount, .by = i, .queue = j - 1u
+      };
+    }
+  }
+
+  CHECK(measureFlows(bench, flows, count, size, &rate));
+  rate *= bench->deviceCount - 1u;
+  printf("\n# all: every device to every other one at once, GB/s that each sends\nall %8.2f\n", rate);
+
+  if (bench->deviceRate == 0.0)
+    bench->deviceRate = rate;
 
   return true;
 }
@@ -444,18 +536,7 @@ runCopies(Bench *bench) {
   uint32_t             i;
   uint32_t             j;
 
-  size = bench->maxSize < 256u * kMegabyte ? bench->maxSize : 256u * kMegabyte;
-
-  for (i = 0u; i < bench->deviceCount; i++) {
-    for (j = 0u; j < bench->deviceCount; j++) {
-      if (i == j)
-        continue;
-
-      CHECK(GPUCreatePeerBufferEXT(bench->group, bench->devices[j].dst, i, &bench->devices[i].peerDst[j]) == GPU_OK);
-      CHECK(GPUCreatePeerBufferEXT(bench->group, bench->devices[j].src, i, &bench->devices[i].peerSrc[j]) == GPU_OK);
-    }
-  }
-
+  size = copySize(bench);
   puts("\n# pair from to link(1 same, 2 bus, 3 fabric) links distance rank direct atomics");
 
   for (i = 0u; i < bench->deviceCount; i++) {
@@ -649,19 +730,51 @@ measureCollective(Bench *bench, GPUCollectiveEXT *collective, uint64_t size, dou
   return true;
 }
 
+/* of what a device can send, the part that the collective's own data took: what
+ * every rank has to send where the switch between them reduces nothing */
+static double
+linkShare(const Bench *bench, GPUCollectiveOpEXT op, uint64_t size, double seconds) {
+  double part;
+
+  if (seconds <= 0.0 || bench->deviceRate == 0.0 || bench->rankCount < 2u)
+    return 0.0;
+
+  part = op == GPU_COLLECTIVE_BROADCAST_EXT ? 1.0 : (double)(bench->rankCount - 1u) / bench->rankCount;
+  part = op == GPU_COLLECTIVE_ALL_REDUCE_EXT ? 2.0 * part : part;
+
+  return (double)size * part / seconds * 1e-9 / bench->deviceRate;
+}
+
+static uint64_t
+nextSize(uint64_t size) {
+  return size == kFirstSize ? size * 2u : size * 4u;
+}
+
 static bool
 runCollectives(Bench *bench) {
-  GPUCollectiveEXT *collective;
-  double            seconds[ALGORITHM_COUNT];
-  uint64_t          size;
-  uint32_t          op;
-  uint32_t          i;
+  static const GPUCollectiveAlgorithmEXT kBeside[] = {GPU_COLLECTIVE_AUTO_EXT, GPU_COLLECTIVE_LIBRARY_EXT};
+  GPUCollectiveEXT                      *collective;
+  double                                 seconds[ALGORITHM_COUNT];
+  double                                 time;
+  uint64_t                               size;
+  uint32_t                               op;
+  uint32_t                               i;
 
-  puts("\n# collective ranks bytes, us and GB/s of: auto direct ring library, and library's time over auto's.\n"
-       "# bytes: a rank's src or dst, the larger one. 0: it can't be done that way");
+  printf("\n# collective ranks bytes, us of:");
+
+  for (i = 0u; i < ALGORITHM_COUNT; i++) {
+    printf(" %s", kAlgorithmNames[i]);
+  }
+
+  puts(". then of auto and of library GB/s, and the share of what the links\n"
+       "# can carry; and library's time over auto's. bytes: a rank's src or dst, the larger one. 0: it can't be done "
+       "that way,\n# or the links aren't known. a share over 100%: the switch between the devices reduces as well");
 
   for (op = 0u; op < OP_COUNT; op++) {
-    for (size = kFirstSize; size <= bench->maxSize; size *= 4u) {
+    for (size = kFirstSize; size <= bench->maxSize; size = nextSize(size)) {
+      if (blockCount(bench, (GPUCollectiveOpEXT)op, size) == 0u)
+        continue;
+
       printf("%-14s %2u %11llu", kOpNames[op], bench->rankCount, (unsigned long long)size);
 
       for (i = 0u; i < ALGORITHM_COUNT; i++) {
@@ -679,7 +792,14 @@ runCollectives(Bench *bench) {
           GPUDestroyCollectiveEXT(collective);
         }
 
-        printf(" %10.2f %7.2f", seconds[i] * 1e6, seconds[i] > 0.0 ? (double)size / seconds[i] * 1e-9 : 0.0);
+        printf(" %10.2f", seconds[i] * 1e6);
+      }
+
+      for (i = 0u; i < sizeof(kBeside) / sizeof(kBeside[0]); i++) {
+        time = seconds[kBeside[i]];
+        printf(" %8.3f %5.1f%%",
+               time > 0.0 ? (double)size / time * 1e-9 : 0.0,
+               linkShare(bench, (GPUCollectiveOpEXT)op, size, time) * 100.0);
       }
 
       printf(" %6.3f\n", seconds[0] > 0.0 ? seconds[GPU_COLLECTIVE_LIBRARY_EXT] / seconds[0] : 0.0);
@@ -690,9 +810,10 @@ runCollectives(Bench *bench) {
   return true;
 }
 
-/* count dispatches on every device. signal: the device's timeline is told */
+/* count dispatches on every device, of groups or (0) over all of the work's
+ * memory. tell: the device's timeline, or its fence */
 static bool
-submitWork(Bench *bench, uint32_t work, uint32_t count, bool signal) {
+submitWork(Bench *bench, uint32_t work, uint32_t groups, uint32_t count, WorkEnd tell) {
   GPUQueueSemaphoreSignal signalInfo = {0};
   GPUQueueSubmitExInfo    info       = {0};
   GPUComputePassEncoder  *pass;
@@ -704,12 +825,13 @@ submitWork(Bench *bench, uint32_t work, uint32_t count, bool signal) {
 
   threads                 = bench->workSize / sizeof(float);
   threads                 = work == 0u && threads > kArithmeticMax ? kArithmeticMax : threads;
+  groups                  = groups > 0u ? groups : (uint32_t)(threads / THREADS);
   info.chain.sType        = GPU_STRUCTURE_TYPE_QUEUE_SUBMIT_EX_INFO;
   info.chain.structSize   = sizeof(info);
   info.ppCommandBuffers   = &command;
   info.commandBufferCount = 1u;
   info.pSignals           = &signalInfo;
-  info.signalCount        = signal ? 1u : 0u;
+  info.signalCount        = tell == WORK_END_TIMELINE ? 1u : 0u;
 
   for (i = 0u; i < bench->deviceCount; i++) {
     device = &bench->devices[i];
@@ -719,12 +841,15 @@ submitWork(Bench *bench, uint32_t work, uint32_t count, bool signal) {
     GPUBindComputeGroup(pass, 0u, device->workGroup, 0u, NULL);
 
     for (j = 0u; j < count; j++) {
-      GPUDispatch(pass, (uint32_t)(threads / THREADS), 1u, 1u);
+      GPUDispatch(pass, groups, 1u, 1u);
     }
 
     GPUEndComputePass(pass);
 
-    if (signal) {
+    if (tell == WORK_END_FENCE) {
+      GPUResetFence(device->fence);
+      info.fence = device->fence;
+    } else if (tell == WORK_END_TIMELINE) {
       signalInfo.semaphore = device->timeline;
       signalInfo.value     = ++device->timelineValue;
     }
@@ -763,7 +888,7 @@ measureSteps(Bench            *bench,
     start = bench_now();
 
     for (step = 0u; step < STEP_COUNT; step++) {
-      CHECK(submitWork(bench, work, dispatches, beside));
+      CHECK(submitWork(bench, work, 0u, dispatches, beside ? WORK_END_TIMELINE : WORK_END_NONE));
 
       for (i = 0u; i < bench->deviceCount; i++) {
         waits[i].value = bench->devices[i].timelineValue;
@@ -778,6 +903,121 @@ measureSteps(Bench            *bench,
   }
 
   *outSeconds = bench_percentile(times, bench->rounds, 0.5);
+
+  return true;
+}
+
+/* small kernels in a row, each with a collective after it, all on one queue.
+ * they are given behind long work, so that the devices' time counts and not
+ * the host's; false in outBehind: the host was still giving them when that
+ * work ended. outHost: what it takes to give one of each */
+static bool
+measureChain(Bench            *bench,
+             GPUCollectiveEXT *collective,
+             uint32_t          gate,
+             double           *outSeconds,
+             double           *outHost,
+             bool             *outBehind) {
+  double   times[MAX_ROUNDS];
+  double   hosts[MAX_ROUNDS];
+  double   start;
+  uint32_t round;
+  uint32_t i;
+
+  *outBehind = true;
+
+  for (round = 0u; round < bench->rounds; round++) {
+    start = bench_now();
+    CHECK(submitWork(bench, 0u, 0u, gate, WORK_END_FENCE));
+
+    for (i = 0u; i < CHAIN_COUNT; i++) {
+      CHECK(submitWork(bench, 0u, 1u, 1u, WORK_END_NONE));
+
+      if (collective)
+        CHECK(GPUSubmitCollectiveEXT(collective, NULL) == GPU_OK);
+    }
+
+    for (i = 0u; i < bench->deviceCount; i++) {
+      *outBehind = *outBehind && !GPUIsFenceSignaled(bench->devices[i].fence);
+    }
+
+    hosts[round] = (bench_now() - start) / CHAIN_COUNT;
+    CHECK(waitAll(bench));
+    times[round] = bench_now() - start;
+  }
+
+  *outSeconds = bench_percentile(times, bench->rounds, 0.5);
+  *outHost    = bench_percentile(hosts, bench->rounds, 0.5);
+
+  return true;
+}
+
+/* what a small all-reduce adds between the kernel that makes its values and
+ * the one that takes the sum */
+static bool
+runLatency(Bench *bench) {
+  GPUCollectiveEXT *collective;
+  double            devices[LATENCY_COUNT];
+  double            hosts[LATENCY_COUNT];
+  double            alone;
+  double            aloneHost;
+  double            seconds;
+  double            host;
+  uint64_t          size;
+  uint32_t          gate;
+  uint32_t          i;
+  bool              behind;
+
+  printf("\n# latency ranks bytes, us that an all-reduce adds between two kernels on the devices, of:");
+
+  for (i = 0u; i < LATENCY_COUNT; i++) {
+    printf(" %s", kAlgorithmNames[kLatencyAlgorithms[i]]);
+  }
+
+  puts(". then the\n# host's time to give one, of the same. 0: it can't be done that way, -1: the host was too slow to "
+       "tell");
+
+  for (size = kFirstSize; size <= kLatencyMax && size <= bench->maxSize; size = nextSize(size)) {
+    for (i = 0u; i < LATENCY_COUNT; i++) {
+      devices[i] = 0.0;
+      hosts[i]   = 0.0;
+      CHECK(createCollective(bench, GPU_COLLECTIVE_ALL_REDUCE_EXT, kLatencyAlgorithms[i], size, 0u, &collective));
+
+      if (!collective)
+        continue;
+
+      CHECK(checkCollective(bench, collective, GPU_COLLECTIVE_ALL_REDUCE_EXT, size));
+      gate = 1u;
+
+      do {
+        CHECK(measureChain(bench, collective, gate, &seconds, &host, &behind));
+      } while (!behind && (gate *= 2u) <= GATE_LIMIT);
+
+      if (behind) {
+        CHECK(measureChain(bench, NULL, gate, &alone, &aloneHost, &behind));
+        devices[i] = (seconds - alone) / CHAIN_COUNT;
+        hosts[i]   = host - aloneHost;
+      } else {
+        devices[i] = -1e-6;
+        hosts[i]   = -1e-6;
+      }
+
+      GPUDestroyCollectiveEXT(collective);
+    }
+
+    printf("latency %2u %11llu", bench->rankCount, (unsigned long long)size);
+
+    for (i = 0u; i < LATENCY_COUNT; i++) {
+      printf(" %8.2f", devices[i] * 1e6);
+    }
+
+    for (i = 0u; i < LATENCY_COUNT; i++) {
+      printf(" %8.2f", hosts[i] * 1e6);
+    }
+
+    printf("\n");
+    fflush(stdout);
+  }
 
   return true;
 }
@@ -854,6 +1094,7 @@ static bool
 parseArguments(Bench *bench, int argc, char **argv) {
   const char *option;
   const char *value;
+  uint32_t    rate;
   int         i;
 
   bench->artifactPath = argc > 1 ? argv[1] : NULL;
@@ -863,6 +1104,7 @@ parseArguments(Bench *bench, int argc, char **argv) {
   bench->rounds       = 5u;
   bench->copies       = true;
   bench->collectives  = true;
+  bench->latency      = true;
   bench->overlap      = true;
 
   for (i = 2; i + 1 < argc; i += 2) {
@@ -887,12 +1129,18 @@ parseArguments(Bench *bench, int argc, char **argv) {
     if (strcmp(option, "--rounds") == 0 && bench_parseU32(value, 1u, &bench->rounds) && bench->rounds <= MAX_ROUNDS)
       continue;
 
+    if (strcmp(option, "--rate") == 0 && bench_parseU32(value, 1u, &rate)) {
+      bench->deviceRate = rate;
+      continue;
+    }
+
     if (strcmp(option, "--only") == 0) {
       bench->copies      = strcmp(value, "copies") == 0;
       bench->collectives = strcmp(value, "collectives") == 0;
+      bench->latency     = strcmp(value, "latency") == 0;
       bench->overlap     = strcmp(value, "overlap") == 0;
 
-      if (bench->copies || bench->collectives || bench->overlap)
+      if (bench->copies || bench->collectives || bench->latency || bench->overlap)
         continue;
     }
 
@@ -901,6 +1149,7 @@ parseArguments(Bench *bench, int argc, char **argv) {
       bench->worldPath   = value;
       bench->copies      = false;
       bench->collectives = true;
+      bench->latency     = false;
       bench->overlap     = false;
       i                 += 2;
       continue;
@@ -922,8 +1171,9 @@ main(int argc, char **argv) {
     return 2;
   }
 
-  ok = createBench(&bench) && (!bench.copies || runCopies(&bench)) && (!bench.collectives || runCollectives(&bench))
-       && (!bench.overlap || runOverlap(&bench)) && waitAll(&bench);
+  ok = createBench(&bench) && ((!bench.copies && !bench.collectives) || measureDevices(&bench))
+       && (!bench.copies || runCopies(&bench)) && (!bench.collectives || runCollectives(&bench))
+       && (!bench.latency || runLatency(&bench)) && (!bench.overlap || runOverlap(&bench)) && waitAll(&bench);
 
   /* what failed may still be waiting for other ranks */
   if (!ok)
