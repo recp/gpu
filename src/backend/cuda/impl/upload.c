@@ -52,6 +52,7 @@ cuda__addUploadSlot(GPUQueueCuda *queue) {
 
   slot->host = host;
   slot->next = 0u;
+  slot->held = false;
 
   if (uploads->count > 0u) {
     slot->next                            = uploads->slots[uploads->current].next;
@@ -75,6 +76,17 @@ cuda_closeUploads(GPUQueueCuda *queue) {
   if (!uploads->open)
     return CUDA_SUCCESS;
 
+  if (queue->held.count > 0u) {
+    if (!cuda_reserveHeld(queue, 1u))
+      return CUDA_ERROR_OUT_OF_MEMORY;
+
+    uploads->open                         = false;
+    uploads->slots[uploads->current].held = true;
+    cuda_hold(queue, CUDA_HELD_SLOT)->of.slot = uploads->current;
+
+    return CUDA_SUCCESS;
+  }
+
   if ((result = queue->driver->eventRecord(uploads->slots[uploads->current].done, queue->stream)) == CUDA_SUCCESS)
     uploads->open = false;
 
@@ -82,55 +94,37 @@ cuda_closeUploads(GPUQueueCuda *queue) {
 }
 
 /* the current slot is full: the oldest one if its copies are done, a new one,
- * or the oldest one when they are */
+ * or the oldest one when they are. while copies are held back the queue's lock
+ * is let go, and what another thread did then can leave the slot as it is */
 static CUresult
 cuda__nextUploadSlot(GPUQueueCuda *queue) {
-  GPUCudaUploads *uploads;
-  CUevent         oldest;
-  CUresult        result;
-  uint32_t        next;
+  GPUCudaUploads    *uploads;
+  GPUCudaUploadSlot *oldest;
+  CUresult           result;
+  uint32_t           next;
 
   uploads = &queue->uploads;
   next    = uploads->slots[uploads->current].next;
-  oldest  = uploads->slots[next].done;
+  oldest  = &uploads->slots[next];
 
   if ((result = cuda_closeUploads(queue)) != CUDA_SUCCESS)
     return result;
 
-  if (queue->driver->eventQuery(oldest) != CUDA_SUCCESS) {
+  if (oldest->held || queue->driver->eventQuery(oldest->done) != CUDA_SUCCESS) {
     if (cuda__addUploadSlot(queue))
       return CUDA_SUCCESS;
 
-    if ((result = queue->driver->eventSynchronize(oldest)) != CUDA_SUCCESS)
+    if (oldest->held) {
+      cuda_queueWait(queue);
+      return CUDA_SUCCESS;
+    }
+
+    if ((result = queue->driver->eventSynchronize(oldest->done)) != CUDA_SUCCESS)
       return result;
   }
 
   uploads->current = next;
   uploads->used    = 0u;
-
-  return CUDA_SUCCESS;
-}
-
-/* size bytes of a slot, at most all of it. *outHost NULL: there is no pinned memory */
-static CUresult
-cuda__uploadSpace(GPUQueueCuda *queue, size_t size, uint8_t **outHost) {
-  GPUCudaUploads *uploads;
-  CUresult        result;
-
-  uploads  = &queue->uploads;
-  *outHost = NULL;
-
-  if (uploads->count == 0u) {
-    if (!cuda__addUploadSlot(queue))
-      return CUDA_SUCCESS;
-  } else if (size > CUDA_UPLOAD_SLOT_BYTES - uploads->used
-             && (result = cuda__nextUploadSlot(queue)) != CUDA_SUCCESS) {
-    return result;
-  }
-
-  *outHost      = uploads->slots[uploads->current].host + uploads->used;
-  uploads->used = (uploads->used + (uint32_t)size + CUDA_UPLOAD_ALIGNMENT - 1u) & ~(CUDA_UPLOAD_ALIGNMENT - 1u);
-  uploads->open = true;
 
   return CUDA_SUCCESS;
 }
@@ -148,6 +142,80 @@ cuda__openWrites(GPUQueueCuda *queue) {
   }
 }
 
+/* size bytes of a slot, at most all of it. *outHost NULL: there is no pinned memory, and the stream has all */
+static CUresult
+cuda__uploadSpace(GPUQueueCuda *queue, size_t size, uint8_t **outHost) {
+  GPUCudaUploads *uploads;
+  CUresult        result;
+
+  uploads  = &queue->uploads;
+  *outHost = NULL;
+
+  while (uploads->count == 0u || size > CUDA_UPLOAD_SLOT_BYTES - uploads->used) {
+    if (uploads->count == 0u) {
+      if (cuda__addUploadSlot(queue))
+        break;
+
+      cuda_drainQueue(queue);
+      cuda__openWrites(queue);
+
+      return CUDA_SUCCESS;
+    }
+
+    if ((result = cuda__nextUploadSlot(queue)) != CUDA_SUCCESS)
+      return result;
+  }
+
+  cuda__openWrites(queue);
+  *outHost      = uploads->slots[uploads->current].host + uploads->used;
+  uploads->used = (uploads->used + (uint32_t)size + CUDA_UPLOAD_ALIGNMENT - 1u) & ~(CUDA_UPLOAD_ALIGNMENT - 1u);
+  uploads->open = true;
+
+  return CUDA_SUCCESS;
+}
+
+/* from a slot: the stream's next copy, or what is held gets it */
+static CUresult
+cuda__copyToBuffer(GPUQueueCuda *queue, CUdeviceptr dst, const void *src, size_t size) {
+  GPUCudaHeld *item;
+
+  if (queue->held.count == 0u)
+    return queue->driver->memcpyHtoDAsync(dst, src, size, queue->stream);
+
+  if (!cuda_reserveHeld(queue, 1u))
+    return CUDA_ERROR_OUT_OF_MEMORY;
+
+  item                 = cuda_hold(queue, CUDA_HELD_BUFFER);
+  item->of.buffer.src  = src;
+  item->of.buffer.dst  = dst;
+  item->of.buffer.size = size;
+
+  return CUDA_SUCCESS;
+}
+
+static CUresult
+cuda__copyToTexture(GPUQueueCuda *queue, const CUDA_MEMCPY3D *copy) {
+  GPUCudaHeld *item;
+
+  if (queue->held.count == 0u)
+    return queue->driver->memcpy3DAsync(copy, queue->stream);
+
+  if (!cuda_reserveHeld(queue, 1u))
+    return CUDA_ERROR_OUT_OF_MEMORY;
+
+  item                       = cuda_hold(queue, CUDA_HELD_TEXTURE);
+  item->of.texture.src       = copy->srcHost;
+  item->of.texture.dst       = copy->dstArray;
+  item->of.texture.origin[0] = (uint32_t)copy->dstXInBytes;
+  item->of.texture.origin[1] = (uint32_t)copy->dstY;
+  item->of.texture.origin[2] = (uint32_t)copy->dstZ;
+  item->of.texture.extent[0] = (uint32_t)copy->WidthInBytes;
+  item->of.texture.extent[1] = (uint32_t)copy->Height;
+  item->of.texture.extent[2] = (uint32_t)copy->Depth;
+
+  return CUDA_SUCCESS;
+}
+
 CUresult
 cuda_uploadBuffer(GPUQueueCuda *queue, CUdeviceptr dst, const void *data, size_t size) {
   const uint8_t *bytes;
@@ -160,7 +228,6 @@ cuda_uploadBuffer(GPUQueueCuda *queue, CUdeviceptr dst, const void *data, size_t
   bytes  = data;
   driver = queue->driver;
   result = CUDA_SUCCESS;
-  cuda__openWrites(queue);
 
   for (offset = 0u; offset < size && result == CUDA_SUCCESS; offset += chunk) {
     chunk = size - offset < CUDA_UPLOAD_SLOT_BYTES ? size - offset : CUDA_UPLOAD_SLOT_BYTES;
@@ -175,7 +242,7 @@ cuda_uploadBuffer(GPUQueueCuda *queue, CUdeviceptr dst, const void *data, size_t
     }
 
     memcpy(host, bytes + offset, chunk);
-    result = driver->memcpyHtoDAsync(dst + offset, host, chunk, queue->stream);
+    result = cuda__copyToBuffer(queue, dst + offset, host, chunk);
   }
 
   return result;
@@ -221,7 +288,6 @@ cuda_uploadTexture(GPUQueueCuda *queue, const CUDA_MEMCPY3D *copy) {
   result   = CUDA_SUCCESS;
   y        = 0u;
   z        = 0u;
-  cuda__openWrites(queue);
 
   while (slotRows > 0u && z < copy->Depth) {
     /* as many whole images as a slot has room for, or a part of one */
@@ -244,7 +310,7 @@ cuda_uploadTexture(GPUQueueCuda *queue, const CUDA_MEMCPY3D *copy) {
     part.Height    = rows;
     part.Depth     = count;
 
-    if ((result = driver->memcpy3DAsync(&part, queue->stream)) != CUDA_SUCCESS)
+    if ((result = cuda__copyToTexture(queue, &part)) != CUDA_SUCCESS)
       return result;
 
     if ((y += rows) == copy->Height) {
@@ -255,6 +321,10 @@ cuda_uploadTexture(GPUQueueCuda *queue, const CUDA_MEMCPY3D *copy) {
 
   if (host)
     return CUDA_SUCCESS;
+
+  /* a row that no slot has room for, or no pinned memory */
+  cuda_drainQueue(queue);
+  cuda__openWrites(queue);
 
   if ((result = driver->streamSynchronize(queue->stream)) == CUDA_SUCCESS)
     result = driver->memcpy3D(copy);

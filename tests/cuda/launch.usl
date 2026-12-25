@@ -21,3 +21,12 @@ kern(64) pushedPair(values: [float] #buffer(0) #group(0),
     output[push.offset + globalId] = values[push.offset + globalId] + push.factor
   }
 }
+
+kern(64) counted(values: [float] #buffer(0) #group(0),
+                 inout counts: [uint] #buffer(1) #group(0),
+                 push: Push #push_constant,
+                 globalId: uint #global_id) {
+  if globalId < push.count {
+    counts[push.offset + globalId] = uint(values[push.offset + globalId])
+  }
+}

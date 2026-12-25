@@ -184,6 +184,9 @@ cuda_copyBufferToBuffer(GPUTransferPassEncoder    *pass,
   copy->src           = srcNative->address + region->srcOffset;
   copy->size          = region->sizeBytes;
   copy->dispatchIndex = command->dispatchCount;
+
+  if (bufferHasUsage(dst, GPU_BUFFER_USAGE_INDIRECT))
+    command->argsWritten = command->dispatchCount;
 }
 
 static void

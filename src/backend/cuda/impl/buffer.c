@@ -178,6 +178,7 @@ cuda_createBuffer(GPUDevice                 *__restrict device,
                                        | (uint32_t)GPU_BUFFER_USAGE_STORAGE
                                        | (uint32_t)GPU_BUFFER_USAGE_COPY_SRC
                                        | (uint32_t)GPU_BUFFER_USAGE_COPY_DST
+                                       | (uint32_t)GPU_BUFFER_USAGE_INDIRECT
                                        | (uint32_t)GPU_BUFFER_USAGE_DEVICE_ADDRESS_EXT
                                        | (uint32_t)GPU_BUFFER_USAGE_HOST_READ);
 
@@ -192,11 +193,13 @@ cuda_createBuffer(GPUDevice                 *__restrict device,
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
-  /* a tensor map is made from the numbers its kernel will read, so uniform data stays here too */
+  /* a tensor map is made from the numbers its kernel will read, so uniform data stays here too. so do the counts of
+   * indirect dispatches that no kernel writes */
   contentsSize = 0u;
 
-  if (deviceNative->tensorMaps && info->sizeBytes <= CUDA_MAX_UNIFORM_COPY_BYTES
-      && (info->usage & GPU_BUFFER_USAGE_UNIFORM) != 0u
+  if (info->sizeBytes <= CUDA_MAX_UNIFORM_COPY_BYTES
+      && ((deviceNative->tensorMaps && (info->usage & GPU_BUFFER_USAGE_UNIFORM) != 0u)
+          || (info->usage & (GPU_BUFFER_USAGE_INDIRECT | GPU_BUFFER_USAGE_STORAGE)) == GPU_BUFFER_USAGE_INDIRECT)
       && (info->usage & (GPU_BUFFER_USAGE_DEVICE_ADDRESS_EXT | GPU_BUFFER_USAGE_HOST_READ)) == 0u) {
     contentsSize = (uint32_t)info->sizeBytes;
   }
@@ -359,13 +362,15 @@ cuda_readBuffer(GPUQueue  *__restrict queue,
   }
 
   cuda_queueLock(queueNative);
+  cuda_drainQueue(queueNative);
 
   if (cuda_push(queueNative->driver, queueNative->context) != GPU_OK) {
     cuda_queueUnlock(queueNative);
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
-  result = queueNative->driver->streamSynchronize(queueNative->stream);
+  if ((result = cuda_heldFailure(queueNative)) == CUDA_SUCCESS)
+    result = queueNative->driver->streamSynchronize(queueNative->stream);
 
   if (result == CUDA_SUCCESS && native->host) {
     memcpy(outData, (const uint8_t *)native->host + srcOffset, (size_t)sizeBytes);

@@ -36,15 +36,6 @@ cuda__clusterSize(const GPUDeviceCuda *native) {
 }
 
 static void
-cuda__queueWait(GPUQueueCuda *queue) {
-#if defined(_WIN32) || defined(WIN32)
-  SleepConditionVariableCS(&queue->condition, &queue->lock, INFINITE);
-#else
-  pthread_cond_wait(&queue->condition, &queue->lock);
-#endif
-}
-
-static void
 cuda__releaseDispatches(GPUCommandCuda *command) {
   uint32_t i;
 
@@ -64,8 +55,8 @@ cuda__completionLoop(GPUQueueCuda *queue) {
   for (;;) {
     cuda_queueLock(queue);
 
-    while (!queue->pendingHead && !queue->stopping) {
-      cuda__queueWait(queue);
+    while (!queue->pendingHead && (!queue->stopping || queue->held.count > 0u)) {
+      cuda_queueWait(queue);
     }
 
     command = queue->pendingHead;
@@ -78,7 +69,7 @@ cuda__completionLoop(GPUQueueCuda *queue) {
       }
 
       command->next = NULL;
-    } else if (queue->stopping) {
+    } else {
       cuda_queueUnlock(queue);
       break;
     }
@@ -95,6 +86,9 @@ cuda__completionLoop(GPUQueueCuda *queue) {
     if (result != CUDA_SUCCESS) {
       cuda_report(queue->queue._device, result, "event synchronization");
     }
+
+    if (command->heldResult != CUDA_SUCCESS)
+      cuda_report(queue->queue._device, command->heldResult, "command submission");
 
     /* before the fence: what was destroyed while it ran is gone by then */
     device = cuda_device(queue->queue._device);
@@ -144,15 +138,20 @@ cuda__destroyQueue(GPUQueueCuda *queue) {
 #endif
   }
 
+  cuda_destroyHeld(queue);
+
   if (cuda_push(queue->driver, queue->context) == GPU_OK) {
     for (command = queue->commands; command; command = next) {
       next = command->allNext;
       cuda__releaseDispatches(command);
 
+      cuda_destroyCounts(command);
+
       if (command->completion) {
         (void)queue->driver->eventDestroy(command->completion);
       }
 
+      free(command->maps);
       free(command->paramData);
       free(command->dispatches);
       free(command->copies);
@@ -861,6 +860,7 @@ cuda_waitIdle(GPUDevice *__restrict device) {
   uint64_t       written;
   GPUResult      result;
   CUresult       cudaResult;
+  CUresult       failure;
   uint32_t       i;
 
   native = cuda_device(device);
@@ -874,6 +874,7 @@ cuda_waitIdle(GPUDevice *__restrict device) {
   for (i = 0u; i < native->queueCount; i++) {
     queue = &native->queues[i];
     cuda_queueLock(queue);
+    cuda_drainQueue(queue);
 
     if (cuda_push(native->driver, native->context) != GPU_OK) {
       cuda_queueUnlock(queue);
@@ -881,6 +882,7 @@ cuda_waitIdle(GPUDevice *__restrict device) {
       continue;
     }
 
+    failure    = cuda_heldFailure(queue);
     cudaResult = native->driver->streamSynchronize(queue->stream);
     cuda_pop(native->driver);
     written = 0u;
@@ -892,7 +894,7 @@ cuda_waitIdle(GPUDevice *__restrict device) {
 
     cuda_queueUnlock(queue);
 
-    if (cudaResult != CUDA_SUCCESS) {
+    if (cudaResult != CUDA_SUCCESS || (cudaResult = failure) != CUDA_SUCCESS) {
       cuda_report(device, cudaResult, "stream synchronization");
       result = GPU_ERROR_BACKEND_FAILURE;
     }
@@ -906,7 +908,7 @@ cuda_waitIdle(GPUDevice *__restrict device) {
     cuda_queueLock(queue);
 
     while (queue->pendingCount > 0u) {
-      cuda__queueWait(queue);
+      cuda_queueWait(queue);
     }
 
     cuda_queueUnlock(queue);
@@ -985,6 +987,15 @@ cuda_queueSignal(GPUQueueCuda *queue) {
   WakeAllConditionVariable(&queue->condition);
 #else
   pthread_cond_broadcast(&queue->condition);
+#endif
+}
+
+void
+cuda_queueWait(GPUQueueCuda *queue) {
+#if defined(_WIN32) || defined(WIN32)
+  SleepConditionVariableCS(&queue->condition, &queue->lock, INFINITE);
+#else
+  pthread_cond_wait(&queue->condition, &queue->lock);
 #endif
 }
 

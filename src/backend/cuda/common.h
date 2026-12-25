@@ -57,7 +57,12 @@ enum {
   CUDA_MAX_PARAM_DATA_BYTES          = GPU_SHADER_PTX_MAX_PARAM_BYTES + CUDA_MAX_TENSOR_MAP_BUFFERS * 8u,
   CUDA_UPLOAD_SLOT_COUNT             = 4u,
   CUDA_UPLOAD_SLOT_BYTES             = 4u << 20,
-  CUDA_UPLOAD_ALIGNMENT              = 64u
+  CUDA_UPLOAD_ALIGNMENT              = 64u,
+  CUDA_GRID_BYTES                    = 3u * sizeof(uint32_t),
+  CUDA_INITIAL_COUNTS_CAPACITY       = 8u,
+  CUDA_INITIAL_COUNTS_BYTES          = 4096u,
+  CUDA_COUNTS_GAP                    = 256u, /* bytes between two grids that one copy still takes along */
+  CUDA_INITIAL_HELD_CAPACITY         = 32u
 };
 
 /* whose memory a pool's block is */
@@ -107,7 +112,8 @@ typedef struct GPUBufferCuda {
   GPURetired          retired; /* waits here for the work using it */
   GPUDeviceGroupCuda *group;   /* a handle to the memory of the group's device owner, or NULL: its own */
   uint32_t            owner;
-  uint32_t            contentsSize; /* of the uniform data's copy, 0: none, or the device may have written the data */
+  uint32_t            contentsSize; /* of the data's copy here (uniform data, and counts only the host writes), 0: none,
+                                     * or the device may have written the data */
   uint8_t             contents[];
 } GPUBufferCuda;
 
@@ -160,6 +166,7 @@ typedef struct GPUSemaphoreCuda {
   GPUCUDA            *driver;
   CUexternalSemaphore semaphore;
   GPUCudaTimeline    *timeline;
+  GPURetired          retired; /* waits here for the submits using it */
   uint32_t            timelineDevice;
 } GPUSemaphoreCuda;
 
@@ -239,10 +246,26 @@ typedef struct GPUDispatchCuda {
   uint32_t            block[3];
   uint32_t            paramDataOffset;
   uint32_t            paramDataSize;
-  uint32_t            kernel; /* of the pipeline's */
-  bool                remote; /* it can write other devices' memory */
+  uint32_t            kernel;     /* of the pipeline's. indirect: chosen at the launch, as the grid is read */
+  uint32_t            counts;     /* indirect: which of the command's counts its grid is in, */
+  uint32_t            gridOffset; /* and where in all their bytes */
+  uint32_t            maps;       /* 0: made at the launch. made before: 1 + the first one's index, or CUDA_NO_MAPS */
+  bool                remote;     /* it can write other devices' memory */
+  bool                indirect;
   uint8_t             inlineParams[CUDA_INLINE_PARAM_BYTES];
 } GPUDispatchCuda;
+
+#define CUDA_NO_MAPS UINT32_MAX
+
+/* grids in a buffer, which the host has to know for their launches (impl/indirect.c) */
+typedef struct GPUCudaCounts {
+  GPUBufferCuda *buffer;
+  CUdeviceptr    src;
+  uint32_t       size;
+  uint32_t       offset;        /* of their copy, in the command's */
+  uint32_t       dispatchIndex; /* the dispatches recorded before their copy: none after them writes the buffer */
+  bool           known;         /* the host has them already */
+} GPUCudaCounts;
 
 typedef struct GPUCopyCuda {
   GPUCudaStage *stage; /* host memory it goes through, or NULL */
@@ -264,6 +287,7 @@ typedef struct GPUCudaUploadSlot {
   uint8_t *host;
   CUevent  done; /* recorded after its copies */
   uint32_t next; /* the slots are a ring: after the one in use comes the oldest */
+  bool     held; /* its copies and its event are held back: the event says nothing */
 } GPUCudaUploadSlot;
 
 typedef struct GPUCudaUploads {
@@ -275,6 +299,49 @@ typedef struct GPUCudaUploads {
 } GPUCudaUploads;
 
 typedef struct GPUCommandCuda GPUCommandCuda;
+
+/* what a queue's stream isn't given yet (impl/held.c) */
+typedef enum GPUCudaHeldKind {
+  CUDA_HELD_WAIT    = 0,
+  CUDA_HELD_COMMAND = 1, /* or the rest of it */
+  CUDA_HELD_SIGNAL  = 2,
+  CUDA_HELD_END     = 3, /* a command's completion */
+  CUDA_HELD_BUFFER  = 4, /* a write's copy, from an upload slot */
+  CUDA_HELD_TEXTURE = 5,
+  CUDA_HELD_SLOT    = 6 /* an upload slot's event */
+} GPUCudaHeldKind;
+
+typedef struct GPUCudaHeld {
+  union {
+    GPUCommandCuda *command;
+    struct {
+      GPUSemaphoreCuda *native;
+      uint64_t          value;
+    } semaphore;
+    struct {
+      const void *src;
+      CUdeviceptr dst;
+      size_t      size;
+    } buffer;
+    struct {
+      const void *src; /* its rows and images one after another */
+      CUarray     dst;
+      uint32_t    origin[3]; /* the first in bytes */
+      uint32_t    extent[3];
+    } texture;
+    uint32_t slot;
+  } of;
+  GPUCudaHeldKind kind;
+  bool            last; /* of its submit */
+} GPUCudaHeld;
+
+typedef struct GPUCudaHeldList {
+  GPUCudaHeld *items; /* a ring */
+  uint32_t     first;
+  uint32_t     count;
+  uint32_t     capacity; /* a power of two */
+  CUresult     failure;  /* of the submit whose items are next, or of a write before it */
+} GPUCudaHeldList;
 
 typedef struct GPUQueueCuda {
   GPUQueue        queue;
@@ -288,20 +355,24 @@ typedef struct GPUQueueCuda {
   GPUCommandCuda *commands;
   uint64_t        writeSerial; /* the retire serial of the writes no submit came after yet, 0: none */
   GPUCudaUploads  uploads;
+  GPUCudaHeldList held; /* with anything in it, the stream is given nothing but by it */
 #if defined(_WIN32) || defined(WIN32)
   CRITICAL_SECTION   submitLock; /* recursive. the API's, over several of its calls; the lock is taken inside it */
   CRITICAL_SECTION   lock;
   CONDITION_VARIABLE condition;
   HANDLE             worker;
+  HANDLE             giver;
 #else
   pthread_mutex_t submitLock; /* recursive. the API's, over several of its calls; the lock is taken inside it */
   pthread_mutex_t lock;
   pthread_cond_t  condition;
   pthread_t       worker;
+  pthread_t       giver;
 #endif
   uint32_t pendingCount;
   bool     stopping;
   bool     workerStarted;
+  bool     giverStarted; /* the thread that gives what is held: from the first time on that something is */
 } GPUQueueCuda;
 
 struct GPUCommandCuda {
@@ -313,21 +384,38 @@ struct GPUCommandCuda {
   GPUQueueCuda           *owner;
   GPUDispatchCuda        *dispatches;
   GPUCopyCuda            *copies;
+  GPUCudaCounts          *counts;
   GPUComputePipelineCuda *pipeline;
   uint8_t                *paramData;
+  uint8_t                *countsHost; /* pinned: what the counts are copied to */
+  uint8_t                *maps;       /* GPUCudaTensorMapParams made at the submit, for launches after it */
   CUevent                 completion;
+  CUevent                 counted;    /* after the last copies of counts. NULL: it never had any */
+  CUdeviceptr             countsAddress;
   uint64_t                serial; /* the device's retire serial, at submit */
   uint64_t                boundParamMask[CUDA_PARAM_MASK_WORD_COUNT];
   uint64_t                peerParamMask[CUDA_PARAM_MASK_WORD_COUNT]; /* written, and another device's */
+  uint64_t                argsParamMask[CUDA_PARAM_MASK_WORD_COUNT]; /* written, and grids can be in it */
   uint32_t                dispatchCount;
   uint32_t                dispatchCapacity;
   uint32_t                copyCount;
   uint32_t                copyCapacity;
   uint32_t                paramDataCount;
   uint32_t                paramDataCapacity;
+  uint32_t                countsCount;
+  uint32_t                countsCapacity;
+  uint32_t                countsBytes;
+  uint32_t                countsHostBytes;
+  uint32_t                mapsCapacity;
+  uint32_t                argsWritten;  /* the dispatches recorded up to the last thing that may write grids */
+  uint32_t                nextDispatch; /* the first one the stream isn't given yet, as with the next two */
+  uint32_t                nextCopy;
+  uint32_t                nextCounts;
+  CUresult                heldResult;   /* what failed after the submit, for its thread to tell */
   GPUResult               recordResult; /* or the submit's, for its fence */
   bool                    staged;       /* a copy goes through host memory */
   bool                    pending;
+  bool                    counting;     /* a copy of counts may still be under way */
   uint8_t                 boundParams[CUDA_MAX_PARAM_DATA_BYTES];
 };
 
@@ -435,6 +523,73 @@ cuda_trimUploads(GPUQueueCuda *queue);
 void
 cuda_endWrites(GPUDeviceCuda *native);
 
+/* a dispatch with all but its grid and kernel. NULL: the command's recordResult says why */
+GPUDispatchCuda*
+cuda_newDispatch(GPUComputePassEncoder *encoder);
+/* the pipeline's kernel for a grid. false: none can run it */
+bool
+cuda_chooseKernel(const GPUDeviceCuda          *device,
+                  const GPUComputePipelineCuda *pipeline,
+                  const uint32_t                grid[3],
+                  uint32_t                     *outKernel);
+
+/* dispatches whose grids are in a buffer (impl/indirect.c) */
+void
+cuda_dispatchIndirect(GPUComputePassEncoder *encoder, GPUBuffer *argsBuffer, uint64_t argsOffset);
+/* takes the counts that only the host wrote. true: that was all of the command's. at its submit, under the queue's
+ * lock */
+bool
+cuda_findCounts(GPUCommandCuda *command);
+/* the copies of the others that the command's next dispatch or one after it needs, as early as they can be. under the
+ * queue's lock and in its context, as the next two */
+CUresult
+cuda_launchCounts(GPUQueueCuda *queue, GPUCommandCuda *command);
+/* CUDA_ERROR_NOT_READY: the grid isn't here yet */
+CUresult
+cuda_findGrid(GPUQueueCuda *queue, GPUCommandCuda *command, GPUDispatchCuda *dispatch);
+/* in the queue's context, with the command done */
+void
+cuda_destroyCounts(GPUCommandCuda *command);
+
+/* what is left of a command. CUDA_ERROR_NOT_READY: it goes on from there when it is called again. under the queue's
+ * lock and in its context, as the next two */
+CUresult
+cuda_launchCommand(GPUQueueCuda *queue, GPUCommandCuda *command);
+CUresult
+cuda_waitSemaphores(GPUQueueCuda *queue, const GPUQueueSemaphoreWait *waits, uint32_t count);
+CUresult
+cuda_signalSemaphores(GPUQueueCuda *queue, const GPUQueueSemaphoreSignal *signals, uint32_t count);
+/* the tensor maps of the launches left, from what the uniform data is now */
+void
+cuda_holdMaps(GPUCommandCuda *command);
+/* the command's place among all that the device's queues were given. under the queue lock, so that a queue's serials
+ * follow its stream's order */
+void
+cuda_submitted(GPUQueueCuda *queue, GPUCommandCuda *command);
+/* its end was given: the queue's thread waits for it */
+void
+cuda_queuePending(GPUQueueCuda *queue, GPUCommandCuda *command);
+
+/* while a queue holds something back, all that it is given goes behind that. under its lock, but for the last one */
+/* room for count more. false: there is no memory */
+bool
+cuda_reserveHeld(GPUQueueCuda *queue, uint32_t count);
+/* the next one, in room that is there */
+GPUCudaHeld*
+cuda_hold(GPUQueueCuda *queue, GPUCudaHeldKind kind);
+/* a submit from its waits on, or if it has waited from the command first on. on an error nothing of it is held */
+CUresult
+cuda_holdSubmit(GPUQueueCuda *queue, const GPUQueueSubmitExInfo *info, bool waited, uint32_t first);
+/* waits, without the lock meanwhile, until nothing is held */
+void
+cuda_drainQueue(GPUQueueCuda *queue);
+/* what a held write failed with, if no held submit has told it: once, to the first who finds nothing held */
+CUresult
+cuda_heldFailure(GPUQueueCuda *queue);
+/* of a queue that stops */
+void
+cuda_destroyHeld(GPUQueueCuda *queue);
+
 /* the array of a texture's level. in the device's context */
 CUresult
 cuda_textureLevel(const GPUTextureCuda *native, uint32_t mipLevel, CUarray *outArray);
@@ -447,6 +602,9 @@ void
 cuda_queueUnlock(GPUQueueCuda *queue);
 void
 cuda_queueSignal(GPUQueueCuda *queue);
+/* for the next signal, without the lock meanwhile */
+void
+cuda_queueWait(GPUQueueCuda *queue);
 void
 cuda_recycleCommand(GPUCommandBuffer *cmdb);
 GPUCommandCuda*

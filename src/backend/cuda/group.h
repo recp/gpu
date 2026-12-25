@@ -265,9 +265,24 @@ cuda_releaseTimeline(GPUCudaTimeline *timeline, GPUDeviceCuda *device, uint32_t 
 /* a value a submit signals or one already reached */
 bool
 cuda_timelineSubmitted(GPUCudaTimeline *timeline, uint64_t value);
+/* CUDA_ERROR_NOT_READY: its signal was submitted, but its queue holds it back */
 CUresult
 cuda_waitTimeline(GPUCudaTimeline *timeline, CUstream stream, uint64_t value);
 CUresult
 cuda_signalTimeline(GPUCudaTimeline *timeline, uint32_t device, CUstream stream, uint64_t value);
+/* a signal in two parts: at the submit that is held back, and when the stream gets it. if that fails the value counts
+ * as reached, or who waits for it would for good */
+CUresult
+cuda_promiseTimeline(GPUCudaTimeline *timeline, uint32_t device, uint64_t value);
+CUresult
+cuda_keepPromise(GPUCudaTimeline *timeline, CUstream stream, uint64_t value);
+/* false: a wait for the value has to wait for a promise first */
+bool
+cuda_timelineGiven(GPUCudaTimeline *timeline, uint64_t value);
+/* how many promises were kept until now, of all timelines, and a wait for one more */
+uint64_t
+cuda_promiseTurn(void);
+void
+cuda_awaitPromise(uint64_t turn);
 
 #endif /* gpu_cuda_group_h */

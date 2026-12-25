@@ -10,6 +10,8 @@ target_sources(gpu PRIVATE
   impl/driver.c
   impl/format.c
   impl/group.c
+  impl/held.c
+  impl/indirect.c
   impl/instance.c
   impl/library.c
   impl/module.c

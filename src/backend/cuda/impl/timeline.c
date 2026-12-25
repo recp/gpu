@@ -31,6 +31,7 @@ typedef struct GPUCudaTimelinePoint {
   uint64_t value;
   uint32_t device; /* whose context the event is of */
   uint32_t next;
+  bool     promised; /* its event isn't recorded yet and says nothing */
 } GPUCudaTimelinePoint;
 
 struct GPUCudaTimeline {
@@ -46,6 +47,24 @@ struct GPUCudaTimeline {
   uint32_t              deviceCount;
   uint32_t              refCount;
   uint32_t              freePoints[]; /* each device's */
+};
+
+/* one for all timelines: the one waited for may be gone when who waits wakes up */
+static struct {
+  GPUCudaLock lock;
+#if defined(_WIN32) || defined(WIN32)
+  CONDITION_VARIABLE kept;
+#else
+  pthread_cond_t kept;
+#endif
+  uint64_t turn;
+} cudaPromises = {
+  .lock = CUDA_LOCK_INIT,
+#if defined(_WIN32) || defined(WIN32)
+  .kept = CONDITION_VARIABLE_INIT
+#else
+  .kept = PTHREAD_COND_INITIALIZER
+#endif
 };
 
 GPUCudaTimeline*
@@ -85,7 +104,7 @@ cuda__retirePoints(GPUCudaTimeline *timeline) {
   while ((index = timeline->head) != CUDA_TIMELINE_NONE) {
     point = &timeline->points[index];
 
-    if (point->event && timeline->driver->eventQuery(point->event) != CUDA_SUCCESS)
+    if (point->promised || (point->event && timeline->driver->eventQuery(point->event) != CUDA_SUCCESS))
       return;
 
     timeline->reached = point->value;
@@ -146,6 +165,24 @@ cuda_timelineSubmitted(GPUCudaTimeline *timeline, uint64_t value) {
   return submitted;
 }
 
+bool
+cuda_timelineGiven(GPUCudaTimeline *timeline, uint64_t value) {
+  uint32_t index;
+  bool     given;
+
+  cuda_lock(&timeline->lock);
+  index = value > timeline->reached ? timeline->head : CUDA_TIMELINE_NONE;
+
+  while (index != CUDA_TIMELINE_NONE && timeline->points[index].value < value) {
+    index = timeline->points[index].next;
+  }
+
+  given = index == CUDA_TIMELINE_NONE || !timeline->points[index].promised;
+  cuda_unlock(&timeline->lock);
+
+  return given;
+}
+
 CUresult
 cuda_waitTimeline(GPUCudaTimeline *timeline, CUstream stream, uint64_t value) {
   GPUCudaTimelinePoint *point;
@@ -163,8 +200,11 @@ cuda_waitTimeline(GPUCudaTimeline *timeline, CUstream stream, uint64_t value) {
       point = &timeline->points[index];
 
       if (point->value >= value) {
-        if (point->event)
+        if (point->promised) {
+          result = CUDA_ERROR_NOT_READY;
+        } else if (point->event) {
           result = timeline->driver->streamWaitEvent(stream, point->event, 0u);
+        }
         break;
       }
     }
@@ -214,8 +254,9 @@ cuda__takePoint(GPUCudaTimeline *timeline, uint32_t device) {
   return index;
 }
 
-CUresult
-cuda_signalTimeline(GPUCudaTimeline *timeline, uint32_t device, CUstream stream, uint64_t value) {
+/* stream NULL: a promise */
+static CUresult
+cuda__addPoint(GPUCudaTimeline *timeline, uint32_t device, CUstream stream, uint64_t value) {
   GPUCudaTimelinePoint *point;
   CUresult              result;
   uint32_t              index;
@@ -233,9 +274,10 @@ cuda_signalTimeline(GPUCudaTimeline *timeline, uint32_t device, CUstream stream,
   }
 
   point  = &timeline->points[index];
-  result = timeline->driver->eventRecord(point->event, stream);
+  result = stream ? timeline->driver->eventRecord(point->event, stream) : CUDA_SUCCESS;
 
   if (result == CUDA_SUCCESS) {
+    point->promised     = !stream;
     point->value        = value;
     point->next         = CUDA_TIMELINE_NONE;
     timeline->submitted = value;
@@ -255,4 +297,73 @@ cuda_signalTimeline(GPUCudaTimeline *timeline, uint32_t device, CUstream stream,
   cuda_unlock(&timeline->lock);
 
   return result;
+}
+
+CUresult
+cuda_signalTimeline(GPUCudaTimeline *timeline, uint32_t device, CUstream stream, uint64_t value) {
+  return cuda__addPoint(timeline, device, stream, value);
+}
+
+CUresult
+cuda_promiseTimeline(GPUCudaTimeline *timeline, uint32_t device, uint64_t value) {
+  return cuda__addPoint(timeline, device, NULL, value);
+}
+
+CUresult
+cuda_keepPromise(GPUCudaTimeline *timeline, CUstream stream, uint64_t value) {
+  GPUCudaTimelinePoint *point;
+  CUresult              result;
+  uint32_t              index;
+
+  cuda_lock(&timeline->lock);
+  result = CUDA_ERROR_INVALID_VALUE;
+
+  for (index = timeline->head; index != CUDA_TIMELINE_NONE; index = point->next) {
+    point = &timeline->points[index];
+
+    if (point->promised && point->value == value) {
+      result          = timeline->driver->eventRecord(point->event, stream);
+      point->promised = false;
+      break;
+    }
+  }
+
+  cuda_unlock(&timeline->lock);
+
+  cuda_lock(&cudaPromises.lock);
+  cudaPromises.turn++;
+#if defined(_WIN32) || defined(WIN32)
+  WakeAllConditionVariable(&cudaPromises.kept);
+#else
+  pthread_cond_broadcast(&cudaPromises.kept);
+#endif
+  cuda_unlock(&cudaPromises.lock);
+
+  return result;
+}
+
+uint64_t
+cuda_promiseTurn(void) {
+  uint64_t turn;
+
+  cuda_lock(&cudaPromises.lock);
+  turn = cudaPromises.turn;
+  cuda_unlock(&cudaPromises.lock);
+
+  return turn;
+}
+
+void
+cuda_awaitPromise(uint64_t turn) {
+  cuda_lock(&cudaPromises.lock);
+
+  while (cudaPromises.turn == turn) {
+#if defined(_WIN32) || defined(WIN32)
+    SleepConditionVariableSRW(&cudaPromises.kept, &cudaPromises.lock, INFINITE, 0u);
+#else
+    pthread_cond_wait(&cudaPromises.kept, &cudaPromises.lock);
+#endif
+  }
+
+  cuda_unlock(&cudaPromises.lock);
 }

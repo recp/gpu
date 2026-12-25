@@ -23,22 +23,20 @@ enum {
 /* how far a queue's part of a group's submit is given */
 typedef struct GPUCudaPart {
   uint32_t command;
-  uint32_t dispatch; /* of the command, as the copies are */
-  uint32_t copy;
   bool     shared; /* the submit has another queue of the device, and their shaders can wait for each other */
 } GPUCudaPart;
 
 /* a submit at a time takes the locks of more than one queue */
 static GPUCudaLock cudaQueues = CUDA_LOCK_INIT;
 
-/* the copies recorded before the dispatch, from copyIndex on */
+/* the copies recorded before the command's next dispatch */
 static CUresult
-cuda__launchCopies(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t dispatchIndex, uint32_t *copyIndex) {
+cuda__launchCopies(GPUQueueCuda *queue, GPUCommandCuda *command) {
   GPUCudaLane        lane;
   const GPUCopyCuda *copy;
   CUresult           result;
 
-  if (*copyIndex == command->copyCount)
+  if (command->nextCopy == command->copyCount)
     return CUDA_SUCCESS;
 
   lane.context = queue->context;
@@ -46,9 +44,9 @@ cuda__launchCopies(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t dispat
   lane.order   = queue->order;
   result       = CUDA_SUCCESS;
 
-  while (result == CUDA_SUCCESS && *copyIndex < command->copyCount
-         && command->copies[*copyIndex].dispatchIndex <= dispatchIndex) {
-    copy   = &command->copies[(*copyIndex)++];
+  while (result == CUDA_SUCCESS && command->nextCopy < command->copyCount
+         && command->copies[command->nextCopy].dispatchIndex <= command->nextDispatch) {
+    copy   = &command->copies[command->nextCopy++];
     result = copy->array ? cuda_copyRegion(queue->driver, queue->stream, copy)
                          : cuda_copy(queue->driver, &lane, copy->stage, copy->dst, copy->src, copy->size);
   }
@@ -104,6 +102,30 @@ cuda_launch(GPUCUDA        *driver,
   return driver->launchKernelEx(config, function, parameters, NULL);
 }
 
+/* the dispatch's parameters. NULL: they aren't its pipeline's */
+static uint8_t*
+cuda__dispatchParams(GPUCommandCuda *command, GPUDispatchCuda *dispatch) {
+  const GPUComputePipelineCuda *pipeline;
+
+  pipeline = dispatch->pipeline->_state;
+
+  if (!pipeline || pipeline->paramCount > GPU_SHADER_PTX_MAX_PARAM_COUNT
+      || dispatch->paramDataSize != pipeline->paramDataSize) {
+    return NULL;
+  }
+
+  if (dispatch->paramDataSize <= sizeof(dispatch->inlineParams))
+    return dispatch->inlineParams;
+
+  if (!command->paramData
+      || dispatch->paramDataOffset > command->paramDataCount
+      || dispatch->paramDataSize > command->paramDataCount - dispatch->paramDataOffset) {
+    return NULL;
+  }
+
+  return command->paramData + dispatch->paramDataOffset;
+}
+
 /* alone: what else runs on the device doesn't wait for its stores */
 static CUresult
 cuda__launchDispatch(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t index, bool alone) {
@@ -114,26 +136,24 @@ cuda__launchDispatch(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t inde
   const GPUCudaKernel    *kernel;
   GPUDispatchCuda        *dispatch;
   uint8_t                *paramData;
+  CUresult                result;
   uint32_t                i;
 
   dispatch = &command->dispatches[index];
   pipeline = dispatch->pipeline->_state;
 
-  if (!pipeline || pipeline->paramCount > GPU_SHADER_PTX_MAX_PARAM_COUNT
-      || dispatch->paramDataSize != pipeline->paramDataSize) {
+  if (!(paramData = cuda__dispatchParams(command, dispatch)))
     return CUDA_ERROR_INVALID_VALUE;
-  }
 
-  if (dispatch->paramDataSize <= sizeof(dispatch->inlineParams)) {
-    paramData = dispatch->inlineParams;
-  } else {
-    if (!command->paramData
-        || dispatch->paramDataOffset > command->paramDataCount
-        || dispatch->paramDataSize > command->paramDataCount - dispatch->paramDataOffset) {
+  if (dispatch->indirect) {
+    if ((result = cuda_findGrid(queue, command, dispatch)) != CUDA_SUCCESS)
+      return result;
+
+    if (dispatch->grid[0] == 0u || dispatch->grid[1] == 0u || dispatch->grid[2] == 0u)
+      return CUDA_SUCCESS;
+
+    if (!cuda_chooseKernel(cuda_device(queue->queue._device), pipeline, dispatch->grid, &dispatch->kernel))
       return CUDA_ERROR_INVALID_VALUE;
-    }
-
-    paramData = command->paramData + dispatch->paramDataOffset;
   }
 
   for (i = 0u; i < pipeline->paramCount; i++) {
@@ -141,7 +161,17 @@ cuda__launchDispatch(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t inde
   }
 
   if (pipeline->tensorMaps && pipeline->tensorMaps->counts[dispatch->kernel] > 0u) {
-    cuda_makeTensorMaps(pipeline, dispatch->kernel, paramData, &maps);
+    if (dispatch->maps == 0u) {
+      cuda_makeTensorMaps(pipeline, dispatch->kernel, paramData, &maps);
+    } else if (dispatch->maps == CUDA_NO_MAPS) {
+      memset(&maps, 0, sizeof(maps));
+    } else {
+      memcpy(&maps,
+             command->maps
+               + (dispatch->maps - 1u + (dispatch->indirect ? dispatch->kernel : 0u)) * sizeof(maps),
+             sizeof(maps));
+    }
+
     parameters[i] = &maps;
   }
 
@@ -163,26 +193,99 @@ cuda__launchDispatch(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t inde
                      dispatch->remote && alone);
 }
 
-static CUresult
-cuda__launchCommand(GPUQueueCuda *queue, GPUCommandCuda *command) {
+CUresult
+cuda_launchCommand(GPUQueueCuda *queue, GPUCommandCuda *command) {
   CUresult result;
-  uint32_t copyIndex;
-  uint32_t i;
 
-  copyIndex = 0u;
-
-  for (i = 0u; i < command->dispatchCount; i++) {
-    if ((result = cuda__launchCopies(queue, command, i, &copyIndex)) != CUDA_SUCCESS
-        || (result = cuda__launchDispatch(queue, command, i, true)) != CUDA_SUCCESS) {
+  for (; command->nextDispatch < command->dispatchCount; command->nextDispatch++) {
+    if ((result = cuda__launchCopies(queue, command)) != CUDA_SUCCESS
+        || (result = cuda_launchCounts(queue, command)) != CUDA_SUCCESS
+        || (result = cuda__launchDispatch(queue, command, command->nextDispatch, true)) != CUDA_SUCCESS) {
       return result;
     }
   }
 
-  return cuda__launchCopies(queue, command, i, &copyIndex);
+  return cuda__launchCopies(queue, command);
 }
 
-static void
-cuda__queuePending(GPUQueueCuda *queue, GPUCommandCuda *command) {
+/* how many maps a launch of the dispatch can need. a grid that isn't known can take either kernel */
+static uint32_t
+cuda__mapCount(const GPUDispatchCuda *dispatch) {
+  const GPUComputePipelineCuda *pipeline;
+  const GPUCudaTensorMaps      *maps;
+
+  pipeline = dispatch->pipeline->_state;
+  maps     = pipeline ? pipeline->tensorMaps : NULL;
+
+  if (!maps)
+    return 0u;
+
+  if (dispatch->indirect)
+    return maps->counts[CUDA_KERNEL_PLAIN] + maps->counts[CUDA_KERNEL_CLUSTERS] > 0u ? CUDA_KERNEL_COUNT : 0u;
+
+  return maps->counts[dispatch->kernel] > 0u ? 1u : 0u;
+}
+
+void
+cuda_holdMaps(GPUCommandCuda *command) {
+  GPUCudaTensorMapParam         param;
+  const GPUComputePipelineCuda *pipeline;
+  GPUDispatchCuda              *dispatch;
+  const uint8_t                *paramData;
+  uint8_t                      *maps;
+  uint32_t                      count;
+  uint32_t                      kernel;
+  uint32_t                      made;
+  uint32_t                      i;
+  uint32_t                      j;
+
+  count = 0u;
+
+  for (i = command->nextDispatch; i < command->dispatchCount; i++) {
+    count += cuda__mapCount(&command->dispatches[i]);
+  }
+
+  if (count == 0u)
+    return;
+
+  if (count > command->mapsCapacity && (maps = realloc(command->maps, count * sizeof(param)))) {
+    deviceRecordHotPathAlloc(command->owner->queue._device, (count - command->mapsCapacity) * sizeof(param));
+    command->maps         = maps;
+    command->mapsCapacity = count;
+  }
+
+  made = 0u;
+
+  for (i = command->nextDispatch; i < command->dispatchCount; i++) {
+    dispatch = &command->dispatches[i];
+
+    if ((count = cuda__mapCount(dispatch)) == 0u)
+      continue;
+
+    pipeline       = dispatch->pipeline->_state;
+    paramData      = cuda__dispatchParams(command, dispatch);
+    dispatch->maps = CUDA_NO_MAPS;
+
+    /* without them the kernels copy by themselves */
+    if (!paramData || count > command->mapsCapacity - made)
+      continue;
+
+    dispatch->maps = made + 1u;
+
+    for (j = 0u; j < count; j++) {
+      kernel = dispatch->indirect ? j : dispatch->kernel;
+      memset(&param, 0, sizeof(param));
+
+      if (pipeline->tensorMaps->counts[kernel] > 0u)
+        cuda_makeTensorMaps(pipeline, kernel, paramData, &param);
+
+      memcpy(command->maps + made++ * sizeof(param), &param, sizeof(param));
+    }
+  }
+}
+
+void
+cuda_queuePending(GPUQueueCuda *queue, GPUCommandCuda *command) {
   command->next    = NULL;
   command->pending = true;
 
@@ -196,10 +299,9 @@ cuda__queuePending(GPUQueueCuda *queue, GPUCommandCuda *command) {
   queue->pendingCount++;
 }
 
-/* under the queue lock, so the queue's serials follow its stream order. the
- * command's comes after the writes', and its end after theirs */
-static void
-cuda__submitted(GPUQueueCuda *queue, GPUCommandCuda *command) {
+/* the command's serial comes after the writes', and its end after theirs */
+void
+cuda_submitted(GPUQueueCuda *queue, GPUCommandCuda *command) {
   queue->writeSerial = 0u;
   command->serial    = 0u;
   gpuRetireSubmitted(&cuda_device(queue->queue._device)->retire,
@@ -260,10 +362,44 @@ cuda__checkSemaphores(GPUQueueCuda                  *queue,
   return GPU_OK;
 }
 
-static CUresult
-cuda__waitSemaphores(GPUQueueCuda                *queue,
-                     const GPUQueueSemaphoreWait *waits,
-                     uint32_t                     count) {
+/* false: a signal that one of them waits for is held back */
+static bool
+cuda__waitsGiven(const GPUQueueSemaphoreWait *waits, uint32_t count) {
+  const GPUSemaphoreCuda *semaphore;
+  uint32_t                i;
+
+  for (i = 0u; i < count; i++) {
+    semaphore = waits[i].semaphore->_priv;
+
+    if (semaphore->timeline && !cuda_timelineGiven(semaphore->timeline, waits[i].value))
+      return false;
+  }
+
+  return true;
+}
+
+/* the queue's lock, with nothing held back and the waits' signals given. the thread sleeps until it is so */
+static void
+cuda__lockGiven(GPUQueueCuda *queue, const GPUQueueSemaphoreWait *waits, uint32_t count) {
+  uint64_t turn;
+
+  for (;;) {
+    cuda_queueLock(queue);
+    cuda_drainQueue(queue);
+    turn = cuda_promiseTurn();
+
+    if (cuda__waitsGiven(waits, count))
+      return;
+
+    cuda_queueUnlock(queue);
+    cuda_awaitPromise(turn);
+  }
+}
+
+CUresult
+cuda_waitSemaphores(GPUQueueCuda                *queue,
+                    const GPUQueueSemaphoreWait *waits,
+                    uint32_t                     count) {
   CUDAExternalSemaphoreWaitParams params[CUDA_SEMAPHORE_BATCH_COUNT];
   CUexternalSemaphore             native[CUDA_SEMAPHORE_BATCH_COUNT];
   GPUSemaphoreCuda               *semaphore;
@@ -300,10 +436,10 @@ cuda__waitSemaphores(GPUQueueCuda                *queue,
                          : CUDA_SUCCESS;
 }
 
-static CUresult
-cuda__signalSemaphores(GPUQueueCuda                  *queue,
-                       const GPUQueueSemaphoreSignal *signals,
-                       uint32_t                       count) {
+CUresult
+cuda_signalSemaphores(GPUQueueCuda                  *queue,
+                      const GPUQueueSemaphoreSignal *signals,
+                      uint32_t                       count) {
   CUDAExternalSemaphoreSignalParams params[CUDA_SEMAPHORE_BATCH_COUNT];
   CUexternalSemaphore               native[CUDA_SEMAPHORE_BATCH_COUNT];
   GPUSemaphoreCuda                 *semaphore;
@@ -356,15 +492,15 @@ CUresult
 cuda_queueStart(GPUQueueCuda *queue, const GPUCollectiveRankSubmitEXT *submit, CUevent started) {
   CUresult result;
 
-  result = CUDA_SUCCESS;
-  cuda_queueLock(queue);
+  cuda__lockGiven(queue, submit ? submit->pWaits : NULL, submit ? submit->waitCount : 0u);
 
-  if ((started || queue->uploads.open || (submit && submit->waitCount > 0u))
+  if ((result = cuda_heldFailure(queue)) == CUDA_SUCCESS
+      && (started || queue->uploads.open || (submit && submit->waitCount > 0u))
       && (result = queue->driver->ctxPushCurrent(queue->context)) == CUDA_SUCCESS) {
     (void)cuda_closeUploads(queue);
 
     if (submit && submit->waitCount > 0u)
-      result = cuda__waitSemaphores(queue, submit->pWaits, submit->waitCount);
+      result = cuda_waitSemaphores(queue, submit->pWaits, submit->waitCount);
 
     if (result == CUDA_SUCCESS && started)
       result = queue->driver->eventRecord(started, queue->stream);
@@ -387,7 +523,7 @@ cuda_queueFinish(GPUQueueCuda                     *queue,
   CUresult result;
   uint32_t i;
 
-  cuda_queueLock(queue);
+  cuda__lockGiven(queue, NULL, 0u);
 
   if ((result = queue->driver->ctxPushCurrent(queue->context)) == CUDA_SUCCESS) {
     for (i = 0u; i < waitCount && result == CUDA_SUCCESS; i++) {
@@ -395,7 +531,7 @@ cuda_queueFinish(GPUQueueCuda                     *queue,
     }
 
     if (result == CUDA_SUCCESS && submit && submit->signalCount > 0u)
-      result = cuda__signalSemaphores(queue, submit->pSignals, submit->signalCount);
+      result = cuda_signalSemaphores(queue, submit->pSignals, submit->signalCount);
 
     if (result == CUDA_SUCCESS)
       result = queue->driver->eventRecord(command->completion, queue->stream);
@@ -404,8 +540,8 @@ cuda_queueFinish(GPUQueueCuda                     *queue,
   }
 
   if (result == CUDA_SUCCESS) {
-    cuda__submitted(queue, command);
-    cuda__queuePending(queue, command);
+    cuda_submitted(queue, command);
+    cuda_queuePending(queue, command);
     cuda_queueSignal(queue);
   }
 
@@ -480,6 +616,14 @@ cuda_newCommandBuffer(GPUQueue         *__restrict queue,
   command->copyCount                 = 0u;
   command->staged                    = false;
   command->paramDataCount            = 0u;
+  command->countsCount               = 0u;
+  command->countsBytes               = 0u;
+  command->counting                  = false;
+  command->argsWritten               = 0u;
+  command->nextDispatch              = 0u;
+  command->nextCopy                  = 0u;
+  command->nextCounts                = 0u;
+  command->heldResult                = CUDA_SUCCESS;
   command->recordResult              = GPU_OK;
   command->pending                   = false;
   command->next                      = NULL;
@@ -511,17 +655,83 @@ cuda_discardCommandBuffer(GPUCommandBuffer *__restrict cmdb) {
   return GPU_OK;
 }
 
+/* all of it goes to the stream now, but for what a dispatch whose counts aren't here, or a signal, still holds back */
+static GPUResult
+cuda__submit(GPUQueueCuda *queue, const GPUQueueSubmitExInfo *info, const char *operation) {
+  CUresult result;
+  uint32_t i;
+  bool     waited;
+  bool     held;
+
+  cuda_queueLock(queue);
+
+  if (cuda_push(queue->driver, queue->context) != GPU_OK) {
+    cuda_queueUnlock(queue);
+    cuda__finishCommands(info->commandBufferCount, info->ppCommandBuffers, GPU_ERROR_BACKEND_FAILURE);
+    return GPU_ERROR_BACKEND_FAILURE;
+  }
+
+  (void)cuda_closeUploads(queue);
+
+  for (i = 0u; i < info->commandBufferCount; i++) {
+    (void)cuda_findCounts(cuda_command(info->ppCommandBuffers[i]));
+  }
+
+  waited = false;
+  i      = 0u;
+
+  if ((result = cuda_heldFailure(queue)) == CUDA_SUCCESS) {
+    waited = queue->held.count == 0u && cuda__waitsGiven(info->pWaits, info->waitCount);
+    result = waited ? cuda_waitSemaphores(queue, info->pWaits, info->waitCount) : CUDA_ERROR_NOT_READY;
+  }
+
+  while (i < info->commandBufferCount && result == CUDA_SUCCESS
+         && (result = cuda_launchCommand(queue, cuda_command(info->ppCommandBuffers[i]))) == CUDA_SUCCESS) {
+    i++;
+  }
+
+  if ((held = result == CUDA_ERROR_NOT_READY)) {
+    result = cuda_holdSubmit(queue, info, waited, i);
+  } else if (result == CUDA_SUCCESS) {
+    result = cuda_signalSemaphores(queue, info->pSignals, info->signalCount);
+  }
+
+  for (i = 0u; i < info->commandBufferCount && result == CUDA_SUCCESS && !held; i++) {
+    result = queue->driver->eventRecord(cuda_command(info->ppCommandBuffers[i])->completion, queue->stream);
+  }
+
+  if (result != CUDA_SUCCESS) {
+    (void)queue->driver->streamSynchronize(queue->stream);
+    cuda_pop(queue->driver);
+    cuda_queueUnlock(queue);
+    cuda_report(queue->queue._device, result, operation);
+    cuda__finishCommands(info->commandBufferCount, info->ppCommandBuffers, GPU_ERROR_BACKEND_FAILURE);
+    return GPU_ERROR_BACKEND_FAILURE;
+  }
+
+  cuda_pop(queue->driver);
+
+  for (i = 0u; i < info->commandBufferCount && !held; i++) {
+    cuda_submitted(queue, cuda_command(info->ppCommandBuffers[i]));
+    cuda_queuePending(queue, cuda_command(info->ppCommandBuffers[i]));
+  }
+
+  cuda_queueSignal(queue);
+  cuda_queueUnlock(queue);
+
+  return GPU_OK;
+}
+
 static GPUResult
 cuda_commitCommandBuffer(GPUCommandBuffer *__restrict cmdb) {
-  GPUCommandCuda *command;
-  GPUQueueCuda   *queue;
-  CUresult        result;
-  GPUResult       recordResult;
+  GPUQueueSubmitExInfo  info = {0};
+  GPUCommandBuffer     *commands[1];
+  GPUCommandCuda       *command;
+  GPUResult             recordResult;
 
   command = cuda_command(cmdb);
-  queue   = command ? command->owner : NULL;
 
-  if (!command || !queue) {
+  if (!command || !command->owner) {
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
@@ -531,38 +741,11 @@ cuda_commitCommandBuffer(GPUCommandBuffer *__restrict cmdb) {
     return recordResult;
   }
 
-  cuda_queueLock(queue);
+  commands[0]             = cmdb;
+  info.ppCommandBuffers   = commands;
+  info.commandBufferCount = 1u;
 
-  if (cuda_push(queue->driver, queue->context) != GPU_OK) {
-    cuda_queueUnlock(queue);
-    finishCommandBuffer(cmdb, cuda_recycleCommand, GPU_ERROR_BACKEND_FAILURE);
-    return GPU_ERROR_BACKEND_FAILURE;
-  }
-
-  (void)cuda_closeUploads(queue);
-  result = cuda__launchCommand(queue, command);
-
-  if (result == CUDA_SUCCESS) {
-    result = queue->driver->eventRecord(command->completion, queue->stream);
-  }
-
-  if (result != CUDA_SUCCESS) {
-    (void)queue->driver->streamSynchronize(queue->stream);
-    cuda_pop(queue->driver);
-    cuda_queueUnlock(queue);
-    cuda_report(queue->queue._device, result, "command submission");
-    finishCommandBuffer(cmdb, cuda_recycleCommand, GPU_ERROR_BACKEND_FAILURE);
-    return GPU_ERROR_BACKEND_FAILURE;
-  }
-
-  cuda_pop(queue->driver);
-
-  cuda__submitted(queue, command);
-  cuda__queuePending(queue, command);
-  cuda_queueSignal(queue);
-  cuda_queueUnlock(queue);
-
-  return GPU_OK;
+  return cuda__submit(command->owner, &info, "command submission");
 }
 
 void
@@ -626,17 +809,17 @@ cuda_createSemaphore(GPUDevice                    *device,
 }
 
 static void
-cuda_destroySemaphore(GPUSemaphore *semaphore) {
+cuda__freeSemaphore(void *context, void *owner) {
   GPUSemaphoreCuda *native;
   GPUDeviceCuda    *device;
 
-  native = semaphore ? semaphore->_priv : NULL;
-  device = semaphore ? cuda_device(semaphore->_device) : NULL;
+  device = context;
+  native = owner;
 
-  if (native && native->timeline)
+  if (native->timeline)
     cuda_releaseTimeline(native->timeline, device, native->timelineDevice);
 
-  if (native && native->semaphore && native->driver && device
+  if (native->semaphore && native->driver
       && cuda_push(native->driver, device->context) == GPU_OK) {
     if (native->driver->destroyExternalSemaphore) {
       (void)native->driver->destroyExternalSemaphore(native->semaphore);
@@ -646,10 +829,23 @@ cuda_destroySemaphore(GPUSemaphore *semaphore) {
   }
 
   free(native);
+}
 
-  if (semaphore) {
-    semaphore->_priv = NULL;
-  }
+static void
+cuda_destroySemaphore(GPUSemaphore *semaphore) {
+  GPUSemaphoreCuda *native;
+  GPUDeviceCuda    *device;
+
+  native = semaphore ? semaphore->_priv : NULL;
+  device = semaphore ? cuda_device(semaphore->_device) : NULL;
+
+  if (!native || !device)
+    return;
+
+  /* a submit with it may be held back */
+  cuda_endWrites(device);
+  gpuRetire(&device->retire, device->queueList, device->queueCount, &native->retired, native, cuda__freeSemaphore);
+  semaphore->_priv = NULL;
 }
 
 /* everything that can be refused before a device is given any of it */
@@ -674,11 +870,8 @@ cuda__checkSubmit(GPUQueueCuda *queue, const GPUQueueSubmitExInfo *info) {
 static GPUResult
 cuda_submitEx(GPUQueue                   *queueHandle,
               const GPUQueueSubmitExInfo *info) {
-  GPUCommandCuda *command;
-  GPUQueueCuda   *queue;
-  CUresult        result;
-  GPUResult       ready;
-  uint32_t        i;
+  GPUQueueCuda *queue;
+  GPUResult     ready;
 
   if (!(queue = cuda_queue(queueHandle)) || !info)
     return GPU_ERROR_BACKEND_FAILURE;
@@ -688,49 +881,7 @@ cuda_submitEx(GPUQueue                   *queueHandle,
     return ready;
   }
 
-  cuda_queueLock(queue);
-
-  if (cuda_push(queue->driver, queue->context) != GPU_OK) {
-    cuda_queueUnlock(queue);
-    cuda__finishCommands(info->commandBufferCount, info->ppCommandBuffers, GPU_ERROR_BACKEND_FAILURE);
-    return GPU_ERROR_BACKEND_FAILURE;
-  }
-
-  (void)cuda_closeUploads(queue);
-  result = cuda__waitSemaphores(queue, info->pWaits, info->waitCount);
-
-  for (i = 0u; i < info->commandBufferCount && result == CUDA_SUCCESS; i++) {
-    result = cuda__launchCommand(queue, cuda_command(info->ppCommandBuffers[i]));
-  }
-
-  if (result == CUDA_SUCCESS)
-    result = cuda__signalSemaphores(queue, info->pSignals, info->signalCount);
-
-  for (i = 0u; i < info->commandBufferCount && result == CUDA_SUCCESS; i++) {
-    result = queue->driver->eventRecord(cuda_command(info->ppCommandBuffers[i])->completion, queue->stream);
-  }
-
-  if (result != CUDA_SUCCESS) {
-    (void)queue->driver->streamSynchronize(queue->stream);
-    cuda_pop(queue->driver);
-    cuda_queueUnlock(queue);
-    cuda_report(queueHandle->_device, result, "advanced queue submission");
-    cuda__finishCommands(info->commandBufferCount, info->ppCommandBuffers, GPU_ERROR_BACKEND_FAILURE);
-    return GPU_ERROR_BACKEND_FAILURE;
-  }
-
-  cuda_pop(queue->driver);
-
-  for (i = 0u; i < info->commandBufferCount; i++) {
-    command = cuda_command(info->ppCommandBuffers[i]);
-    cuda__submitted(queue, command);
-    cuda__queuePending(queue, command);
-  }
-
-  cuda_queueSignal(queue);
-  cuda_queueUnlock(queue);
-
-  return GPU_OK;
+  return cuda__submit(queue, info, "advanced queue submission");
 }
 
 /* the part's next command with something left to give, or NULL */
@@ -741,12 +892,10 @@ cuda__nextCommand(const GPUQueueSubmitExInfo *info, GPUCudaPart *part) {
   while (part->command < info->commandBufferCount) {
     command = cuda_command(info->ppCommandBuffers[part->command]);
 
-    if (part->dispatch < command->dispatchCount || part->copy < command->copyCount)
+    if (command->nextDispatch < command->dispatchCount || command->nextCopy < command->copyCount)
       return command;
 
     part->command++;
-    part->dispatch = 0u;
-    part->copy     = 0u;
   }
 
   return NULL;
@@ -764,9 +913,9 @@ cuda__launchNext(GPUQueueCuda *queue, const GPUQueueSubmitExInfo *info, GPUCudaP
     return true;
 
   do {
-    if ((*result = cuda__launchCopies(queue, command, part->dispatch, &part->copy)) == CUDA_SUCCESS
-        && part->dispatch < command->dispatchCount) {
-      *result = cuda__launchDispatch(queue, command, part->dispatch++, !part->shared);
+    if ((*result = cuda__launchCopies(queue, command)) == CUDA_SUCCESS
+        && command->nextDispatch < command->dispatchCount) {
+      *result = cuda__launchDispatch(queue, command, command->nextDispatch++, !part->shared);
       break;
     }
   } while (*result == CUDA_SUCCESS && (command = cuda__nextCommand(info, part)));
@@ -825,7 +974,7 @@ cuda__endPart(GPUQueueCuda *queue, const GPUQueueSubmitExInfo *info, CUresult re
 
   if ((recorded = queue->driver->ctxPushCurrent(queue->context)) == CUDA_SUCCESS) {
     if (result == CUDA_SUCCESS)
-      result = cuda__signalSemaphores(queue, info->pSignals, info->signalCount);
+      result = cuda_signalSemaphores(queue, info->pSignals, info->signalCount);
 
     for (i = 0u; i < info->commandBufferCount && recorded == CUDA_SUCCESS; i++) {
       recorded = queue->driver->eventRecord(cuda_command(info->ppCommandBuffers[i])->completion, queue->stream);
@@ -837,8 +986,8 @@ cuda__endPart(GPUQueueCuda *queue, const GPUQueueSubmitExInfo *info, CUresult re
   for (i = 0u; i < info->commandBufferCount && recorded == CUDA_SUCCESS; i++) {
     command               = cuda_command(info->ppCommandBuffers[i]);
     command->recordResult = result == CUDA_SUCCESS ? GPU_OK : GPU_ERROR_BACKEND_FAILURE;
-    cuda__submitted(queue, command);
-    cuda__queuePending(queue, command);
+    cuda_submitted(queue, command);
+    cuda_queuePending(queue, command);
   }
 
   cuda_queueSignal(queue);
@@ -849,6 +998,64 @@ cuda__endPart(GPUQueueCuda *queue, const GPUQueueSubmitExInfo *info, CUresult re
     cuda__finishCommands(info->commandBufferCount, info->ppCommandBuffers, GPU_ERROR_BACKEND_FAILURE);
 
   return result == CUDA_SUCCESS ? recorded : result;
+}
+
+static void
+cuda__unlockGroup(const GPUDeviceGroupSubmitInfoEXT *info) {
+  uint32_t i;
+
+  for (i = 0u; i < info->queueCount; i++) {
+    cuda_queueUnlock(cuda_queue(info->ppQueues[i]));
+  }
+}
+
+/* the locks of all the queues, with none of them holding anything back and their waits' signals given */
+static void
+cuda__lockGroup(const GPUDeviceGroupSubmitInfoEXT *info) {
+  const GPUQueueSubmitExInfo *submit;
+  GPUQueueCuda               *queue;
+  uint32_t                    i;
+
+  for (;;) {
+    cuda_lock(&cudaQueues);
+
+    for (i = 0u; i < info->queueCount; i++) {
+      cuda_queueLock(cuda_queue(info->ppQueues[i]));
+    }
+
+    cuda_unlock(&cudaQueues);
+    i = 0u;
+
+    while (i < info->queueCount && cuda_queue(info->ppQueues[i])->held.count == 0u
+           && cuda__waitsGiven(info->pSubmits[i].pWaits, info->pSubmits[i].waitCount)) {
+      i++;
+    }
+
+    if (i == info->queueCount)
+      return;
+
+    cuda__unlockGroup(info);
+    queue  = cuda_queue(info->ppQueues[i]);
+    submit = &info->pSubmits[i];
+    cuda__lockGiven(queue, submit->pWaits, submit->waitCount);
+    cuda_queueUnlock(queue);
+  }
+}
+
+/* a grid that the device is still to write would hold back a part of what the others may wait for */
+static bool
+cuda__findGroupCounts(const GPUDeviceGroupSubmitInfoEXT *info) {
+  uint32_t i;
+  uint32_t j;
+
+  for (i = 0u; i < info->queueCount; i++) {
+    for (j = 0u; j < info->pSubmits[i].commandBufferCount; j++) {
+      if (!cuda_findCounts(cuda_command(info->pSubmits[i].ppCommandBuffers[j])))
+        return false;
+    }
+  }
+
+  return true;
 }
 
 GPUResult
@@ -875,6 +1082,15 @@ cuda_submitGroup(GPUDeviceGroupEXT *group, const GPUDeviceGroupSubmitInfoEXT *in
     }
   }
 
+  if (ready == GPU_OK) {
+    cuda__lockGroup(info);
+
+    if (!cuda__findGroupCounts(info)) {
+      cuda__unlockGroup(info);
+      ready = GPU_ERROR_UNSUPPORTED;
+    }
+  }
+
   if (ready != GPU_OK) {
     for (i = 0u; i < info->queueCount; i++) {
       cuda__finishCommands(info->pSubmits[i].commandBufferCount, info->pSubmits[i].ppCommandBuffers, ready);
@@ -883,13 +1099,6 @@ cuda_submitGroup(GPUDeviceGroupEXT *group, const GPUDeviceGroupSubmitInfoEXT *in
     return ready;
   }
 
-  cuda_lock(&cudaQueues);
-
-  for (i = 0u; i < info->queueCount; i++) {
-    cuda_queueLock(cuda_queue(info->ppQueues[i]));
-  }
-
-  cuda_unlock(&cudaQueues);
   result = CUDA_SUCCESS;
   failed = 0u;
 
@@ -898,10 +1107,10 @@ cuda_submitGroup(GPUDeviceGroupEXT *group, const GPUDeviceGroupSubmitInfoEXT *in
     submit = &info->pSubmits[i];
     failed = i;
 
-    if ((submit->waitCount > 0u || queue->uploads.open)
+    if ((result = cuda_heldFailure(queue)) == CUDA_SUCCESS && (submit->waitCount > 0u || queue->uploads.open)
         && (result = queue->driver->ctxPushCurrent(queue->context)) == CUDA_SUCCESS) {
       (void)cuda_closeUploads(queue);
-      result = cuda__waitSemaphores(queue, submit->pWaits, submit->waitCount);
+      result = cuda_waitSemaphores(queue, submit->pWaits, submit->waitCount);
       cuda_pop(queue->driver);
     }
   }

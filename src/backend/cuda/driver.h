@@ -324,6 +324,7 @@ enum {
   CUDA_ERROR_INVALID_VALUE                     = 1,
   CUDA_ERROR_OUT_OF_MEMORY                     = 2,
   CUDA_ERROR_NOT_FOUND                         = 500,
+  CUDA_ERROR_NOT_READY                         = 600,
   CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED       = 704,
   CUDA_EXTERNAL_MEMORY_DEDICATED               = 1u,
   CUDA_ARRAY3D_LAYERED                         = 0x01u,

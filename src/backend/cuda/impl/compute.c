@@ -495,6 +495,7 @@ cuda_setComputePipeline(GPUComputePassEncoder   *encoder,
   if (command->pipeline != native) {
     memset(command->boundParamMask, 0, sizeof(command->boundParamMask));
     memset(command->peerParamMask, 0, sizeof(command->peerParamMask));
+    memset(command->argsParamMask, 0, sizeof(command->argsParamMask));
   }
 
   command->pipeline          = native;
@@ -578,16 +579,30 @@ cuda__reserveParamData(GPUComputePassEncoder *encoder,
 }
 
 static bool
-cuda__divides(const GPUCudaKernel *kernel, uint32_t x, uint32_t y, uint32_t z) {
+cuda__divides(const GPUCudaKernel *kernel, const uint32_t grid[3]) {
   return kernel->cluster[0] == 0u
-         || (x % kernel->cluster[0] == 0u && y % kernel->cluster[1] == 0u && z % kernel->cluster[2] == 0u);
+         || (grid[0] % kernel->cluster[0] == 0u && grid[1] % kernel->cluster[1] == 0u
+             && grid[2] % kernel->cluster[2] == 0u);
 }
 
-static void
-cuda_dispatch(GPUComputePassEncoder *encoder,
-              uint32_t               x,
-              uint32_t               y,
-              uint32_t               z) {
+bool
+cuda_chooseKernel(const GPUDeviceCuda          *device,
+                  const GPUComputePipelineCuda *pipeline,
+                  const uint32_t                grid[3],
+                  uint32_t                     *outKernel) {
+  const GPUCudaKernel *kernels;
+
+  kernels    = pipeline->kernels;
+  *outKernel = kernels[CUDA_KERNEL_CLUSTERS].function && cuda__divides(&kernels[CUDA_KERNEL_CLUSTERS], grid)
+                 ? CUDA_KERNEL_CLUSTERS
+                 : CUDA_KERNEL_PLAIN;
+
+  return grid[0] <= device->maxGridDim[0] && grid[1] <= device->maxGridDim[1] && grid[2] <= device->maxGridDim[2]
+         && cuda__divides(&kernels[*outKernel], grid);
+}
+
+GPUDispatchCuda*
+cuda_newDispatch(GPUComputePassEncoder *encoder) {
   GPUCommandCuda  *command;
   GPUDeviceCuda   *device;
   GPUDispatchCuda *dispatch;
@@ -595,50 +610,39 @@ cuda_dispatch(GPUComputePassEncoder *encoder,
   uint8_t         *paramData;
   size_t           size;
   uint32_t         capacity;
-  uint32_t         kernel;
   uint32_t         i;
+  bool             writesArgs;
 
-  command = encoder ? encoder->_priv : NULL;
-  device  = encoder ? cuda_device(encoder->_device) : NULL;
-  kernel  = CUDA_KERNEL_PLAIN;
+  command = encoder->_priv;
+  device  = cuda_device(encoder->_device);
 
-  if (command && command->pipeline && command->pipeline->kernels[CUDA_KERNEL_CLUSTERS].function
-      && cuda__divides(&command->pipeline->kernels[CUDA_KERNEL_CLUSTERS], x, y, z)) {
-    kernel = CUDA_KERNEL_CLUSTERS;
-  }
+  if (!command || !device || command->recordResult != GPU_OK)
+    return NULL;
 
-  if (!command || command->recordResult != GPU_OK || !command->pipeline
-      || !cuda__paramsBound(command) || !device
-      || encoder->_workgroupSize[0] == 0u
-      || encoder->_workgroupSize[1] == 0u
-      || encoder->_workgroupSize[2] == 0u
-      || x > device->maxGridDim[0] || y > device->maxGridDim[1]
-      || z > device->maxGridDim[2]
-      || !cuda__divides(&command->pipeline->kernels[kernel], x, y, z)) {
-    if (command) {
-      command->recordResult = GPU_ERROR_INVALID_ARGUMENT;
-    }
-    return;
+  if (!cuda__paramsBound(command) || encoder->_workgroupSize[0] == 0u || encoder->_workgroupSize[1] == 0u
+      || encoder->_workgroupSize[2] == 0u) {
+    command->recordResult = GPU_ERROR_INVALID_ARGUMENT;
+    return NULL;
   }
 
   if (command->dispatchCount == command->dispatchCapacity) {
     if (command->dispatchCapacity > UINT32_MAX / 2u) {
       command->recordResult = GPU_ERROR_OUT_OF_MEMORY;
-      return;
+      return NULL;
     }
 
     capacity = command->dispatchCapacity * 2u;
 
     if ((size_t)capacity > SIZE_MAX / sizeof(*dispatches)) {
       command->recordResult = GPU_ERROR_OUT_OF_MEMORY;
-      return;
+      return NULL;
     }
 
     size = (size_t)capacity * sizeof(*dispatches);
 
     if (!(dispatches = realloc(command->dispatches, size))) {
       command->recordResult = GPU_ERROR_OUT_OF_MEMORY;
-      return;
+      return NULL;
     }
 
     command->dispatches       = dispatches;
@@ -659,7 +663,7 @@ cuda_dispatch(GPUComputePassEncoder *encoder,
                                              command,
                                              dispatch->paramDataSize))) {
       command->recordResult = GPU_ERROR_OUT_OF_MEMORY;
-      return;
+      return NULL;
     }
   }
 
@@ -669,18 +673,52 @@ cuda_dispatch(GPUComputePassEncoder *encoder,
 
   command->dispatchCount++;
   dispatch->pipeline = command->pipeline->pipeline;
-  dispatch->kernel   = kernel;
-  dispatch->grid[0]  = x;
-  dispatch->grid[1]  = y;
-  dispatch->grid[2]  = z;
   dispatch->block[0] = encoder->_workgroupSize[0];
   dispatch->block[1] = encoder->_workgroupSize[1];
   dispatch->block[2] = encoder->_workgroupSize[2];
+  writesArgs         = false;
   retainComputePipeline(dispatch->pipeline);
 
-  for (i = 0u; i < (command->pipeline->paramCount + 63u) / 64u && device->remoteDomain; i++) {
-    dispatch->remote = dispatch->remote || command->peerParamMask[i] != 0u;
+  for (i = 0u; i < (command->pipeline->paramCount + 63u) / 64u; i++) {
+    dispatch->remote = dispatch->remote || (device->remoteDomain && command->peerParamMask[i] != 0u);
+    writesArgs       = writesArgs || command->argsParamMask[i] != 0u;
   }
+
+  if (writesArgs)
+    command->argsWritten = command->dispatchCount;
+
+  return dispatch;
+}
+
+static void
+cuda_dispatch(GPUComputePassEncoder *encoder,
+              uint32_t               x,
+              uint32_t               y,
+              uint32_t               z) {
+  GPUCommandCuda  *command;
+  GPUDeviceCuda   *device;
+  GPUDispatchCuda *dispatch;
+  uint32_t         grid[3];
+  uint32_t         kernel;
+
+  command = encoder ? encoder->_priv : NULL;
+  device  = encoder ? cuda_device(encoder->_device) : NULL;
+  grid[0] = x;
+  grid[1] = y;
+  grid[2] = z;
+
+  if (!command || !command->pipeline || !device || !cuda_chooseKernel(device, command->pipeline, grid, &kernel)) {
+    if (command) {
+      command->recordResult = GPU_ERROR_INVALID_ARGUMENT;
+    }
+    return;
+  }
+
+  if (!(dispatch = cuda_newDispatch(encoder)))
+    return;
+
+  dispatch->kernel = kernel;
+  memcpy(dispatch->grid, grid, sizeof(grid));
 }
 
 static void
@@ -698,5 +736,6 @@ cuda_initCompute(GPUComputeApi *api) {
   api->buffer                  = cuda_setComputeBuffer;
   api->texture                 = cuda_setComputeTexture;
   api->dispatch                = cuda_dispatch;
+  api->dispatchIndirect        = cuda_dispatchIndirect;
   api->endEncoding             = cuda_endComputePass;
 }
