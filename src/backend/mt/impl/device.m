@@ -155,6 +155,14 @@ mt_initFormatSupport(GPUAdapterMT *adapterMT) {
   if (@available(macOS 13.0, iOS 16.0, *)) {
     adapterMT->subgroupRelative = [device supportsFamily:MTLGPUFamilyApple8];
   }
+#if defined(__MAC_27_0) && defined(__IPHONE_27_0)
+  /* A19 and M5 on, where USL's tensors are the language's. GPU_METAL_TENSOR_UNITS=0 runs what older ones do */
+  if (@available(macOS 27.0, iOS 27.0, *)) {
+    const char *units = getenv("GPU_METAL_TENSOR_UNITS");
+
+    adapterMT->tensorUnits = (!units || strcmp(units, "0") != 0) && [device supportsFamily:MTLGPUFamilyApple10];
+  }
+#endif
 #if TARGET_OS_OSX
   if (@available(macOS 11.0, *)) {
     adapterMT->sparseTextures = [device supportsFamily:MTLGPUFamilyApple6]
@@ -1149,6 +1157,8 @@ mt_supportsFeature(const GPUAdapter *__restrict adapter, GPUFeature feature) {
 #else
       return false;
 #endif
+    case GPU_FEATURE_TENSOR_UNITS_EXT:
+      return adapterMT->tensorUnits;
     case GPU_FEATURE_DESCRIPTOR_INDEXING:
       /* tier 2 indexes arrays by any value; below, USL indexes them by
        * constants, a branch per element (bounded_descriptor_indexing) */
@@ -1396,6 +1406,7 @@ mt_createDevice(GPUAdapter   *__restrict adapter,
     if (@available(macOS 27.0, iOS 27.0, *)) {
       if (apple7) {
         device->uslTargetVersion  = 401u;
+        device->uslTensorLoops    = !adapterMT->tensorUnits;
         device->uslFloatAtomicAdd = 3u;
       }
     }

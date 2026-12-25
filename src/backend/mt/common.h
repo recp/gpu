@@ -102,6 +102,7 @@ typedef struct GPUAdapterMT {
   bool                    appleFamily1;
   bool                    appleFamily2;
   bool                    sparseTextures;
+  bool                    tensorUnits;
   bool                    bcSupported;
   bool                    subgroupProbed;
   bool                    subgroupReductions;

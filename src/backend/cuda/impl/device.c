@@ -556,6 +556,9 @@ cuda_supportsFeature(const GPUAdapter *__restrict adapter,
     case GPU_FEATURE_ATOMIC64:
       return cuda_hasAtomic64(native);
 
+    case GPU_FEATURE_TENSOR_UNITS_EXT:
+      return native->computeMajor >= 8;
+
     case GPU_FEATURE_SHADER_SUBGROUP_CLOCK:
       return cuda_hasShaderSubgroupClock(native);
 

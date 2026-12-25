@@ -250,6 +250,7 @@ main(int argc, char **argv) {
   GPUInstance            *instance     = NULL;
   GPUAdapter             *adapter      = NULL;
   void                   *bytecode     = NULL;
+  const char             *units;
   uint64_t                size;
   uint32_t                i, count;
   GPUResult               result;
@@ -293,6 +294,17 @@ main(int argc, char **argv) {
     free(bytecode);
     GPUDestroyInstance(instance);
     return 1;
+  }
+
+  /* a device has the units its adapter has, though nobody asked. those of the environment's are off */
+  units = getenv("GPU_METAL_TENSOR_UNITS");
+
+  if (GPUIsFeatureEnabled(t.device, GPU_FEATURE_TENSOR_UNITS_EXT)
+          != GPUIsFeatureSupported(adapter, GPU_FEATURE_TENSOR_UNITS_EXT)
+      || (units && strcmp(units, "0") == 0 && instanceInfo.preferredBackend == GPU_BACKEND_METAL
+          && GPUIsFeatureEnabled(t.device, GPU_FEATURE_TENSOR_UNITS_EXT))) {
+    fprintf(stderr, "tensor tiles on %s: wrong about matrix units\n", t.backend);
+    t.failures++;
   }
 
   tiles_values();

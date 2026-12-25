@@ -162,7 +162,7 @@ reportDeviceLostOnce(GPUDevice *device) {
 static bool
 knownFeature(GPUFeature feature) {
   return feature >= GPU_FEATURE_COMPUTE
-         && feature <= GPU_FEATURE_DEVICE_FENCE;
+         && feature <= GPU_FEATURE_TENSOR_UNITS_EXT;
 }
 
 static bool
@@ -391,7 +391,7 @@ adapterSupportsMask(const GPUAdapter *adapter, uint64_t requiredMask) {
   GPUFeature feature;
 
   for (feature = GPU_FEATURE_COMPUTE;
-       feature <= GPU_FEATURE_DEVICE_FENCE;
+       feature <= GPU_FEATURE_TENSOR_UNITS_EXT;
        feature = (GPUFeature)(feature + 1)) {
     bit = featureBit(feature);
 
@@ -509,7 +509,7 @@ supportedFeatureMask(const GPUAdapter *adapter) {
   mask = 0;
 
   for (feature = GPU_FEATURE_COMPUTE;
-       feature <= GPU_FEATURE_DEVICE_FENCE;
+       feature <= GPU_FEATURE_TENSOR_UNITS_EXT;
        feature = (GPUFeature)(feature + 1)) {
     if (adapterSupportsFeature(adapter, feature)) {
       mask |= featureBit(feature);
@@ -530,7 +530,7 @@ fillFeatureSet(uint64_t       mask,
   count = 0u;
 
   for (feature = GPU_FEATURE_COMPUTE;
-       feature <= GPU_FEATURE_DEVICE_FENCE
+       feature <= GPU_FEATURE_TENSOR_UNITS_EXT
          && count < capacity;
        feature = (GPUFeature)(feature + 1)) {
     if (mask & featureBit(feature)) {
@@ -1458,6 +1458,9 @@ finalizeDevice(GPUAdapter *adapter,
   } else {
     device->enabledFeatureMask &= ~featureBit(GPU_FEATURE_DEVICE_FENCE);
   }
+
+  if (backendSupportsFeature(adapter, GPU_FEATURE_TENSOR_UNITS_EXT))
+    device->enabledFeatureMask |= featureBit(GPU_FEATURE_TENSOR_UNITS_EXT);
 
   fillFeatureSet(device->enabledFeatureMask,
                  device->enabledFeatureStorage,

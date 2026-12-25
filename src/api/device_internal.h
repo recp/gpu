@@ -183,6 +183,7 @@ struct GPUDevice {
   bool                        uslPortabilitySubset; /* VK_KHR_portability_subset: 64-bit division in words */
   bool                        uslIOF16;
   bool                        uslCubeGradFixup;
+  bool                        uslTensorLoops;   /* Metal: the GPU would run the language's tensors on its cores */
   bool                        transientConfigured;
   bool                        transientFrameBegun;
   bool                        transientCpuPtrOwned;
@@ -195,7 +196,7 @@ struct GPUDevice {
   bool                        uslUntypedPointers;
   bool                        uslTensorMaps; /* tensor_maps: the backend describes a kernel's matrices to the copy engine */
   uint32_t                    uslCluster;    /* cluster_N beside it: groups along x that share what they copy; 0: none */
-  GPUFeature                  enabledFeatureStorage[GPU_FEATURE_DEVICE_FENCE + 1u];
+  GPUFeature                  enabledFeatureStorage[GPU_FEATURE_TENSOR_UNITS_EXT + 1u];
   uint64_t                    imageBufferFormats; /* USL texel formats whose read-write images are buffers */
   uint64_t                    imageBufferWriteFormats; /* of those, no storage at all: write-only images too */
   uint64_t                    imageSampledReads; /* USL texel formats whose read-only images the shaders read as textures that sample */

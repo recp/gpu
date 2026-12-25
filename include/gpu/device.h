@@ -178,7 +178,12 @@ typedef enum GPUFeature {
    * whose target has it has it enabled, asked for or not. USL decides
    * #available(device_fence) when source becomes bytecode, so bytecode made
    * with the fence compiles only where this is enabled */
-  GPU_FEATURE_DEVICE_FENCE                = 44
+  GPU_FEATURE_DEVICE_FENCE                = 44,
+
+  /* the GPU has units that multiply matrices, and USL's tensor products run
+   * on them. on others they are loops, which are fastest with other sizes of
+   * tiles. a device with the units has it enabled, asked for or not */
+  GPU_FEATURE_TENSOR_UNITS_EXT            = 45
 } GPUFeature;
 
 /* GPUIsFeatureEnabled reads immutable device state and may run on any thread

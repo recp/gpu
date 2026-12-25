@@ -3766,6 +3766,11 @@ deviceUSLTarget(const GPUDevice       *device,
       return GPU_ERROR_BACKEND_FAILURE;
     }
 
+    if (device->uslTensorLoops
+        && us_cap_atom_text(&targetAtoms[targetAtomCount++], "metal_tensor_loops") != USLOk) {
+      return GPU_ERROR_BACKEND_FAILURE;
+    }
+
     if (device->subgroupStages != 0u) {
       if (us_cap_atom_init(&targetAtoms[targetAtomCount++],
                            USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE,
