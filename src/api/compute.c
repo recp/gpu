@@ -295,6 +295,7 @@ computePipelineChecks(GPUDevice                                 *device,
                       const GPUIntersectionFunctionPipelineEXT **outIntersection) {
   GPUShaderExecutionGraphEntryInfo graphEntry;
   GPUShaderStageFlags              stage;
+  uint32_t                         workgroupSize[3];
   uint32_t                         executionFlags;
   GPUResult                        result;
 
@@ -338,6 +339,12 @@ computePipelineChecks(GPUDevice                                 *device,
                                           info->entryPoint,
                                           &graphEntry)) {
     return GPU_ERROR_INVALID_ARGUMENT;
+  }
+
+  /* threads that the source leaves open and the target didn't pick: any number would be wrong */
+  if (!tile && getShaderLibraryComputeWorkgroupSize(info->library, info->entryPoint, workgroupSize)
+      && (!workgroupSize[0] || !workgroupSize[1] || !workgroupSize[2])) {
+    return GPU_ERROR_UNSUPPORTED;
   }
 
   return GPU_OK;
@@ -491,13 +498,8 @@ createComputePipelineOnce(GPUDevice                          *__restrict device,
     }
   }
 
-  if (!getShaderLibraryComputeWorkgroupSize(info->library,
-                                            info->entryPoint,
-                                            state->workgroupSize)) {
-    state->workgroupSize[0] = 1u;
-    state->workgroupSize[1] = 1u;
-    state->workgroupSize[2] = 1u;
-  }
+  getShaderLibraryComputeProperties(info->library, info->entryPoint, &pipeline->_properties);
+  memcpy(state->workgroupSize, pipeline->_properties.workgroupSize, sizeof(state->workgroupSize));
 
   pipeline->_layout = info->layout;
 
@@ -693,6 +695,7 @@ computeCompileDeferred(GPUDevice                          *device,
   shell->_requiredBindGroupMask = requiredBindGroupMask;
   shell->_refCount              = 1u;
   shell->_compile               = job;
+  getShaderLibraryComputeProperties(info->library, info->entryPoint, &shell->_properties);
 
   if (submit)
     compilePoolSubmit(device, &job->task);
@@ -975,6 +978,18 @@ computeTexelRoute(GPUComputePassEncoder *pass, GPUApi *api) {
 
   pass->_texelTwinBound = false;
   return true;
+}
+
+GPU_EXPORT
+GPUResult
+GPUGetComputePipelineProperties(const GPUComputePipeline     *pipeline,
+                                GPUComputePipelineProperties *outProperties) {
+  if (!pipeline || !outProperties)
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  *outProperties = pipeline->_properties;
+
+  return GPU_OK;
 }
 
 GPU_EXPORT

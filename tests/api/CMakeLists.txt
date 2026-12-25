@@ -1214,6 +1214,54 @@ if(GPU_BUILD_DX12 AND WIN32)
     SKIP_RETURN_CODE 77 LABELS "library;subgroup;dx12" TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 
+# a tensor kernel's tile and threads, picked for the device and asked of its
+# pipeline (src/api/compute.c, GPUGetComputePipelineProperties)
+
+set(GPU_USL_FIXTURE_TARGET_CAPS msl_2_4)
+gpu_add_usl_fixtures(GPU_TENSOR_TILES_FIXTURE metal api-tensor-tiles
+  "${CMAKE_CURRENT_SOURCE_DIR}/tensor_tiles.usl")
+unset(GPU_USL_FIXTURE_TARGET_CAPS)
+
+add_executable(gpu-tensor-tiles-test tensor_tiles.c runner.c ${GPU_TENSOR_TILES_FIXTURE})
+
+set_target_properties(gpu-tensor-tiles-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-tensor-tiles-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-tensor-tiles-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-tensor-tiles-test PRIVATE gpu)
+
+set(gpu_tensor_tiles_runs)
+if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  list(APPEND gpu_tensor_tiles_runs metal-classic metal-metal4)
+endif()
+if(GPU_BUILD_VULKAN AND NOT EMSCRIPTEN)
+  list(APPEND gpu_tensor_tiles_runs vulkan)
+endif()
+if(GPU_BUILD_DX12 AND WIN32)
+  list(APPEND gpu_tensor_tiles_runs dx12)
+endif()
+if(GPU_BUILD_WEBGPU AND NOT EMSCRIPTEN)
+  list(APPEND gpu_tensor_tiles_runs webgpu)
+endif()
+
+foreach(run IN LISTS gpu_tensor_tiles_runs)
+  string(REGEX REPLACE "-.*" "" backend "${run}")
+  add_test(NAME tensor-tiles-${run} COMMAND gpu-tensor-tiles-test ${backend} ${GPU_TENSOR_TILES_FIXTURE})
+  set(env)
+  if(run MATCHES "^metal-(.*)")
+    list(APPEND env GPU_METAL_MODE=${CMAKE_MATCH_1} MTL_DEBUG_LAYER=1)
+  elseif(backend STREQUAL "vulkan")
+    list(APPEND env ${gpu_tile_kernels_env})
+  endif()
+  set_tests_properties(tensor-tiles-${run} PROPERTIES
+    ENVIRONMENT "${env}"
+    SKIP_RETURN_CODE 77 LABELS "tensor;${backend}" TIMEOUT 120 RUN_SERIAL TRUE)
+endforeach()
+
 # subgroups everywhere: the device's own, or one lane wide where it has none
 # (src/api/device.c; GPU_SUBGROUPS=0 runs the adapter as if it had none). a
 # kernel's size, lane and shuffles read back agree with the limits

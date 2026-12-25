@@ -100,8 +100,10 @@ typedef struct TileTest {
 static uint32_t gRuns;
 static uint32_t gWrong;
 static uint32_t gMade;
-static uint32_t gCluster;   /* the device's, 0: none */
-static uint32_t gClustered; /* launches in one */
+static uint32_t gCluster;    /* the device's, 0: none */
+static uint32_t gClustered;  /* launches in one */
+static uint32_t gThreads;    /* a group's, where the device picks them */
+static uint32_t gRows = 64u; /* a tile's */
 static bool     gHasMaps;
 static Kind     gKind;
 
@@ -166,11 +168,11 @@ noteLaunch(const FakeCall *call) {
   return cluster > 0u ? cluster : 1u;
 }
 
-/* sharing: how many groups fetch a tile's rows together.
+/* fetched: the rows of a tile that a group fetches at once.
  * apart: of a batch, whose matrices all lie in the elements there are, and one more wouldn't */
 static bool
 mapMatches(const FakeTensorMap *map,
-           uint32_t             sharing,
+           uint32_t             fetched,
            uint64_t             address,
            uint32_t             elements,
            uint32_t             first,
@@ -192,10 +194,10 @@ mapMatches(const FakeTensorMap *map,
   /* two in a byte */
   if (gKind == KIND_PACKED)
     return map->address == address + first / 2u && map->rowBytes == stride / 2u && map->columns == (columns + 1u) / 2u
-           && map->rows == rows && map->bits == 8u && map->box[0] == 128u && map->box[1] == 128u / sharing;
+           && map->rows == rows && map->bits == 8u && map->box[0] == 128u && map->box[1] == fetched;
 
   return map->address == address + first * 2u && map->rowBytes == stride * 2u && map->columns == columns
-         && map->rows == rows && map->bits == 16u && map->box[0] == 64u && map->box[1] == 64u / sharing;
+         && map->rows == rows && map->bits == 16u && map->box[0] == 64u && map->box[1] == fetched;
 }
 
 /* as the kernel would, it reads its numbers now */
@@ -225,7 +227,7 @@ tileRun(FakeCall *call) {
   if ((gMade & 1u) != 0u) {
     memcpy(&map, maps + 64u, sizeof(map));
     gWrong += !mapMatches(&map,
-                          sharing,
+                          (gKind == KIND_PACKED ? 128u : gRows) / sharing,
                           *(const uint64_t *)call->params[0],
                           LHS_COUNT - lhsOffset() / 2u,
                           shape->aOffset,
@@ -238,7 +240,7 @@ tileRun(FakeCall *call) {
   if ((gMade & 2u) != 0u) {
     memcpy(&map, maps + 192u, sizeof(map));
     gWrong += !mapMatches(&map,
-                          1u,
+                          gKind == KIND_PACKED ? 128u : 64u,
                           *(const uint64_t *)call->params[1],
                           RHS_COUNT,
                           shape->bOffset,
@@ -275,7 +277,7 @@ squareRun(FakeCall *call) {
   for (i = 0u; i < count; i++) {
     memcpy(&map, maps + 64u + i * 128u, sizeof(map));
     gWrong += !mapMatches(&map,
-                          i == 0u ? sharing : 1u,
+                          i == 0u ? 64u / sharing : 64u,
                           *(const uint64_t *)call->params[0],
                           LHS_COUNT,
                           shape->aOffset,
@@ -822,12 +824,75 @@ checkClusters(const char *artifact) {
   return true;
 }
 
+/* its tile is the device's to pick: each launch has the threads of the first */
+static void
+pickedRun(FakeCall *call) {
+  tileRun(call);
+  gThreads = gThreads > 0u ? gThreads : call->block[0];
+  gWrong  += call->block[0] != gThreads || call->block[1] != 1u || call->block[2] != 1u;
+}
+
+/* what a pipeline says of its group is what runs, in clusters too. a device without matrix units makes smaller tiles */
+static bool
+checkPicked(const char *artifact) {
+  static const int             majors[]   = {7, 9, 10};
+  static const char *const     clusters[] = {"0", "2"};
+  GPUComputePipelineProperties said[3], again;
+  FakeTopology                 topology;
+  TileTest                     test;
+  GPUCommandBuffer            *command;
+  uint32_t                     runs, i, k;
+
+  for (i = 0u; i < 3u; i++) {
+    for (k = 0u; k < 2u; k++) {
+      CHECK(setenv("GPU_CUDA_CLUSTER", clusters[k], 1) == 0);
+      fakeTopologySwitch(&topology, 1u, 0u);
+      topology.computeMajor = majors[i];
+      topology.computeMinor = majors[i] == 7 ? 5 : 0;
+      gCluster              = k > 0u && majors[i] >= 9 ? 2u : 0u;
+      gClustered            = 0u;
+      gThreads              = 0u;
+      CHECK(openKernel(&test, &topology, artifact, "picked"));
+      CHECK(GPUGetComputePipelineProperties(test.group.devices[0].pipeline, &again) == GPU_OK);
+      CHECK(writeShape(&test, &kShape));
+      gRows = again.tileRows;
+      runs  = gRuns;
+      CHECK(record(&test, test.bindings, 2u, false, &command));
+      CHECK(submit(&test, command));
+      CHECK(groupTestWait(&test.group));
+      CHECK(gRuns == runs + 2u && gWrong == 0u);
+      CHECK(gMade == (majors[i] >= 9 ? BOTH_MADE : 0u));
+      CHECK(gThreads > 0u && gThreads == again.workgroupSize[0]);
+      CHECK(gClustered == (gCluster > 0u ? 1u : 0u));
+      CHECK(k == 0u || memcmp(&said[i], &again, sizeof(again)) == 0);
+      said[i] = again;
+      CHECK(closeTile(&test));
+    }
+
+    printf("compute capability %d: tiles of %u x %u, %u threads\n",
+           majors[i],
+           said[i].tileRows,
+           said[i].tileColumns,
+           said[i].workgroupSize[0]);
+  }
+
+  gCluster = 0u;
+  gRows    = 64u;
+  CHECK(unsetenv("GPU_CUDA_CLUSTER") == 0);
+  CHECK(said[0].tileRows > 0u && said[0].tileColumns > 0u);
+  CHECK(said[1].tileRows * said[1].tileColumns > said[0].tileRows * said[0].tileColumns);
+  CHECK(said[2].tileRows * said[2].tileColumns > said[0].tileRows * said[0].tileColumns);
+
+  return true;
+}
+
 int
 main(int argc, char **argv) {
-  static const FakeKernel kernels[3] = {
+  static const FakeKernel kernels[4] = {
     {.name = "tile", .describe = tileDescribe, .run = tileRun},
     {.name = "square", .describe = squareDescribe, .run = squareRun},
-    {.name = "apart", .describe = tileDescribe, .run = tileRun}
+    {.name = "apart", .describe = tileDescribe, .run = tileRun},
+    {.name = "picked", .describe = tileDescribe, .run = pickedRun}
   };
   uint32_t i;
 
@@ -838,7 +903,7 @@ main(int argc, char **argv) {
 
   unsetenv("GPU_CUDA_CLUSTER");
 
-  for (i = 0u; i < 3u; i++) {
+  for (i = 0u; i < sizeof(kernels) / sizeof(kernels[0]); i++) {
     fakeCudaAddKernel(&kernels[i]);
   }
 
@@ -873,6 +938,11 @@ main(int argc, char **argv) {
     return 1;
 
   puts("clusters ok");
+
+  if (!checkPicked(argv[1]))
+    return 1;
+
+  puts("picked tiles ok");
 
   return 0;
 }

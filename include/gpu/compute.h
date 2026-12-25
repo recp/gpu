@@ -39,6 +39,17 @@ typedef struct GPUComputePipelineCreateInfo {
   const char        *entryPoint;
 } GPUComputePipelineCreateInfo;
 
+/* a kernel's group: its threads, and the rows and columns of a tensor kernel's
+ * result that one makes, 0 for other kernels. where the source leaves them
+ * open they are picked for the device, and may be others in a later version:
+ * a product of m x n takes n / tileColumns by m / tileRows groups, both
+ * rounded up */
+typedef struct GPUComputePipelineProperties {
+  uint32_t workgroupSize[3];
+  uint32_t tileRows;
+  uint32_t tileColumns;
+} GPUComputePipelineProperties;
+
 typedef struct GPUComputePassCreateInfo {
   GPUChainedStruct              chain;
   const char                   *label;
@@ -54,6 +65,12 @@ GPUCreateComputePipeline(GPUDevice                          *__restrict device,
 GPU_EXPORT
 void
 GPUDestroyComputePipeline(GPUComputePipeline *pipeline);
+
+/* waits for nothing: they are known before the pipeline is compiled */
+GPU_EXPORT
+GPUResult
+GPUGetComputePipelineProperties(const GPUComputePipeline     *pipeline,
+                                GPUComputePipelineProperties *outProperties);
 
 /* compute pipelines compiled on threadCount background threads (at most
  * 16; 0, the default, compiles on the creating thread): GPUCreateComputePipeline

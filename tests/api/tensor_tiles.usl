@@ -1,0 +1,44 @@
+struct Shape {
+  rows:    uint
+  columns: uint
+  depth:   uint
+}
+
+/* the device picks the tile and the threads that make it */
+kern(auto) tiles_picked(a: [float] #buffer(0) #group(0),
+                        b: [float] #buffer(1) #group(0),
+                        inout c: [float] #buffer(2) #group(0),
+                        s: Shape #buffer(3) #group(0),
+                        group: uint3 #workgroup_id) {
+  let at     = group.xy * tensor_tile()
+  let left   = tensor_slice(tensor_view(a, s.depth, s.rows), 0u, at.y)
+  let right  = tensor_slice(tensor_view(b, s.columns, s.depth), at.x, 0u)
+  let output = tensor_slice(tensor_view(c, s.columns, s.rows), at.x, at.y)
+
+  tensor_store(tensor_matmul<float, workgroup>(left, right), output)
+}
+
+/* 16 rows and 32 columns */
+kern(64) tiles_by_hand(a: [float] #buffer(0) #group(0),
+                       b: [float] #buffer(1) #group(0),
+                       inout c: [float] #buffer(2) #group(0),
+                       s: Shape #buffer(3) #group(0),
+                       group: uint3 #workgroup_id) {
+  let left   = tensor_slice(tensor_view(a, s.depth, s.rows), 0u, group.y * 16u)
+  let right  = tensor_slice(tensor_view(b, s.columns, s.depth), group.x * 32u, 0u)
+  let output = tensor_slice(tensor_view(c, s.columns, s.rows), group.x * 32u, group.y * 16u)
+
+  tensor_store(tensor_matmul<float, 16, 32, workgroup>(left, right), output)
+}
+
+kern(8, 4, 2) tiles_none(a: [float] #buffer(0) #group(0),
+                         b: [float] #buffer(1) #group(0),
+                         inout c: [float] #buffer(2) #group(0),
+                         s: Shape #buffer(3) #group(0),
+                         at: uint3 #global_id) {
+  let i = at.z * 32u + at.y * 8u + at.x
+
+  if i < s.rows * s.columns {
+    c[i] = a[0] + b[0] + float(i)
+  }
+}

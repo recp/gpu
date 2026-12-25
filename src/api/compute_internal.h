@@ -43,6 +43,7 @@ struct GPUComputePipeline {
   uint32_t             _pushConstantSizeBytes;
   GPUShaderStageFlags  _pushConstantStages;
   uint32_t             _refCount;
+  GPUComputePipelineProperties _properties;
   struct ComputeCompileJob *_compile; /* set once: compiled on the device's threads */
   struct ComputeTexelTwin  *_texelTwin; /* texel reads: its plain twin for ranges views can't hold */
 };

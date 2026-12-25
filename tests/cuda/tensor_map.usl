@@ -46,3 +46,17 @@ kern(128) apart(lhs: [uint] #buffer(0) #group(0),
 
   tensor_store(tensor_matmul<float, 64, 64, workgroup>(a, b), c)
 }
+
+/* the device picks the tile and the threads that make it */
+kern(auto) picked(lhs: [uint] #buffer(0) #group(0),
+                  rhs: [uint] #buffer(1) #group(0),
+                  inout output: [float] #buffer(2) #group(0),
+                  s: Shape #buffer(3) #group(0),
+                  group: uint2 #workgroup_id) {
+  let at = group * tensor_tile()
+  let a  = tensor_slice(tensor_view<bf16>(lhs, s.a_offset, s.k, s.m, s.a_stride), 0, at.y)
+  let b  = tensor_slice(tensor_view<bf16>(rhs, s.b_offset, s.n, s.k, s.b_stride), at.x, 0)
+  let c  = tensor_slice(tensor_view(output, 0, s.n, s.m, s.c_stride), at.x, at.y)
+
+  tensor_store(tensor_matmul<float, workgroup>(a, b), c)
+}

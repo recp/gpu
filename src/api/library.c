@@ -54,6 +54,8 @@ typedef struct ShaderEntryInfo {
   uint32_t executionFlags;
   uint32_t emulations; /* the target's, GPU_EMULATION_* bits and SHADER_EMULATION_UNKNOWN */
   uint32_t workgroupSize[3];
+  uint32_t tileRows;
+  uint32_t tileColumns;
   uint32_t meshTopology;
   uint32_t meshMaxVertices;
   uint32_t meshMaxPrimitives;
@@ -2279,6 +2281,7 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
   uint32_t                          pushConstantSizeBytes;
   GPUShaderStageFlags               pushConstantStages;
   uint32_t                          flags;
+  bool                              keepSize;
 
   if (!library || !usReflection
       || usReflection->abi_version != US_REFLECTION_VERSION) {
@@ -2627,12 +2630,13 @@ setShaderLibraryMetadata(GPUShaderLibrary   *library,
                                            payloadTypeSize);
     }
 
-    dst->workgroupSize[0] = (sourceEntry->workgroup_size[0] || dst->executionFlags)
-                              ? sourceEntry->workgroup_size[0] : 1u;
-    dst->workgroupSize[1] = (sourceEntry->workgroup_size[1] || dst->executionFlags)
-                              ? sourceEntry->workgroup_size[1] : 1u;
-    dst->workgroupSize[2] = (sourceEntry->workgroup_size[2] || dst->executionFlags)
-                              ? sourceEntry->workgroup_size[2] : 1u;
+    /* a kernel's that nobody picked stays 0, refused at its pipeline (computePipelineChecks) */
+    keepSize              = dst->executionFlags || sourceEntry->stage == USL_RUNTIME_STAGE_COMPUTE;
+    dst->workgroupSize[0] = (sourceEntry->workgroup_size[0] || keepSize) ? sourceEntry->workgroup_size[0] : 1u;
+    dst->workgroupSize[1] = (sourceEntry->workgroup_size[1] || keepSize) ? sourceEntry->workgroup_size[1] : 1u;
+    dst->workgroupSize[2] = (sourceEntry->workgroup_size[2] || keepSize) ? sourceEntry->workgroup_size[2] : 1u;
+    dst->tileRows         = sourceEntry->tile_rows;
+    dst->tileColumns      = sourceEntry->tile_columns;
 
     if (sourceEntry->stage == USL_RUNTIME_STAGE_NODE)
       entryInfo->nodes[entryInfo->nodeCount++] = entryIndex;
@@ -5023,6 +5027,22 @@ getShaderLibraryComputeWorkgroupSize(const GPUShaderLibrary *library,
                                        entryPoint,
                                        GPU_SHADER_STAGE_COMPUTE_BIT,
                                        outSize);
+}
+
+GPU_HIDE
+void
+getShaderLibraryComputeProperties(const GPUShaderLibrary       *library,
+                                  const char                   *entryPoint,
+                                  GPUComputePipelineProperties *outProperties) {
+  const ShaderEntryInfo *entry;
+
+  memset(outProperties, 0, sizeof(*outProperties));
+
+  if (getShaderLibraryComputeWorkgroupSize(library, entryPoint, outProperties->workgroupSize)) {
+    entry                      = findShaderEntry(library, entryPoint);
+    outProperties->tileRows    = entry->tileRows;
+    outProperties->tileColumns = entry->tileColumns;
+  }
 }
 
 GPU_HIDE

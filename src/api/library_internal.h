@@ -236,6 +236,13 @@ getShaderLibraryComputeWorkgroupSize(const GPUShaderLibrary *library,
                                      const char             *entryPoint,
                                      uint32_t                outSize[3]);
 
+/* a compute entry's, for the library's target. another's: a group of one thread, without a tile */
+GPU_HIDE
+void
+getShaderLibraryComputeProperties(const GPUShaderLibrary       *library,
+                                  const char                   *entryPoint,
+                                  GPUComputePipelineProperties *outProperties);
+
 GPU_HIDE
 int
 getShaderLibraryPTXEntry(const GPUShaderLibrary *library,
