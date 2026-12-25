@@ -28,9 +28,11 @@ enum {
 };
 
 #if defined(_WIN32) || defined(WIN32)
-typedef CRITICAL_SECTION GPUCudaLock;
+typedef SRWLOCK         GPUCudaLock;
+#  define CUDA_LOCK_INIT SRWLOCK_INIT
 #else
-typedef pthread_mutex_t  GPUCudaLock;
+typedef pthread_mutex_t GPUCudaLock;
+#  define CUDA_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
 #endif
 
 /* a stream work is given to, and an event of its own that other streams wait
@@ -96,7 +98,7 @@ typedef struct GPUCudaPeerLink {
 static GPU_INLINE bool
 cuda_lockInit(GPUCudaLock *lock) {
 #if defined(_WIN32) || defined(WIN32)
-  InitializeCriticalSection(lock);
+  InitializeSRWLock(lock);
   return true;
 #else
   return pthread_mutex_init(lock, NULL) == 0;
@@ -106,7 +108,7 @@ cuda_lockInit(GPUCudaLock *lock) {
 static GPU_INLINE void
 cuda_lockDestroy(GPUCudaLock *lock) {
 #if defined(_WIN32) || defined(WIN32)
-  DeleteCriticalSection(lock);
+  GPU__UNUSED(lock);
 #else
   pthread_mutex_destroy(lock);
 #endif
@@ -115,7 +117,7 @@ cuda_lockDestroy(GPUCudaLock *lock) {
 static GPU_INLINE void
 cuda_lock(GPUCudaLock *lock) {
 #if defined(_WIN32) || defined(WIN32)
-  EnterCriticalSection(lock);
+  AcquireSRWLockExclusive(lock);
 #else
   pthread_mutex_lock(lock);
 #endif
@@ -124,11 +126,24 @@ cuda_lock(GPUCudaLock *lock) {
 static GPU_INLINE void
 cuda_unlock(GPUCudaLock *lock) {
 #if defined(_WIN32) || defined(WIN32)
-  LeaveCriticalSection(lock);
+  ReleaseSRWLockExclusive(lock);
 #else
   pthread_mutex_unlock(lock);
 #endif
 }
+
+/* the process' order between devices. the driver puts a device's streams on a
+ * few queues, where work may stay behind another stream's that has nothing to
+ * do with it. while each waits only for what was given before it, that costs
+ * time and no more. but kernels that wait for each other as they run are given
+ * one after another: a wait for another device that comes between them can
+ * stand before one and be for what stands behind the other. so such kernels
+ * are given under this lock, and so is every wait for another device's event.
+ * taken after a queue's lock or a laneLock, before a timeline's or a stage's */
+void
+cuda_orderLock(void);
+void
+cuda_orderUnlock(void);
 
 static GPU_INLINE GPUDeviceGroupCuda*
 cuda_group(const GPUDeviceGroupEXT *group) {
@@ -167,6 +182,9 @@ cuda_stageCopy(GPUCUDA      *driver,
                CUdeviceptr   dst,
                CUdeviceptr   src,
                uint64_t      size);
+
+GPUResult
+cuda_submitGroup(GPUDeviceGroupEXT *group, const GPUDeviceGroupSubmitInfoEXT *info);
 
 GPUResult
 cuda_createCollective(GPUCollectiveEXT *collective);

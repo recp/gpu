@@ -16,6 +16,8 @@
 
 #include "../group.h"
 
+static GPUCudaLock cudaOrder = CUDA_LOCK_INIT;
+
 static void
 cuda__destroyStage(GPUCudaStage *stage) {
   uint32_t i;
@@ -200,6 +202,50 @@ cuda__peerProperties(GPUDeviceGroupCuda *group, uint32_t first, uint32_t second,
   }
 }
 
+void
+cuda_orderLock(void) {
+  cuda_lock(&cudaOrder);
+}
+
+void
+cuda_orderUnlock(void) {
+  cuda_unlock(&cudaOrder);
+}
+
+/* shaders see each other's stores as they run, and the driver starts what it
+ * is given without being asked again, and gives the next one before the last
+ * is done */
+static bool
+cuda__concurrent(const GPUDeviceGroupEXT *group) {
+  const GPUAdapterCuda *adapter;
+  const char           *blocking;
+  uint32_t              i;
+#if defined(_WIN32) || defined(WIN32)
+  int compute;
+#endif
+
+  if ((blocking = getenv("CUDA_LAUNCH_BLOCKING")) && strcmp(blocking, "0") != 0)
+    return false;
+
+  for (i = 0u; i < group->deviceCount; i++) {
+    adapter = cuda_adapter(group->devices[i]->adapter);
+
+    if (adapter->computeMajor < 7)
+      return false;
+
+#if defined(_WIN32) || defined(WIN32)
+    compute = 0;
+
+    if (adapter->driver->deviceGetAttribute(&compute, CU_DEVICE_ATTRIBUTE_TCC_DRIVER, adapter->device) != CUDA_SUCCESS
+        || compute == 0) {
+      return false;
+    }
+#endif
+  }
+
+  return true;
+}
+
 static void
 cuda_destroyDeviceGroup(GPUDeviceGroupEXT *group) {
   GPUDeviceGroupCuda *native;
@@ -262,6 +308,7 @@ cuda_createDeviceGroup(GPUDeviceGroupEXT *group, const GPUDeviceWorldIdEXT *worl
   native->devices     = devices;
   native->deviceCount = count;
   group->_priv        = native;
+  group->concurrent   = cuda__concurrent(group);
 
   for (i = 0u; i < count; i++) {
     uuids[i] = cuda_adapter(group->devices[i]->adapter)->uuid;
@@ -292,6 +339,7 @@ cuda_getPeerProperties(const GPUDeviceGroupEXT *group,
                        uint32_t                 peer,
                        GPUPeerPropertiesEXT    *outProperties) {
   *outProperties = cuda_group(group)->peers[device * group->deviceCount + peer].properties;
+  outProperties->concurrentAccess = group->concurrent && outProperties->directAccess;
 }
 
 static GPUResult
@@ -396,6 +444,7 @@ cuda_initDeviceGroup(GPUDeviceGroupApi *api) {
   api->getPeerProperties = cuda_getPeerProperties;
   api->createPeerBuffer  = cuda_createPeerBuffer;
   api->createSemaphores  = cuda_createGroupSemaphores;
+  api->submit            = cuda_submitGroup;
   api->createCollective  = cuda_createCollective;
   api->destroyCollective = cuda_destroyCollective;
   api->submitCollective  = cuda_submitCollective;

@@ -51,6 +51,10 @@ typedef struct GPUDeviceGroupApi {
                       const GPUSemaphoreCreateInfo *info,
                       GPUSemaphore *const          *semaphores);
 
+  /* each queue's work is checked and prepared. NULL: no group is concurrent */
+  GPUResult
+  (*submit)(GPUDeviceGroupEXT *group, const GPUDeviceGroupSubmitInfoEXT *info);
+
   /* the plan, the ranks and their scratch are there. NULL: no collectives */
   GPUResult (*createCollective)(GPUCollectiveEXT *collective);
 

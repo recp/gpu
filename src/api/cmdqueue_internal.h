@@ -79,11 +79,23 @@ commandQueueSemaphoresValid(const GPUQueue                *queue,
                             const GPUQueueSemaphoreSignal *signals,
                             uint32_t                       signalCount);
 
-/* a command buffer the backend is about to submit by itself: what
- * GPUQueueSubmit does before it hands one over */
+/* a submit's structure, waits and signals, not yet its command buffers */
 GPU_HIDE
 GPUResult
-commandQueuePrepare(GPUCommandBuffer *cmdb, GPUFence *fence);
+commandQueueCheckSubmitEx(const GPUQueue *queue, const GPUQueueSubmitExInfo *info);
+
+/* command buffers the backend is about to submit by another way than
+ * GPUQueueSubmit: what that does before it hands them over, */
+GPU_HIDE
+GPUResult
+commandQueuePrepare(GPUQueue                *queue,
+                    uint32_t                 commandBufferCount,
+                    GPUCommandBuffer *const *commandBuffers,
+                    GPUFence                *fence);
+/* and back, if they aren't submitted after all. the fence stays reset */
+GPU_HIDE
+void
+commandQueueUnprepare(uint32_t commandBufferCount, GPUCommandBuffer *const *commandBuffers);
 
 /* GPUQueueWaitIdle by an empty command buffer's fence (a backend without a
  * wait of its own, or not one this time) */

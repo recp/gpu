@@ -330,13 +330,19 @@ GPUDestroyCollectiveEXT(GPUCollectiveEXT *collective) {
 
 static void
 collectiveDiscard(GPUCollectiveEXT *collective) {
-  uint32_t i;
+  GPUCollectiveRank *rank;
+  uint32_t           i;
 
   for (i = 0u; i < collective->group->deviceCount; i++) {
-    if (collective->ranks[i].command)
-      (void)collective->group->api->cmdque.discard(collective->ranks[i].command);
+    rank = &collective->ranks[i];
 
-    collective->ranks[i].command = NULL;
+    if (rank->command && rank->command->_submitted)
+      commandQueueUnprepare(1u, &rank->command);
+
+    if (rank->command)
+      (void)collective->group->api->cmdque.discard(rank->command);
+
+    rank->command = NULL;
   }
 }
 
@@ -367,7 +373,7 @@ GPUSubmitCollectiveEXT(GPUCollectiveEXT *collective, const GPUCollectiveRankSubm
     result = GPUAcquireCommandBuffer(rank->info.queue, "gpu collective", &rank->command);
 
     if (result == GPU_OK)
-      result = commandQueuePrepare(rank->command, pRanks ? pRanks[i].fence : NULL);
+      result = commandQueuePrepare(rank->info.queue, 1u, &rank->command, pRanks ? pRanks[i].fence : NULL);
   }
 
   if (result != GPU_OK) {

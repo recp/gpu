@@ -152,6 +152,9 @@ cuda_waitTimeline(GPUCudaTimeline *timeline, CUstream stream, uint64_t value) {
   CUresult              result;
   uint32_t              index;
 
+  if (timeline->deviceCount > 1u)
+    cuda_orderLock();
+
   cuda_lock(&timeline->lock);
   result = value <= timeline->submitted ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 
@@ -168,6 +171,9 @@ cuda_waitTimeline(GPUCudaTimeline *timeline, CUstream stream, uint64_t value) {
   }
 
   cuda_unlock(&timeline->lock);
+
+  if (timeline->deviceCount > 1u)
+    cuda_orderUnlock();
 
   return result;
 }

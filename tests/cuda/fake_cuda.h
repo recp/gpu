@@ -21,7 +21,8 @@
  * time. copies move real memory and kernels are C functions the test gives,
  * so results can be checked; the driver itself checks what a real one leaves
  * to luck: two steps on the same bytes with no order between them, a peer's
- * memory touched without access, a stream used outside its context.
+ * memory touched without access, a stream used outside its context, kernels
+ * that wait for each other where one can't start.
  *
  * its times come from the links' widths and say what overlaps what. they are
  * not a prediction of any device's speed.
@@ -50,6 +51,8 @@ typedef struct FakeTopology {
   double   busBytesPerNs;                                /* a device's bus, each way */
   uint32_t peerLimit;                                    /* 0: none */
   uint32_t copyEngines;                                  /* copies at once on a device, 0: 4 */
+  /* the queues a device's streams share, each done with one thing before the next. 0: as many as streams */
+  uint32_t channels;
   int      computeMajor;                                 /* 0: 9.0 */
   int      computeMinor;
   bool     noManagement; /* NVML isn't there */
@@ -59,6 +62,7 @@ typedef struct FakeAccess {
   uint64_t address;
   uint64_t size;
   bool     write;
+  bool     shared; /* by kernels that run at once, and none of them minds */
 } FakeAccess;
 
 /* one launch: its parameters by value, as the PTX entry declares them */
@@ -72,13 +76,20 @@ typedef struct FakeCall {
   FakeAccess  accesses[FAKE_MAX_ACCESSES];
   uint32_t    accessCount;
   double      nanoseconds; /* its time beside its transfers */
+  double      taking;      /* ... and after it is ready */
 } FakeCall;
 
-/* describe names what the launch reads and writes, before it runs; run does it */
+/* describe names what the launch reads and writes, before it runs; run does
+ * it. of kernels that wait for each other as they run, send is what one gives
+ * the others, once its transfers are done (false: on top of what one of them
+ * hasn't taken yet), and until ready it doesn't end: only a kernel that comes
+ * or a word that the host writes can make it so */
 typedef struct FakeKernel {
   const char *name;
   void (*describe)(FakeCall *call);
   void (*run)(FakeCall *call);
+  bool (*send)(FakeCall *call);
+  bool (*ready)(FakeCall *call);
   uint32_t cluster[3]; /* as if the entry were compiled for one; 0: what its PTX says */
 } FakeKernel;
 
@@ -163,6 +174,14 @@ fakeCudaContext(void);
 /* a rule of that library is broken */
 void
 fakeCudaRefuse(const char *what);
+
+/* the launch after count more is refused */
+void
+fakeCudaFailLaunch(uint32_t count);
+/* called once, right after the next launch of a kernel that waits for others:
+ * what other threads could do before the next of them is given */
+void
+fakeCudaBetween(void (*call)(void *context), void *context);
 
 /* for the collectives library (fake_nccl.c): from now on every world has lost a rank */
 void

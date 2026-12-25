@@ -32,6 +32,7 @@ gpu_add_usl_fixtures(GPU_CUDA_GROUP_USL_FIXTURES ptx group
   "${CMAKE_CURRENT_SOURCE_DIR}/group.usl"
   "${CMAKE_CURRENT_SOURCE_DIR}/launch.usl"
   "${PROJECT_SOURCE_DIR}/benchmarks/device_group.usl"
+  "${CMAKE_CURRENT_SOURCE_DIR}/group_submit.usl"
 )
 set(GPU_USL_FIXTURE_TARGET_CAPS sm_80)
 gpu_add_usl_fixtures(GPU_CUDA_TENSOR_MAP_USL_FIXTURES ptx group
@@ -66,7 +67,10 @@ endfunction()
 
 list(GET GPU_CUDA_GROUP_USL_FIXTURES 0 groupFixture)
 list(GET GPU_CUDA_GROUP_USL_FIXTURES 1 launchFixture)
+list(GET GPU_CUDA_GROUP_USL_FIXTURES 3 submitFixture)
 gpu_add_fake_cuda_test(cuda-device-group device_group.c "${groupFixture}")
+gpu_add_fake_cuda_test(cuda-group-submit group_submit.c "${submitFixture}")
+target_link_libraries(gpu-cuda-group-submit-test PRIVATE Threads::Threads)
 gpu_add_fake_cuda_test(cuda-launch launch.c "${launchFixture}")
 gpu_add_fake_cuda_test(cuda-tensor-map tensor_map.c ${GPU_CUDA_TENSOR_MAP_USL_FIXTURES})
 gpu_add_fake_cuda_test(cuda-collective collective.c "${groupFixture}")

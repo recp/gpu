@@ -250,3 +250,80 @@ GPUCreateGroupSemaphoreEXT(GPUDeviceGroupEXT            *group,
 
   return result;
 }
+
+/* the queues are of the group's devices, and each is there once */
+static bool
+deviceGroupQueuesValid(const GPUDeviceGroupEXT *group, GPUQueue *const *queues, uint32_t count) {
+  uint32_t i;
+  uint32_t j;
+  bool     inOrder;
+
+  inOrder = true;
+
+  for (i = 0u; i < count; i++) {
+    if (!queues[i])
+      return false;
+
+    /* mostly there is one for each device, in the group's order */
+    if ((inOrder = inOrder && i < group->deviceCount && queues[i]->_device == group->devices[i]))
+      continue;
+
+    if (deviceGroupIndex(group, queues[i]->_device) == UINT32_MAX)
+      return false;
+
+    for (j = 0u; j < i; j++) {
+      if (queues[j] == queues[i])
+        return false;
+    }
+  }
+
+  return true;
+}
+
+GPU_EXPORT
+GPUResult
+GPUSubmitDeviceGroupEXT(GPUDeviceGroupEXT *group, const GPUDeviceGroupSubmitInfoEXT *info) {
+  const GPUQueueSubmitExInfo *submit;
+  GPUResult                   result;
+  uint32_t                    i;
+
+  if (!group || !info || !info->ppQueues || !info->pSubmits || info->queueCount == 0u
+      || (info->chain.sType != GPU_STRUCTURE_TYPE_NONE
+          && info->chain.sType != GPU_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO_EXT)
+      || (info->chain.structSize != 0u && info->chain.structSize < sizeof(*info))) {
+    return GPU_ERROR_INVALID_ARGUMENT;
+  }
+
+  if (info->chain.pNext || info->queueCount > GPU_DEVICE_GROUP_MAX_QUEUES || !group->concurrent)
+    return GPU_ERROR_UNSUPPORTED;
+
+  if (!deviceGroupQueuesValid(group, info->ppQueues, info->queueCount))
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  result = GPU_OK;
+
+  for (i = 0u; i < info->queueCount && result == GPU_OK; i++) {
+    result = commandQueueCheckSubmitEx(info->ppQueues[i], &info->pSubmits[i]);
+  }
+
+  if (result != GPU_OK)
+    return result;
+
+  for (i = 0u; i < info->queueCount && result == GPU_OK; i++) {
+    submit = &info->pSubmits[i];
+    result = commandQueuePrepare(info->ppQueues[i],
+                                 submit->commandBufferCount,
+                                 submit->ppCommandBuffers,
+                                 submit->fence);
+  }
+
+  if (result == GPU_OK)
+    return group->api->deviceGroup.submit(group, info);
+
+  /* the last one isn't prepared */
+  for (i--; i-- > 0u;) {
+    commandQueueUnprepare(info->pSubmits[i].commandBufferCount, info->pSubmits[i].ppCommandBuffers);
+  }
+
+  return result;
+}

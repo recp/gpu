@@ -86,7 +86,7 @@ cuda__completionLoop(GPUQueueCuda *queue) {
                        &queue->queue,
                        command->serial);
     finishCommandBuffer(&command->command, cuda_recycleCommand,
-                        result == CUDA_SUCCESS ? GPU_OK : GPU_ERROR_BACKEND_FAILURE);
+                        result == CUDA_SUCCESS ? command->recordResult : GPU_ERROR_BACKEND_FAILURE);
   }
 }
 

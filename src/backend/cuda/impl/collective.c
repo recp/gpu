@@ -605,10 +605,12 @@ cuda_submitCollective(GPUCollectiveEXT *collective, const GPUCollectiveRankSubmi
   GPUResult                ready;
   uint32_t                 finished;
   uint32_t                 i;
+  bool                     local;
 
   plan     = &collective->plan;
   group    = cuda_group(collective->group);
   native   = collective->_priv;
+  local    = !deviceGroupRemote(collective->group);
   ready    = GPU_OK;
   result   = CUDA_SUCCESS;
   finished = 0u;
@@ -627,11 +629,19 @@ cuda_submitCollective(GPUCollectiveEXT *collective, const GPUCollectiveRankSubmi
     if (result == CUDA_SUCCESS) {
       cuda_lock(&group->laneLock);
 
+      /* the library's kernels wait for each other too. a world's order between
+       * processes is its caller's: one here must not wait for another's there */
+      if (local)
+        cuda_orderLock();
+
       if (plan->algorithm == GPU_COLLECTIVE_LIBRARY_EXT) {
         ready = cuda__runLibrary(collective);
       } else {
         result = cuda__runSteps(collective);
       }
+
+      if (local)
+        cuda_orderUnlock();
 
       cuda_unlock(&group->laneLock);
     }

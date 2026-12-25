@@ -229,8 +229,8 @@ writePart(void *context) {
  * rank's dst, once every src is read */
 static bool
 givePhase(FakeWorld *world, FakeRound *round, uint32_t phase) {
+  FakeAccess    access = {0};
   FakeRankCall *call;
-  FakeAccess    access;
   FakePart     *part;
   CUcontext     context;
   uint32_t      rank;

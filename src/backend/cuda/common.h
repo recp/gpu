@@ -267,7 +267,8 @@ struct GPUCommandCuda {
   uint32_t                copyCapacity;
   uint32_t                paramDataCount;
   uint32_t                paramDataCapacity;
-  GPUResult               recordResult;
+  GPUResult               recordResult; /* or the submit's, for its fence */
+  bool                    staged;       /* a copy goes through host memory */
   bool                    pending;
   uint8_t                 boundParams[CUDA_MAX_PARAM_DATA_BYTES];
 };

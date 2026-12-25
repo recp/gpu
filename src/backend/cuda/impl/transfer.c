@@ -32,12 +32,16 @@ cuda_copy(GPUCUDA           *driver,
   if (!stage)
     return driver->memcpyAsync(dst, src, (size_t)size, lane->stream);
 
-  if ((result = driver->eventRecord(lane->order, lane->stream)) != CUDA_SUCCESS
-      || (result = driver->streamWaitEvent(stage->outStream, lane->order, 0u)) != CUDA_SUCCESS) {
-    return result;
+  cuda_orderLock();
+
+  if ((result = driver->eventRecord(lane->order, lane->stream)) == CUDA_SUCCESS
+      && (result = driver->streamWaitEvent(stage->outStream, lane->order, 0u)) == CUDA_SUCCESS) {
+    result = cuda_stageCopy(driver, lane->stream, stage, dst, src, size);
   }
 
-  return cuda_stageCopy(driver, lane->stream, stage, dst, src, size);
+  cuda_orderUnlock();
+
+  return result;
 }
 
 CUresult
@@ -173,6 +177,7 @@ cuda_copyBufferToBuffer(GPUTransferPassEncoder    *pass,
   }
 
   cuda_forgetContents(dstNative);
+  command->staged     = command->staged || stage;
   copy->stage         = stage;
   copy->dst           = dstNative->address + region->dstOffset;
   copy->src           = srcNative->address + region->srcOffset;

@@ -20,7 +20,8 @@
 #include "device_internal.h"
 
 enum {
-  GPU_DEVICE_GROUP_MAX_DEVICES = 64u
+  GPU_DEVICE_GROUP_MAX_DEVICES = 64u,
+  GPU_DEVICE_GROUP_MAX_QUEUES  = 128u /* of one submit */
 };
 
 struct GPUDeviceGroupEXT {
@@ -29,6 +30,7 @@ struct GPUDeviceGroupEXT {
   uint32_t   deviceCount;
   uint32_t   rankCount; /* its world's; without one its own */
   uint32_t   firstRank;
+  bool       concurrent; /* what is given to a device starts by itself, and beside what runs there */
   GPUDevice *devices[];
 };
 

@@ -56,6 +56,8 @@ typedef struct GPUPeerPropertiesEXT {
   bool                  directAccess;    /* shaders and copies reach the memory itself; otherwise copies only, which
                                           * go through host memory */
   bool                  atomics;         /* shader atomics on the peer's memory are atomic to every device */
+  bool                  concurrentAccess; /* shaders of the two can wait for each other's stores as they run:
+                                           * GPUSubmitDeviceGroupEXT */
 } GPUPeerPropertiesEXT;
 
 typedef struct GPUDeviceGroupCreateInfoEXT {
@@ -139,6 +141,33 @@ GPUResult
 GPUCreateGroupSemaphoreEXT(GPUDeviceGroupEXT            *group,
                            const GPUSemaphoreCreateInfo *info,
                            GPUSemaphore                **outSemaphores);
+
+typedef struct GPUDeviceGroupSubmitInfoEXT {
+  GPUChainedStruct            chain;
+  GPUQueue            *const *ppQueues; /* of the group's devices, each queue once */
+  const GPUQueueSubmitExInfo *pSubmits; /* one for each queue, as GPUQueueSubmitEx takes it */
+  uint32_t                    queueCount;
+} GPUDeviceGroupSubmitInfoEXT;
+
+/* gives several queues their work at once, for shaders that wait for each
+ * other as they run. submitted one queue after another, some of those could
+ * end up behind work that waits for the others, and none would ever finish.
+ * all the queues' waits come first. then the dispatches in turns: the first of
+ * each queue, the second of each, and so on, each with the copies recorded
+ * before it. last the signals, in the order of the queues.
+ * a dispatch may wait for what those of its own turn and of earlier ones store,
+ * between devices with concurrentAccess and between queues of one device. all
+ * that wait on a device at a time must fit on it together, and leave room for
+ * what they wait for there.
+ * GPU_ERROR_UNSUPPORTED: the group has no concurrentAccess, or a copy goes
+ * through host memory.
+ * a device can refuse a dispatch when others are already running. then the
+ * error is returned while they still do, and the fences come with an error
+ * once they are done. shaders that wait for the refused one don't end by
+ * themselves: have them look at a word that the host sets after an error. */
+GPU_EXPORT
+GPUResult
+GPUSubmitDeviceGroupEXT(GPUDeviceGroupEXT *group, const GPUDeviceGroupSubmitInfoEXT *info);
 
 #ifdef __cplusplus
 }

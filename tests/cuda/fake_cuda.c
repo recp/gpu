@@ -20,6 +20,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <pthread.h>
+#include <time.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,8 @@ enum {
   FAKE_MAX_STREAMS    = 1024,
   FAKE_MAX_FLOWS      = FAKE_MAX_ACCESSES,
   FAKE_MAX_KERNELS    = 64,
+  FAKE_MAX_CHANNELS   = 32,
+  FAKE_PATIENCE_MS    = 2000, /* for a word of the host's that a kernel looks at */
   FAKE_CONTEXT_STACK  = 16,
   FAKE_ERROR_NOT_INIT = 3,
   FAKE_INVALID_DEVICE = 101,
@@ -120,6 +123,7 @@ struct FakeStreamOp {
   FakeStreamOp     *next;
   FakeStreamOp     *previous; /* on its stream */
   FakeStreamOp     *after;    /* a wait's record */
+  FakeStreamOp     *behind;   /* what is before it on the queue its stream shares */
   FakeStream       *stream;
   const FakeKernel *kernel;
   void (*work)(void *context); /* another library's */
@@ -134,6 +138,8 @@ struct FakeStreamOp {
   uint32_t          logIndex;
   uint32_t          streamIndex;
   bool              started;
+  bool              sent;
+  bool              ready;
   bool              done;
 };
 
@@ -143,6 +149,7 @@ typedef struct FakeTouch {
   uint32_t stream;
   uint32_t clock;
   bool     write;
+  bool     shared;
 } FakeTouch;
 
 static struct {
@@ -157,6 +164,7 @@ static struct {
   FakeStreamOp   *head;
   FakeStreamOp   *tail;
   FakeStreamOp   *first;   /* the first not done yet */
+  FakeStreamOp   *channels[FAKE_MAX_DEVICES][FAKE_MAX_CHANNELS]; /* the last on each */
   FakeStreamOp  **running;
   FakeEvent     **events;
   FakeOp         *log;
@@ -165,6 +173,9 @@ static struct {
   double          hostNow; /* the thread's that gives them work */
   pthread_mutex_t lock;
   pthread_cond_t  done;
+  void          (*between)(void *context);
+  void           *betweenContext;
+  uint32_t        failLaunch; /* 0: none, 1: the next */
   uint32_t        kernelCount;
   uint32_t        runningCount;
   uint32_t        runningCapacity;
@@ -317,6 +328,7 @@ fakeReaches(const FakeContext *context, const FakeAllocation *allocation) {
 static void*
 fakeAllocate(size_t size, int device, bool portable) {
   FakeAllocation *allocation;
+  size_t          i;
 
   if (!(allocation = calloc(1, sizeof(*allocation))) || posix_memalign((void **)&allocation->base, 4096u, size) != 0) {
     free(allocation);
@@ -324,6 +336,12 @@ fakeAllocate(size_t size, int device, bool portable) {
   }
 
   memset(allocation->base, 0xcd, size);
+
+  /* what was there before can look like anything: like the first of a count, too */
+  for (i = 12u; i + sizeof(uint32_t) <= size; i += 16u) {
+    memcpy(allocation->base + i, &(uint32_t){1u}, sizeof(uint32_t));
+  }
+
   allocation->size     = size;
   allocation->device   = device;
   allocation->portable = portable;
@@ -338,6 +356,8 @@ fakeAllocate(size_t size, int device, bool portable) {
   return allocation->base;
 }
 
+static void
+fakeRunFor(const FakeStream *stream, const FakeEvent *event);
 static void
 fakeRunLocked(void);
 
@@ -531,6 +551,7 @@ fakeSettle(void) {
 
     for (op = fake.first; op && op->submitted <= fake.now; op = op->next) {
       if (op->started || (op->previous && !op->previous->done) || (op->after && !op->after->done)
+          || (op->behind && !op->behind->done)
           || (fake.log[op->logIndex].kind == FAKE_OP_COPY
               && fake.copying[op->stream->context->device] == fake.topology.copyEngines)) {
         continue;
@@ -543,12 +564,31 @@ fakeSettle(void) {
     for (i = 0u; i < fake.runningCount;) {
       op = fake.running[i];
 
-      if (op->minEnd <= fake.now && !fakeFlowing(op)) {
-        fakeFinishOp(i);
-        moved = true;
-      } else {
+      if (op->minEnd > fake.now || fakeFlowing(op)) {
         i++;
+        continue;
       }
+
+      if (op->kernel && op->kernel->send && !op->sent) {
+        if (!op->kernel->send(&op->call))
+          fakeError("%s on stream %u sends on top of what isn't taken yet", op->kernel->name, op->streamIndex);
+
+        op->sent = true;
+        moved    = true;
+      }
+
+      if (op->kernel && op->kernel->ready && !op->ready) {
+        if ((op->ready = op->kernel->ready(&op->call))) {
+          op->minEnd = fake.now + op->call.taking;
+          moved      = true;
+        }
+
+        i++;
+        continue;
+      }
+
+      fakeFinishOp(i);
+      moved = true;
     }
   } while (moved);
 }
@@ -606,20 +646,28 @@ fakeAdvance(void) {
   return true;
 }
 
-static void
-fakeRunLocked(void) {
+/* locked: everything there is, as far as it gets. false: some of it stays */
+static bool
+fakeRunSome(void) {
   FakeStreamOp *op;
-  FakeStreamOp *next;
-  uint32_t      i;
-
-  if (!fake.head)
-    return;
 
   fake.first = fake.head;
 
   do {
     fakeSettle();
   } while (fakeAdvance());
+
+  for (op = fake.head; op && op->done; op = op->next) {}
+
+  return !op;
+}
+
+/* locked: what comes after was given by a host that saw all of this done */
+static void
+fakeForget(void) {
+  FakeStreamOp *op;
+  FakeStreamOp *next;
+  uint32_t      i;
 
   for (i = 0u; i < fake.eventCount; i++) {
     fake.events[i]->op = NULL;
@@ -628,8 +676,11 @@ fakeRunLocked(void) {
   for (op = fake.head; op; op = next) {
     next = op->next;
 
-    if (!op->done)
-      fakeError("a stream never gets past its wait");
+    if (!op->done) {
+      fakeError(op->started ? "%s on stream %u waits for what never comes" : "%s on stream %u never starts",
+                op->kernel ? op->kernel->name : "a step",
+                op->streamIndex);
+    }
 
     if (op->stream)
       op->stream->last = NULL;
@@ -639,12 +690,47 @@ fakeRunLocked(void) {
     free(op);
   }
 
-  /* what comes after was given by a host that saw all of this done */
   fake.head         = NULL;
   fake.tail         = NULL;
   fake.runningCount = 0u;
   fake.touchCount   = 0u;
+  memset(fake.channels, 0, sizeof(fake.channels));
+  memset(fake.copying, 0, sizeof(fake.copying));
   pthread_cond_broadcast(&fake.done);
+}
+
+/* locked: until what stream or event was given is done, or with both NULL
+ * everything. what doesn't end gets some time for the host to end it, and is
+ * an error then */
+static void
+fakeRunFor(const FakeStream *stream, const FakeEvent *event) {
+  struct timespec until;
+  uint32_t        waited;
+
+  for (waited = 0u; fake.head; waited++) {
+    if (fakeRunSome() || waited == FAKE_PATIENCE_MS) {
+      fakeForget();
+      return;
+    }
+
+    if ((stream && (!stream->last || stream->last->done)) || (event && (!event->op || event->op->done)))
+      return;
+
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += 1000000;
+
+    if (until.tv_nsec >= 1000000000) {
+      until.tv_nsec -= 1000000000;
+      until.tv_sec++;
+    }
+
+    (void)pthread_cond_timedwait(&fake.done, &fake.lock, &until);
+  }
+}
+
+static void
+fakeRunLocked(void) {
+  fakeRunFor(NULL, NULL);
 }
 
 FAKE_API
@@ -739,7 +825,8 @@ fakeTouch(FakeStreamOp *op, const FakeAccess *access) {
     touch = &fake.touches[i];
 
     if (touch->begin < end && begin < touch->end && (touch->write || access->write)
-        && touch->stream != op->streamIndex && op->clock[touch->stream] < touch->clock) {
+        && !(touch->shared && access->shared) && touch->stream != op->streamIndex
+        && op->clock[touch->stream] < touch->clock) {
       fakeError("%s of %llu bytes on stream %u races a %s on stream %u",
                 access->write ? "a write" : "a read",
                 (unsigned long long)access->size,
@@ -761,14 +848,16 @@ fakeTouch(FakeStreamOp *op, const FakeAccess *access) {
   touch->stream = op->streamIndex;
   touch->clock  = op->clock[op->streamIndex];
   touch->write  = access->write;
+  touch->shared = access->shared;
 }
 
 /* locked. after: a wait's record */
 static FakeStreamOp*
 fakeGive(FakeStream *stream, FakeOpKind kind, FakeStreamOp *after) {
-  FakeStreamOp *op;
-  FakeOp       *log;
-  uint32_t      i;
+  FakeStreamOp **channel;
+  FakeStreamOp  *op;
+  FakeOp        *log;
+  uint32_t       i;
 
   op        = calloc(1, sizeof(*op));
   op->clock = malloc(FAKE_MAX_STREAMS * sizeof(*op->clock));
@@ -796,6 +885,12 @@ fakeGive(FakeStream *stream, FakeOpKind kind, FakeStreamOp *after) {
   op->previous    = stream->last;
   op->after       = after;
   stream->last    = op;
+
+  if (fake.topology.channels > 0u) {
+    channel    = &fake.channels[stream->context->device][stream->index % fake.topology.channels];
+    op->behind = *channel;
+    *channel   = op;
+  }
 
   if (fake.tail) {
     fake.tail->next = op;
@@ -1102,10 +1197,9 @@ cuStreamDestroy_v2(CUstream stream) {
 FAKE_API
 CUresult
 cuStreamSynchronize(CUstream stream) {
-  (void)stream;
   pthread_mutex_lock(&fake.lock);
   fake.slowCalls++;
-  fakeRunLocked();
+  fakeRunFor(stream, NULL);
   pthread_mutex_unlock(&fake.lock);
 
   return CUDA_SUCCESS;
@@ -1202,11 +1296,11 @@ CUresult
 cuEventSynchronize(CUevent event) {
   pthread_mutex_lock(&fake.lock);
 
-  while (event->op) {
+  while (event->op && !event->op->done) {
     if (fake.hold) {
       pthread_cond_wait(&fake.done, &fake.lock);
     } else {
-      fakeRunLocked();
+      fakeRunFor(NULL, event);
     }
   }
 
@@ -1221,7 +1315,7 @@ cuEventQuery(CUevent event) {
   CUresult result;
 
   pthread_mutex_lock(&fake.lock);
-  result = event->op ? FAKE_NOT_READY : CUDA_SUCCESS;
+  result = event->op && !event->op->done ? FAKE_NOT_READY : CUDA_SUCCESS;
   pthread_mutex_unlock(&fake.lock);
 
   return result;
@@ -1275,7 +1369,11 @@ cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t size) {
   FakeAllocation *allocation;
 
   pthread_mutex_lock(&fake.lock);
-  fakeRunLocked();
+
+  /* a kernel that still runs can be waiting for just this */
+  if (fakeRunSome())
+    fakeForget();
+
   allocation = fakeFind(dst, size);
 
   if (!allocation || !fakeCurrent() || !fakeReaches(fakeCurrent(), allocation)) {
@@ -1285,6 +1383,7 @@ cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t size) {
   }
 
   memcpy((void *)(uintptr_t)dst, src, size);
+  pthread_cond_broadcast(&fake.done);
   pthread_mutex_unlock(&fake.lock);
 
   return CUDA_SUCCESS;
@@ -1713,6 +1812,8 @@ fakeLaunch(const FakeEntry *entry,
   const FakeKernel *kernel;
   FakeStreamOp     *op;
   uint8_t          *data;
+  void            (*between)(void *context);
+  void             *context;
   size_t            size;
   uint32_t          i;
 
@@ -1737,6 +1838,11 @@ fakeLaunch(const FakeEntry *entry,
       pthread_mutex_unlock(&fake.lock);
       return CUDA_ERROR_INVALID_VALUE;
     }
+  }
+
+  if (fake.failLaunch > 0u && --fake.failLaunch == 0u) {
+    pthread_mutex_unlock(&fake.lock);
+    return CUDA_ERROR_OUT_OF_MEMORY;
   }
 
   kernel = NULL;
@@ -1784,9 +1890,38 @@ fakeLaunch(const FakeEntry *entry,
   }
 
   fakeKernelFlows(op);
+  between = NULL;
+  context = NULL;
+
+  if (kernel->ready) {
+    between      = fake.between;
+    context      = fake.betweenContext;
+    fake.between = NULL;
+  }
+
   pthread_mutex_unlock(&fake.lock);
 
+  if (between)
+    between(context);
+
   return CUDA_SUCCESS;
+}
+
+FAKE_API
+void
+fakeCudaFailLaunch(uint32_t count) {
+  pthread_mutex_lock(&fake.lock);
+  fake.failLaunch = count + 1u;
+  pthread_mutex_unlock(&fake.lock);
+}
+
+FAKE_API
+void
+fakeCudaBetween(void (*call)(void *context), void *context) {
+  pthread_mutex_lock(&fake.lock);
+  fake.between        = call;
+  fake.betweenContext = context;
+  pthread_mutex_unlock(&fake.lock);
 }
 
 FAKE_API

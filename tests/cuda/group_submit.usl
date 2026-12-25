@@ -1,0 +1,28 @@
+struct Round {
+  count: uint
+  turn:  uint /* where in the inboxes: a value for each and the round's number, as often as there are ranks */
+  round: uint
+}
+
+/* a kernel of a ring, for group_submit.c: it sends its values and the round's
+ * number to the next one's inbox, waits until the number is in its own, or the
+ * host says stop, and adds what came. there it is a C function; this only
+ * gives it its parameters, and doesn't wait */
+kern(64) meet(values: [float] #buffer(0) #group(0),
+              inbox: [float] #buffer(1) #group(0),
+              stop: [uint] #buffer(2) #group(0),
+              inout outbox: [float] #buffer(3) #group(0),
+              inout output: [float] #buffer(4) #group(0),
+              push: Round #push_constant,
+              globalId: uint #global_id) {
+  if globalId < push.count && stop[0] == 0u {
+    let place = push.turn * (push.count + 1u)
+
+    outbox[place + globalId] = values[globalId]
+    output[globalId]         = values[globalId] + inbox[place + globalId]
+
+    if globalId == 0u {
+      outbox[place + push.count] = float(push.round)
+    }
+  }
+}

@@ -618,10 +618,48 @@ commandQueueSemaphoresValid(const GPUQueue                *queue,
 
 GPU_HIDE
 GPUResult
-commandQueuePrepare(GPUCommandBuffer *cmdb, GPUFence *fence) {
+commandQueuePrepare(GPUQueue                *queue,
+                    uint32_t                 commandBufferCount,
+                    GPUCommandBuffer *const *commandBuffers,
+                    GPUFence                *fence) {
   GPUApi *api;
 
-  return prepareQueueSubmit(cmdb->_queue, 1u, &cmdb, fence, &api);
+  return prepareQueueSubmit(queue, commandBufferCount, commandBuffers, fence, &api);
+}
+
+GPU_HIDE
+void
+commandQueueUnprepare(uint32_t commandBufferCount, GPUCommandBuffer *const *commandBuffers) {
+  GPUCommandBuffer *lastCmdb;
+  uint32_t          i;
+
+  lastCmdb = commandBuffers[commandBufferCount - 1u];
+
+  /* the frame's other work doesn't wait for this */
+  gpu_signalFence(lastCmdb->_transientFence, GPU_OK);
+  lastCmdb->_transientFence = NULL;
+  lastCmdb->_submitFence    = NULL;
+
+  for (i = 0u; i < commandBufferCount; i++) {
+    commandBuffers[i]->_submitted = false;
+  }
+}
+
+GPU_HIDE
+GPUResult
+commandQueueCheckSubmitEx(const GPUQueue *queue, const GPUQueueSubmitExInfo *info) {
+  if (info->chain.sType != GPU_STRUCTURE_TYPE_NONE
+      && info->chain.sType != GPU_STRUCTURE_TYPE_QUEUE_SUBMIT_EX_INFO) {
+    return GPU_ERROR_INVALID_ARGUMENT;
+  }
+
+  if (info->chain.structSize != 0u && info->chain.structSize < sizeof(*info))
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  if (!commandQueueSemaphoresValid(queue, info->pWaits, info->waitCount, info->pSignals, info->signalCount))
+    return GPU_ERROR_INVALID_ARGUMENT;
+
+  return info->chain.pNext ? GPU_ERROR_UNSUPPORTED : GPU_OK;
 }
 
 GPU_EXPORT
@@ -636,23 +674,8 @@ GPUQueueSubmitEx(GPUQueue                   *__restrict cmdq,
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
-  if (info->chain.sType != GPU_STRUCTURE_TYPE_NONE
-      && info->chain.sType != GPU_STRUCTURE_TYPE_QUEUE_SUBMIT_EX_INFO) {
-    return GPU_ERROR_INVALID_ARGUMENT;
-  }
-
-  if (info->chain.structSize != 0 && info->chain.structSize < sizeof(*info)) {
-    return GPU_ERROR_INVALID_ARGUMENT;
-  }
-
-  if ((info->waitCount > 0u && !info->pWaits)
-      || (info->signalCount > 0u && !info->pSignals)) {
-    return GPU_ERROR_INVALID_ARGUMENT;
-  }
-
-  if (info->chain.pNext) {
-    return GPU_ERROR_UNSUPPORTED;
-  }
+  if ((result = commandQueueCheckSubmitEx(cmdq, info)) != GPU_OK)
+    return result;
 
   if (info->waitCount == 0u && info->signalCount == 0u) {
     baseInfo = (GPUQueueSubmitInfo){0};
@@ -671,9 +694,6 @@ GPUQueueSubmitEx(GPUQueue                   *__restrict cmdq,
       || info->signalCount > GPU_SUBMIT_EX_MAX_SEMAPHORES) {
     return GPU_ERROR_UNSUPPORTED;
   }
-
-  if (!commandQueueSemaphoresValid(cmdq, info->pWaits, info->waitCount, info->pSignals, info->signalCount))
-    return GPU_ERROR_INVALID_ARGUMENT;
 
   if (!(api = commandQueueApi(cmdq)) || !api->cmdque.submitEx) {
     return GPU_ERROR_UNSUPPORTED;
