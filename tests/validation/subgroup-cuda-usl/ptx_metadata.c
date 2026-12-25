@@ -87,7 +87,7 @@ validate_contract(const GPUShaderLibrary *library) {
          && ptx_count(ptx, "vote.sync.ballot.b32") == 1u
          && ptx_count(ptx, "shfl.sync.bfly.b32") ==
            (GPU_PTX_SUBGROUP_RELATIVE ? 0u : 1u)
-         && ptx_count(ptx, "shfl.sync.down.b32") ==
+         && ptx_count(ptx, "shfl.sync.idx.b32") ==
            (GPU_PTX_SUBGROUP_RELATIVE ? 1u : 0u)
          && ptx_count(ptx, "selp.u32") ==
            (GPU_PTX_SUBGROUP_RELATIVE ? 1u : 0u)

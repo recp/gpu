@@ -59,11 +59,12 @@ validate_contract(const GPUShaderLibrary *library) {
          && strstr(ptx, "atom.shared.max.u32")
          && strstr(ptx, "atom.shared.exch.b32")
          && strstr(ptx, "atom.shared.cas.b32")
-         && strstr(ptx, "atom.shared.or.b32")
+         && strstr(ptx, "ld.relaxed.cta.shared.b32")
+         && strstr(ptx, "st.relaxed.cta.shared.b32")
          && strstr(ptx, "atom.global.add.u32")
          && strstr(ptx, "atom.global.exch.b32")
          && strstr(ptx, "atom.global.cas.b32")
-         && strstr(ptx, "atom.global.or.b32")
+         && strstr(ptx, "ld.relaxed.gpu.global.b32")
          /* two workgroup barriers and the storage barrier: on sm_70 bar.sync
           * orders global memory too, so the storage barrier is a bar.sync
           * right after the second one, with no membar */
