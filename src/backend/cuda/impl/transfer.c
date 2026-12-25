@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
-/* buffer copies as commands on the queue's stream, between any of a group's
- * devices: straight where the queue's device reaches both ends, through
- * pinned host memory (GPUCudaStage) where it doesn't */
+/* copies as commands on the queue's stream: of buffers between any of a group's
+ * devices, straight where the queue's device reaches both ends, through pinned
+ * host memory (GPUCudaStage) where it doesn't, and of buffers to textures */
 
 #include "../group.h"
 
@@ -179,10 +179,105 @@ cuda_copyBufferToBuffer(GPUTransferPassEncoder    *pass,
   cuda_forgetContents(dstNative);
   command->staged     = command->staged || stage;
   copy->stage         = stage;
+  copy->array         = NULL;
   copy->dst           = dstNative->address + region->dstOffset;
   copy->src           = srcNative->address + region->srcOffset;
   copy->size          = region->sizeBytes;
   copy->dispatchIndex = command->dispatchCount;
+}
+
+static void
+cuda_copyBufferToTexture(GPUTransferPassEncoder           *pass,
+                         GPUBuffer                        *src,
+                         GPUTexture                       *dst,
+                         const GPUBufferTextureCopyRegion *region) {
+  const GPUTextureSubresourceRegion *target;
+  GPUCommandCuda                    *command;
+  GPUDevice                         *device;
+  GPUBufferCuda                     *srcNative;
+  GPUTextureCuda                    *dstNative;
+  GPUCopyCuda                       *copy;
+  CUarray                            array;
+  CUresult                           result;
+  bool                               volume;
+
+  command   = pass->_priv;
+  device    = command->owner->queue._device;
+  srcNative = src->_priv;
+  dstNative = dst->_priv;
+  target    = &region->texture;
+  volume    = dst->dimension == GPU_TEXTURE_DIMENSION_3D;
+
+  if (src->device != device || dst->device != device || target->texture.aspect != GPU_TEXTURE_ASPECT_ALL) {
+    command->recordResult = GPU_ERROR_INVALID_ARGUMENT;
+    return;
+  }
+
+  if (srcNative->group && !srcNative->host
+      && !cuda_reaches(srcNative->group, deviceGroupIndex(srcNative->group->group, device), srcNative->owner)) {
+    command->recordResult = GPU_ERROR_UNSUPPORTED;
+    return;
+  }
+
+  if (cuda_push(command->owner->driver, command->owner->context) != GPU_OK) {
+    command->recordResult = GPU_ERROR_BACKEND_FAILURE;
+    return;
+  }
+
+  result = cuda_textureLevel(dstNative, target->texture.mipLevel, &array);
+  cuda_pop(command->owner->driver);
+
+  if (result != CUDA_SUCCESS) {
+    cuda_report(device, result, "texture copy");
+    command->recordResult = GPU_ERROR_BACKEND_FAILURE;
+    return;
+  }
+
+  if (!(copy = cuda__newCopy(command))) {
+    command->recordResult = GPU_ERROR_OUT_OF_MEMORY;
+    return;
+  }
+
+  copy->stage         = NULL;
+  copy->array         = array;
+  copy->fromHost      = srcNative->host != NULL;
+  copy->src           = (copy->fromHost ? (CUdeviceptr)(uintptr_t)srcNative->host : srcNative->address)
+                        + region->bufferOffset;
+  copy->dispatchIndex = command->dispatchCount;
+  copy->rowPitch      = region->bytesPerRow;
+  copy->imageRows     = region->rowsPerImage ? region->rowsPerImage : target->height;
+  copy->origin[0]     = target->texture.x * dstNative->format.bytesPerTexel;
+  copy->origin[1]     = target->texture.y;
+  copy->origin[2]     = volume ? target->texture.z : target->texture.baseArrayLayer;
+  copy->extent[0]     = target->width * dstNative->format.bytesPerTexel;
+  copy->extent[1]     = target->height;
+  copy->extent[2]     = volume ? target->depth : target->layerCount;
+}
+
+CUresult
+cuda_copyRegion(GPUCUDA *driver, CUstream stream, const GPUCopyCuda *copy) {
+  CUDA_MEMCPY3D region = {0};
+
+  if (copy->fromHost) {
+    region.srcMemoryType = CU_MEMORYTYPE_HOST;
+    region.srcHost       = (const void *)(uintptr_t)copy->src;
+  } else {
+    region.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+    region.srcDevice     = copy->src;
+  }
+
+  region.srcPitch      = copy->rowPitch;
+  region.srcHeight     = copy->imageRows;
+  region.dstMemoryType = CU_MEMORYTYPE_ARRAY;
+  region.dstArray      = copy->array;
+  region.dstXInBytes   = copy->origin[0];
+  region.dstY          = copy->origin[1];
+  region.dstZ          = copy->origin[2];
+  region.WidthInBytes  = copy->extent[0];
+  region.Height        = copy->extent[1];
+  region.Depth         = copy->extent[2];
+
+  return driver->memcpy3DAsync(&region, stream);
 }
 
 static void
@@ -192,7 +287,8 @@ cuda_endTransferPass(GPUTransferPassEncoder *pass) {
 
 void
 cuda_initTransfer(GPURenderPassApi *api) {
-  api->beginTransferPass  = cuda_beginTransferPass;
-  api->copyBufferToBuffer = cuda_copyBufferToBuffer;
-  api->endTransferPass    = cuda_endTransferPass;
+  api->beginTransferPass   = cuda_beginTransferPass;
+  api->copyBufferToBuffer  = cuda_copyBufferToBuffer;
+  api->copyBufferToTexture = cuda_copyBufferToTexture;
+  api->endTransferPass     = cuda_endTransferPass;
 }

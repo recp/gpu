@@ -186,6 +186,10 @@ cuda_copy(GPUCUDA           *driver,
           uint64_t           size);
 /* through stage, as soon as what stage->outStream was given is done; stream
  * comes after it. one copy leaves the source while the last one still arrives */
+/* a buffer's region to a texture */
+CUresult
+cuda_copyRegion(GPUCUDA *driver, CUstream stream, const GPUCopyCuda *copy);
+
 CUresult
 cuda_stageCopy(GPUCUDA      *driver,
                CUstream      stream,

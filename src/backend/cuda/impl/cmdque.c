@@ -49,7 +49,8 @@ cuda__launchCopies(GPUQueueCuda *queue, GPUCommandCuda *command, uint32_t dispat
   while (result == CUDA_SUCCESS && *copyIndex < command->copyCount
          && command->copies[*copyIndex].dispatchIndex <= dispatchIndex) {
     copy   = &command->copies[(*copyIndex)++];
-    result = cuda_copy(queue->driver, &lane, copy->stage, copy->dst, copy->src, copy->size);
+    result = copy->array ? cuda_copyRegion(queue->driver, queue->stream, copy)
+                         : cuda_copy(queue->driver, &lane, copy->stage, copy->dst, copy->src, copy->size);
   }
 
   return result;
@@ -195,10 +196,12 @@ cuda__queuePending(GPUQueueCuda *queue, GPUCommandCuda *command) {
   queue->pendingCount++;
 }
 
-/* under the queue lock, so the queue's serials follow its stream order */
+/* under the queue lock, so the queue's serials follow its stream order. the
+ * command's comes after the writes', and its end after theirs */
 static void
 cuda__submitted(GPUQueueCuda *queue, GPUCommandCuda *command) {
-  command->serial = 0u;
+  queue->writeSerial = 0u;
+  command->serial    = 0u;
   gpuRetireSubmitted(&cuda_device(queue->queue._device)->retire,
                      &queue->queue,
                      &command->serial);
@@ -356,6 +359,8 @@ cuda_queueStart(GPUQueueCuda *queue, const GPUCollectiveRankSubmitEXT *submit, C
   cuda_queueLock(queue);
 
   if ((result = queue->driver->ctxPushCurrent(queue->context)) == CUDA_SUCCESS) {
+    (void)cuda_closeUploads(queue);
+
     if (submit && submit->waitCount > 0u)
       result = cuda__waitSemaphores(queue, submit->pWaits, submit->waitCount);
 
@@ -532,6 +537,7 @@ cuda_commitCommandBuffer(GPUCommandBuffer *__restrict cmdb) {
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
+  (void)cuda_closeUploads(queue);
   result = cuda__launchCommand(queue, command);
 
   if (result == CUDA_SUCCESS) {
@@ -555,6 +561,44 @@ cuda_commitCommandBuffer(GPUCommandBuffer *__restrict cmdb) {
   cuda_queueUnlock(queue);
 
   return GPU_OK;
+}
+
+void
+cuda_endWrites(GPUDeviceCuda *native) {
+  const GPURetireQueue *retire;
+  GPUCommandBuffer     *command;
+  uint64_t              given;
+  uint32_t              i;
+
+  for (i = 0u; i < native->queueCount; i++) {
+    retire = &native->queues[i].queue._retire;
+    given  = gpuRetireLoad(&retire->given);
+
+    if (given > gpuRetireLoad(&retire->submitted) && given > gpuRetireLoad(&retire->done)
+        && (command = cuda_newCommandBuffer(&native->queues[i].queue, NULL, NULL, NULL))) {
+      (void)cuda_commitCommandBuffer(command);
+    }
+  }
+}
+
+/* the API's lock: a thread's uploads and submits of several calls stay together */
+
+static void
+cuda_lockQueue(GPUQueue *queue) {
+#if defined(_WIN32) || defined(WIN32)
+  EnterCriticalSection(&cuda_queue(queue)->submitLock);
+#else
+  pthread_mutex_lock(&cuda_queue(queue)->submitLock);
+#endif
+}
+
+static void
+cuda_unlockQueue(GPUQueue *queue) {
+#if defined(_WIN32) || defined(WIN32)
+  LeaveCriticalSection(&cuda_queue(queue)->submitLock);
+#else
+  pthread_mutex_unlock(&cuda_queue(queue)->submitLock);
+#endif
 }
 
 static GPUResult
@@ -650,6 +694,7 @@ cuda_submitEx(GPUQueue                   *queueHandle,
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
+  (void)cuda_closeUploads(queue);
   result = cuda__waitSemaphores(queue, info->pWaits, info->waitCount);
 
   for (i = 0u; i < info->commandBufferCount && result == CUDA_SUCCESS; i++) {
@@ -851,7 +896,9 @@ cuda_submitGroup(GPUDeviceGroupEXT *group, const GPUDeviceGroupSubmitInfoEXT *in
     submit = &info->pSubmits[i];
     failed = i;
 
-    if (submit->waitCount > 0u && (result = queue->driver->ctxPushCurrent(queue->context)) == CUDA_SUCCESS) {
+    if ((submit->waitCount > 0u || queue->uploads.open)
+        && (result = queue->driver->ctxPushCurrent(queue->context)) == CUDA_SUCCESS) {
+      (void)cuda_closeUploads(queue);
       result = cuda__waitSemaphores(queue, submit->pWaits, submit->waitCount);
       cuda_pop(queue->driver);
     }
@@ -890,4 +937,6 @@ cuda_initQueue(GPUCommandQueueApi *api) {
   api->createSemaphore         = cuda_createSemaphore;
   api->destroySemaphore        = cuda_destroySemaphore;
   api->submitEx                = cuda_submitEx;
+  api->lock                    = cuda_lockQueue;
+  api->unlock                  = cuda_unlockQueue;
 }

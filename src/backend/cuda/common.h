@@ -54,7 +54,16 @@ enum {
   CUDA_TENSOR_BATCH_NUMBERS          = 2u, /* more, for a matrix of a batch */
   CUDA_MAX_TENSOR_MAP_NUMBERS        = CUDA_TENSOR_MAP_NUMBERS + CUDA_TENSOR_BATCH_NUMBERS,
   CUDA_MAX_TENSOR_MAP_BUFFERS        = CUDA_MAX_TENSOR_MAPS * (CUDA_MAX_TENSOR_MAP_NUMBERS + 1u),
-  CUDA_MAX_PARAM_DATA_BYTES          = GPU_SHADER_PTX_MAX_PARAM_BYTES + CUDA_MAX_TENSOR_MAP_BUFFERS * 8u
+  CUDA_MAX_PARAM_DATA_BYTES          = GPU_SHADER_PTX_MAX_PARAM_BYTES + CUDA_MAX_TENSOR_MAP_BUFFERS * 8u,
+  CUDA_UPLOAD_SLOT_COUNT             = 4u,
+  CUDA_UPLOAD_SLOT_BYTES             = 4u << 20,
+  CUDA_UPLOAD_ALIGNMENT              = 64u
+};
+
+/* whose memory a pool's block is */
+enum {
+  CUDA_POOL_DEVICE = 0u,
+  CUDA_POOL_HOST   = 1u /* pinned, and mapped for the device */
 };
 
 /* a pipeline's kernels: the plain one, and for grids that divide into them one whose groups run in clusters */
@@ -91,10 +100,10 @@ typedef struct GPUBufferCuda {
   CUexternalMemory    externalMemory;
   CUdeviceptr         address;
   struct GPUSubBlock *poolBlock; /* NULL: its own cuMemAlloc */
-  void               *host;      /* pinned and device-mapped (HOST_READ), or NULL */
+  void               *host;      /* pinned and device-mapped (HOST_READ, or only COPY_SRC), or NULL */
   uint64_t            poolOffset;
   uint64_t            poolSize;
-  GPURetired          retired; /* a pooled range waits here for the work using it */
+  GPURetired          retired; /* a pooled range or host memory waits here for the work using it */
   GPUDeviceGroupCuda *group;   /* a handle to the memory of the group's device owner, or NULL: its own */
   uint32_t            owner;
   uint32_t            contentsSize; /* of the uniform data's copy, 0: none, or the device may have written the data */
@@ -106,6 +115,7 @@ typedef struct GPUTextureCuda {
   CUexternalMemory  externalMemory;
   CUmipmappedArray  mipmap;
   CUarray           array;
+  GPURetired        retired; /* waits here for the work using it */
   GPUCudaFormatInfo format;
   uint32_t          arrayFlags;
 } GPUTextureCuda;
@@ -234,11 +244,33 @@ typedef struct GPUDispatchCuda {
 
 typedef struct GPUCopyCuda {
   GPUCudaStage *stage; /* host memory it goes through, or NULL */
+  CUarray       array; /* what a texture's region is copied to, or NULL: dst */
   CUdeviceptr   dst;
   CUdeviceptr   src;
   uint64_t      size;
   uint32_t      dispatchIndex; /* the dispatches recorded before it */
+  uint32_t      rowPitch;      /* a region's, in src */
+  uint32_t      imageRows;
+  uint32_t      origin[3]; /* a region's in the array, the first in bytes */
+  uint32_t      extent[3];
+  bool          fromHost; /* a region's src is the host's address */
 } GPUCopyCuda;
+
+/* pinned memory a queue's writes go through. full, it is used again once its
+ * copies are done (impl/upload.c) */
+typedef struct GPUCudaUploadSlot {
+  uint8_t *host;
+  CUevent  done; /* recorded after its copies */
+  uint32_t next; /* the slots are a ring: after the one in use comes the oldest */
+} GPUCudaUploadSlot;
+
+typedef struct GPUCudaUploads {
+  GPUCudaUploadSlot slots[CUDA_UPLOAD_SLOT_COUNT];
+  uint32_t          count;
+  uint32_t          current;
+  uint32_t          used; /* bytes of the current one */
+  bool              open; /* its event isn't recorded after the last copy yet */
+} GPUCudaUploads;
 
 typedef struct GPUCommandCuda GPUCommandCuda;
 
@@ -252,11 +284,15 @@ typedef struct GPUQueueCuda {
   GPUCommandCuda *pendingHead;
   GPUCommandCuda *pendingTail;
   GPUCommandCuda *commands;
+  uint64_t        writeSerial; /* the retire serial of the writes no submit came after yet, 0: none */
+  GPUCudaUploads  uploads;
 #if defined(_WIN32) || defined(WIN32)
+  CRITICAL_SECTION   submitLock; /* recursive. the API's, over several of its calls; the lock is taken inside it */
   CRITICAL_SECTION   lock;
   CONDITION_VARIABLE condition;
   HANDLE             worker;
 #else
+  pthread_mutex_t submitLock; /* recursive. the API's, over several of its calls; the lock is taken inside it */
   pthread_mutex_t lock;
   pthread_cond_t  condition;
   pthread_t       worker;
@@ -299,7 +335,7 @@ typedef struct GPUDeviceCuda {
   CUcontext               context;
   GPUQueueCuda           *queues;
   struct GPUSubAllocator *resourcePool; /* NULL: every buffer its own memory */
-  GPURetireList           retire;       /* pooled ranges destroyed while in use */
+  GPURetireList           retire;       /* what was destroyed while in use */
   GPUQueue               *queueList[CUDA_MAX_QUEUE_COUNT]; /* queues[i].queue */
   uint32_t      maxBlockDim[3];
   uint32_t      maxGridDim[3];
@@ -310,7 +346,7 @@ typedef struct GPUDeviceCuda {
   bool          remoteDomain; /* a launch can keep its stores apart from the others' */
 } GPUDeviceCuda;
 
-/* small buffers in pooled cuMemAlloc blocks (impl/pool.c) */
+/* small buffers in pooled blocks (impl/pool.c) */
 void
 cuda_initResourcePool(GPUDeviceCuda *native);
 void
@@ -320,8 +356,9 @@ cuda_trimResourcePool(GPUDeviceCuda *native, bool keepNewest);
 
 void
 cuda_trimDevice(GPUDevice *__restrict device, GPUTrimFlags flags);
+/* key: CUDA_POOL_DEVICE or CUDA_POOL_HOST */
 bool
-cuda_poolAllocate(GPUDeviceCuda *native, uint64_t size, GPUBufferCuda *buffer);
+cuda_poolAllocate(GPUDeviceCuda *native, uint32_t key, uint64_t size, GPUBufferCuda *buffer);
 /* frees buffer once its range is back */
 void
 cuda_poolRelease(GPUDeviceCuda *native, GPUBufferCuda *buffer);
@@ -359,8 +396,41 @@ cuda_forgetContents(GPUBufferCuda *buffer);
 /* the bytes of the copy that hold what the last write left, 0: none */
 uint32_t
 cuda_contentsSize(const GPUBufferCuda *buffer);
+
+/* pinned host memory the device reaches too, for buffer->host and its address */
+bool
+cuda_allocHost(GPUDeviceCuda *native, uint64_t size, void **outHost, CUdeviceptr *outAddress);
+
+/* the queue's stream copies data from pinned memory of the queue's: data is the
+ * caller's again on return. under the queue's lock and in its context */
+CUresult
+cuda_uploadBuffer(GPUQueueCuda *queue, CUdeviceptr dst, const void *data, size_t size);
+/* copy: from the host's memory to an array */
+CUresult
+cuda_uploadTexture(GPUQueueCuda *queue, const CUDA_MEMCPY3D *copy);
+/* before the stream gets anything else: a slot isn't to wait for what comes after
+ * its copies. an error is told by the write that needs the slot */
+CUresult
+cuda_closeUploads(GPUQueueCuda *queue);
+/* in the queue's context, with the queue idle */
+void
+cuda_destroyUploads(GPUQueueCuda *queue);
+/* the pinned memory given back if the queue is done with it. waits for nothing */
+void
+cuda_trimUploads(GPUQueueCuda *queue);
+/* before something is retired: writes that no submit came after get their end
+ * here, or it would wait for a submit that may never come */
+void
+cuda_endWrites(GPUDeviceCuda *native);
+
+/* the array of a texture's level. in the device's context */
+CUresult
+cuda_textureLevel(const GPUTextureCuda *native, uint32_t mipLevel, CUarray *outArray);
+
 void
 cuda_queueLock(GPUQueueCuda *queue);
+bool
+cuda_queueTryLock(GPUQueueCuda *queue);
 void
 cuda_queueUnlock(GPUQueueCuda *queue);
 void

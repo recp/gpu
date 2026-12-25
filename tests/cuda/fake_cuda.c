@@ -42,7 +42,8 @@ enum {
   FAKE_NOT_READY      = 600,
   FAKE_TOO_MANY_PEERS = 711,
   FAKE_NOT_SUPPORTED  = 801,
-  FAKE_MAX_CLUSTER    = 8 /* blocks */
+  FAKE_MAX_CLUSTER    = 8, /* blocks */
+  FAKE_MAX_LEVELS     = 16
 };
 
 /* directed pairs, then each device's way out of and into its switch, the bus,
@@ -90,6 +91,19 @@ typedef struct FakeAllocation {
   bool                   portable;
 } FakeAllocation;
 
+/* a level of a mipmapped one, or all there is */
+typedef struct CUarray_st {
+  uint8_t *base;
+  size_t   rowBytes;
+  size_t   height;
+  size_t   depth; /* or layers */
+} FakeArray;
+
+typedef struct CUmipmappedArray_st {
+  FakeArray levels[FAKE_MAX_LEVELS];
+  uint32_t  count;
+} FakeMipmap;
+
 typedef struct FakeEntry {
   struct FakeEntry *next;
   char              name[128];
@@ -128,6 +142,7 @@ struct FakeStreamOp {
   const FakeKernel *kernel;
   void (*work)(void *context); /* another library's */
   void             *workContext;
+  CUDA_MEMCPY3D    *region; /* a copy's to an array */
   void             *paramData;
   uint32_t         *clock; /* what came before it, by stream */
   FakeCall          call;
@@ -169,6 +184,7 @@ static struct {
   FakeEvent     **events;
   FakeOp         *log;
   FakeTouch      *touches;
+  FakeMipmap      lastArray;
   double          now;     /* the devices' */
   double          hostNow; /* the thread's that gives them work */
   pthread_mutex_t lock;
@@ -187,14 +203,17 @@ static struct {
   uint32_t        touchCapacity;
   uint32_t        errors;
   uint32_t        slowCalls;
+  uint32_t        streamWaits;
+  uint32_t        pinnedLeft;
   const char     *table; /* NULL: none */
   uint32_t        tableWord;
   uint32_t        tableValue;
   uint32_t        live;
   bool            initialized;
+  bool            failCopy;
   bool            hold;
   bool            rankLost;
-} fake = {.lock = PTHREAD_MUTEX_INITIALIZER, .done = PTHREAD_COND_INITIALIZER};
+} fake = {.lock = PTHREAD_MUTEX_INITIALIZER, .done = PTHREAD_COND_INITIALIZER, .pinnedLeft = UINT32_MAX};
 
 static __thread FakeContext *contextStack[FAKE_CONTEXT_STACK];
 static __thread uint32_t     contextDepth;
@@ -365,17 +384,46 @@ fakeRunFor(const FakeStream *stream, const FakeEvent *event);
 static void
 fakeRunLocked(void);
 
+/* locked: something given and not done touches the memory */
+static bool
+fakeInUse(const FakeAllocation *allocation) {
+  const FakeStreamOp *op;
+  uint64_t            begin;
+  uint32_t            i;
+
+  begin = (uint64_t)(uintptr_t)allocation->base;
+
+  for (op = fake.head; op; op = op->next) {
+    for (i = 0u; !op->done && i < op->call.accessCount; i++) {
+      if (op->call.accesses[i].address < begin + allocation->size
+          && begin < op->call.accesses[i].address + op->call.accesses[i].size)
+        return true;
+    }
+  }
+
+  return false;
+}
+
+/* waits: for all there is, as the free of the device's memory may */
 static CUresult
-fakeFree(const void *base) {
+fakeFree(const void *base, bool waits) {
   FakeAllocation **link;
   FakeAllocation  *allocation;
 
   pthread_mutex_lock(&fake.lock);
-  fakeRunLocked();
+
+  if (waits)
+    fakeRunLocked();
+
   fake.slowCalls++;
 
   for (link = &fake.allocations; (allocation = *link); link = &allocation->next) {
     if (allocation->base == base) {
+      if (fakeInUse(allocation)) {
+        fakeError("freed %s that is still in use", allocation->device == FAKE_HOST ? "host memory" : "a texture");
+        fakeRunLocked();
+      }
+
       *link = allocation->next;
       fake.live--;
       pthread_mutex_unlock(&fake.lock);
@@ -519,6 +567,27 @@ fakeStartOp(FakeStreamOp *op) {
 }
 
 static void
+fakeMoveRegion(const CUDA_MEMCPY3D *region) {
+  const FakeArray *array;
+  const uint8_t   *src;
+  size_t           z;
+  size_t           y;
+
+  array = region->dstArray;
+  src   = region->srcMemoryType == CU_MEMORYTYPE_HOST ? region->srcHost
+                                                      : (const uint8_t *)(uintptr_t)region->srcDevice;
+
+  for (z = 0u; z < region->Depth; z++) {
+    for (y = 0u; y < region->Height; y++) {
+      memcpy(array->base + ((region->dstZ + z) * array->height + region->dstY + y) * array->rowBytes
+                 + region->dstXInBytes,
+             src + (z * region->srcHeight + y) * region->srcPitch,
+             region->WidthInBytes);
+    }
+  }
+}
+
+static void
 fakeFinishOp(uint32_t index) {
   FakeStreamOp *op;
 
@@ -529,9 +598,14 @@ fakeFinishOp(uint32_t index) {
 
   if (fake.log[op->logIndex].kind == FAKE_OP_COPY) {
     fake.copying[op->stream->context->device]--;
-    memcpy((void *)(uintptr_t)op->call.accesses[1].address,
-           (const void *)(uintptr_t)op->call.accesses[0].address,
-           op->call.accesses[0].size);
+
+    if (op->region) {
+      fakeMoveRegion(op->region);
+    } else {
+      memcpy((void *)(uintptr_t)op->call.accesses[1].address,
+             (const void *)(uintptr_t)op->call.accesses[0].address,
+             op->call.accesses[0].size);
+    }
   } else if (op->kernel) {
     op->kernel->run(&op->call);
   } else if (op->work) {
@@ -689,6 +763,7 @@ fakeForget(void) {
     if (op->stream)
       op->stream->last = NULL;
 
+    free(op->region);
     free(op->paramData);
     free(op->clock);
     free(op);
@@ -783,8 +858,9 @@ void
 fakeCudaClearOps(void) {
   pthread_mutex_lock(&fake.lock);
   fakeRunLocked();
-  fake.logCount  = 0u;
-  fake.slowCalls = 0u;
+  fake.logCount    = 0u;
+  fake.slowCalls   = 0u;
+  fake.streamWaits = 0u;
   pthread_mutex_unlock(&fake.lock);
 }
 
@@ -810,8 +886,57 @@ fakeCudaSlowCalls(void) {
 
 FAKE_API
 uint32_t
+fakeCudaStreamWaits(void) {
+  uint32_t count;
+
+  pthread_mutex_lock(&fake.lock);
+  count = fake.streamWaits;
+  pthread_mutex_unlock(&fake.lock);
+
+  return count;
+}
+
+FAKE_API
+double
+fakeCudaHostTime(void) {
+  double time;
+
+  pthread_mutex_lock(&fake.lock);
+  time = fake.hostNow > fake.now ? fake.hostNow : fake.now;
+  pthread_mutex_unlock(&fake.lock);
+
+  return time;
+}
+
+FAKE_API
+void
+fakeCudaLimitPinned(uint32_t count) {
+  pthread_mutex_lock(&fake.lock);
+  fake.pinnedLeft = count;
+  pthread_mutex_unlock(&fake.lock);
+}
+
+FAKE_API
+const uint8_t*
+fakeCudaArrayData(uint32_t level, uint64_t *outBytes) {
+  const FakeArray *array;
+
+  array     = &fake.lastArray.levels[level];
+  *outBytes = (uint64_t)array->rowBytes * array->height * array->depth;
+
+  return array->base;
+}
+
+FAKE_API
+uint32_t
 fakeCudaLive(void) {
-  return fake.live;
+  uint32_t count;
+
+  pthread_mutex_lock(&fake.lock);
+  count = fake.live;
+  pthread_mutex_unlock(&fake.lock);
+
+  return count;
 }
 
 /* order: an access and an earlier one to the same bytes, one of them a write,
@@ -1207,6 +1332,7 @@ CUresult
 cuStreamSynchronize(CUstream stream) {
   pthread_mutex_lock(&fake.lock);
   fake.slowCalls++;
+  fake.streamWaits++;
   fakeRunFor(stream, NULL);
   pthread_mutex_unlock(&fake.lock);
 
@@ -1345,12 +1471,22 @@ cuMemAlloc_v2(CUdeviceptr *address, size_t size) {
 FAKE_API
 CUresult
 cuMemFree_v2(CUdeviceptr address) {
-  return fakeFree((const void *)(uintptr_t)address);
+  return fakeFree((const void *)(uintptr_t)address, true);
 }
 
 FAKE_API
 CUresult
 cuMemHostAlloc(void **host, size_t size, unsigned int flags) {
+  bool left;
+
+  pthread_mutex_lock(&fake.lock);
+  left             = fake.pinnedLeft > 0u;
+  fake.pinnedLeft -= left && fake.pinnedLeft != UINT32_MAX;
+  pthread_mutex_unlock(&fake.lock);
+
+  if (!left)
+    return CUDA_ERROR_OUT_OF_MEMORY;
+
   if (!fakeCurrent() || !(*host = fakeAllocate(size, FAKE_HOST, (flags & CU_MEMHOSTALLOC_PORTABLE) != 0u)))
     return CUDA_ERROR_OUT_OF_MEMORY;
 
@@ -1360,7 +1496,7 @@ cuMemHostAlloc(void **host, size_t size, unsigned int flags) {
 FAKE_API
 CUresult
 cuMemFreeHost(void *host) {
-  return fakeFree(host);
+  return fakeFree(host, false);
 }
 
 FAKE_API
@@ -1455,12 +1591,13 @@ fakePlace(FakeStreamOp *op, const char *what) {
   return true;
 }
 
-FAKE_API
-CUresult
-cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t size, CUstream stream) {
+/* region: the copy's to an array, dst and src are the bytes from its first to its last then */
+static CUresult
+fakeCopy(const FakeAccess *dst, const FakeAccess *src, const CUDA_MEMCPY3D *region, CUstream stream) {
   const FakeAllocation *from;
   const FakeAllocation *to;
   FakeStreamOp         *op;
+  uint64_t              bytes;
   CUresult              result;
 
   pthread_mutex_lock(&fake.lock);
@@ -1470,20 +1607,32 @@ cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t size, CUstream stream) {
     return FAKE_INVALID_HANDLE;
   }
 
+  if (fake.failCopy) {
+    fake.failCopy = false;
+    pthread_mutex_unlock(&fake.lock);
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+
   op                   = fakeGive(stream, FAKE_OP_COPY, NULL);
   op->call.accessCount = 2u;
-  op->call.accesses[0] = (FakeAccess){.address = src, .size = size};
-  op->call.accesses[1] = (FakeAccess){.address = dst, .size = size, .write = true};
+  op->call.accesses[0] = *src;
+  op->call.accesses[1] = *dst;
   op->call.nanoseconds = kCopyNs;
   result               = CUDA_SUCCESS;
+  bytes                = region ? (uint64_t)region->WidthInBytes * region->Height * region->Depth : src->size;
 
   if (fakePlace(op, "a copy")) {
-    from                               = fakeFind(src, size);
-    to                                 = fakeFind(dst, size);
-    fake.log[op->logIndex].srcDevice   = from->device;
-    fake.log[op->logIndex].dstDevice   = to->device;
-    fake.log[op->logIndex].bytes       = size;
-    fakeAddFlow(op, from->device, to->device, size);
+    from                             = fakeFind(src->address, src->size);
+    to                               = fakeFind(dst->address, dst->size);
+    fake.log[op->logIndex].srcDevice = from->device;
+    fake.log[op->logIndex].dstDevice = to->device;
+    fake.log[op->logIndex].bytes     = bytes;
+    fakeAddFlow(op, from->device, to->device, bytes);
+
+    if (region) {
+      op->region  = malloc(sizeof(*op->region));
+      *op->region = *region;
+    }
   } else {
     op->call.accesses[0].size = 0u;
     result                    = CUDA_ERROR_INVALID_VALUE;
@@ -1492,6 +1641,220 @@ cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t size, CUstream stream) {
   pthread_mutex_unlock(&fake.lock);
 
   return result;
+}
+
+FAKE_API
+CUresult
+cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t size, CUstream stream) {
+  const FakeAccess to   = {.address = dst, .size = size, .write = true};
+  const FakeAccess from = {.address = src, .size = size};
+
+  return fakeCopy(&to, &from, NULL, stream);
+}
+
+/* a real driver can wait for the stream to copy from other memory */
+static bool
+fakePinned(const void *host, uint64_t size) {
+  const FakeAllocation *allocation;
+  bool                  pinned;
+
+  pthread_mutex_lock(&fake.lock);
+  allocation = fakeFind((uint64_t)(uintptr_t)host, size);
+
+  if (!(pinned = allocation && allocation->device == FAKE_HOST))
+    fakeError("a copy the host doesn't wait for, from memory that isn't pinned");
+
+  pthread_mutex_unlock(&fake.lock);
+
+  return pinned;
+}
+
+FAKE_API
+CUresult
+cuMemcpyHtoDAsync_v2(CUdeviceptr dst, const void *src, size_t size, CUstream stream) {
+  const FakeAccess from = {.address = (uint64_t)(uintptr_t)src, .size = size};
+  /* a word comes whole: kernels that look at it as they run don't mind */
+  const FakeAccess to = {.address = dst, .size = size, .write = true, .shared = size == sizeof(uint32_t)};
+
+  return fakePinned(src, size) ? fakeCopy(&to, &from, NULL, stream) : CUDA_ERROR_INVALID_VALUE;
+}
+
+/* what a copy to an array touches. false: it isn't inside, or of a kind this doesn't do */
+static bool
+fakeRegionSpans(const CUDA_MEMCPY3D *region, FakeAccess *dst, FakeAccess *src) {
+  const FakeArray *array;
+  bool             host;
+
+  array = region->dstArray;
+  host  = region->srcMemoryType == CU_MEMORYTYPE_HOST;
+
+  if (region->dstMemoryType != CU_MEMORYTYPE_ARRAY || !array || (!host && region->srcMemoryType != CU_MEMORYTYPE_DEVICE)
+      || region->srcXInBytes != 0u || region->srcY != 0u || region->srcZ != 0u || region->srcLOD != 0u
+      || region->dstLOD != 0u || region->WidthInBytes == 0u || region->Height == 0u || region->Depth == 0u
+      || region->dstXInBytes + region->WidthInBytes > array->rowBytes || region->dstY + region->Height > array->height
+      || region->dstZ + region->Depth > array->depth || region->srcPitch < region->WidthInBytes
+      || (region->Depth > 1u && region->srcHeight < region->Height)) {
+    fakeCudaRefuse("a copy that isn't inside its texture");
+    return false;
+  }
+
+  dst->address = (uint64_t)(uintptr_t)array->base
+                 + (region->dstZ * array->height + region->dstY) * array->rowBytes + region->dstXInBytes;
+  dst->size    = ((region->Depth - 1u) * array->height + region->Height - 1u) * array->rowBytes + region->WidthInBytes;
+  dst->write   = true;
+  dst->shared  = false;
+  src->address = host ? (uint64_t)(uintptr_t)region->srcHost : region->srcDevice;
+  src->size    = ((region->Depth - 1u) * region->srcHeight + region->Height - 1u) * region->srcPitch
+                 + region->WidthInBytes;
+  src->write   = false;
+  src->shared  = false;
+
+  return true;
+}
+
+FAKE_API
+CUresult
+cuMemcpy3DAsync_v2(const CUDA_MEMCPY3D *region, CUstream stream) {
+  FakeAccess dst;
+  FakeAccess src;
+
+  if (!fakeRegionSpans(region, &dst, &src)
+      || (region->srcMemoryType == CU_MEMORYTYPE_HOST && !fakePinned(region->srcHost, src.size))) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  return fakeCopy(&dst, &src, region, stream);
+}
+
+FAKE_API
+CUresult
+cuMemcpy3D_v2(const CUDA_MEMCPY3D *region) {
+  FakeAccess dst;
+  FakeAccess src;
+
+  if (!fakeCurrent() || !fakeRegionSpans(region, &dst, &src))
+    return CUDA_ERROR_INVALID_VALUE;
+
+  pthread_mutex_lock(&fake.lock);
+  fakeRunLocked();
+  fakeMoveRegion(region);
+  pthread_mutex_unlock(&fake.lock);
+
+  return CUDA_SUCCESS;
+}
+
+/* textures: arrays a host can look at */
+
+static CUresult
+fakeCreateLevels(FakeMipmap *mipmap, const CUDA_ARRAY3D_DESCRIPTOR *desc, uint32_t count) {
+  FakeArray *level;
+  uint8_t   *base;
+  size_t     size;
+  uint32_t   bytes;
+  uint32_t   i;
+
+  switch (desc->Format) {
+    case CU_AD_FORMAT_UNSIGNED_INT8:
+    case CU_AD_FORMAT_SIGNED_INT8:
+      bytes = 1u;
+      break;
+    case CU_AD_FORMAT_UNSIGNED_INT16:
+    case CU_AD_FORMAT_SIGNED_INT16:
+    case CU_AD_FORMAT_HALF:
+      bytes = 2u;
+      break;
+    default:
+      bytes = 4u;
+      break;
+  }
+
+  if (!fakeCurrent() || count == 0u || count > FAKE_MAX_LEVELS)
+    return CUDA_ERROR_INVALID_VALUE;
+
+  size = 0u;
+
+  for (i = 0u; i < count; i++) {
+    level           = &mipmap->levels[i];
+    level->rowBytes = (desc->Width >> i > 0u ? desc->Width >> i : 1u) * bytes * desc->NumChannels;
+    level->height   = desc->Height >> i > 0u ? desc->Height >> i : 1u;
+    level->depth    = desc->Depth > 0u ? desc->Depth : 1u;
+
+    if ((desc->Flags & CUDA_ARRAY3D_LAYERED) == 0u)
+      level->depth = level->depth >> i > 0u ? level->depth >> i : 1u;
+
+    size += level->rowBytes * level->height * level->depth;
+  }
+
+  if (!(base = fakeAllocate(size, fakeCurrent()->device, false)))
+    return CUDA_ERROR_OUT_OF_MEMORY;
+
+  for (i = 0u; i < count; i++) {
+    level       = &mipmap->levels[i];
+    level->base = base;
+    base       += level->rowBytes * level->height * level->depth;
+  }
+
+  mipmap->count  = count;
+  fake.lastArray = *mipmap;
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuMipmappedArrayCreate(CUmipmappedArray *mipmap, const CUDA_ARRAY3D_DESCRIPTOR *desc, unsigned int levelCount) {
+  CUresult result;
+
+  if (!(*mipmap = calloc(1, sizeof(**mipmap))))
+    return CUDA_ERROR_OUT_OF_MEMORY;
+
+  if ((result = fakeCreateLevels(*mipmap, desc, levelCount)) != CUDA_SUCCESS) {
+    free(*mipmap);
+    *mipmap = NULL;
+  }
+
+  return result;
+}
+
+FAKE_API
+CUresult
+cuMipmappedArrayDestroy(CUmipmappedArray mipmap) {
+  CUresult result;
+
+  result = fakeFree(mipmap->levels[0].base, false);
+  free(mipmap);
+
+  return result;
+}
+
+FAKE_API
+CUresult
+cuMipmappedArrayGetLevel(CUarray *array, CUmipmappedArray mipmap, unsigned int level) {
+  if (level >= mipmap->count)
+    return CUDA_ERROR_INVALID_VALUE;
+
+  *array = &mipmap->levels[level];
+
+  return CUDA_SUCCESS;
+}
+
+FAKE_API
+CUresult
+cuArray3DCreate_v2(CUarray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc) {
+  CUmipmappedArray mipmap;
+  CUresult         result;
+
+  /* the first member of what it is freed as */
+  if ((result = cuMipmappedArrayCreate(&mipmap, desc, 1u)) == CUDA_SUCCESS)
+    *array = mipmap->levels;
+
+  return result;
+}
+
+FAKE_API
+CUresult
+cuArrayDestroy(CUarray array) {
+  return cuMipmappedArrayDestroy((CUmipmappedArray)array);
 }
 
 /* modules: the entries' names, parameters and clusters, read from the PTX */
@@ -1704,7 +2067,7 @@ cuModuleUnload(CUmodule module) {
 
   while ((global = module->globals)) {
     module->globals = global->next;
-    (void)fakeFree(global->words);
+    (void)fakeFree(global->words, true);
     free(global);
   }
 
@@ -1941,6 +2304,14 @@ fakeCudaFailLaunch(uint32_t count) {
 
 FAKE_API
 void
+fakeCudaFailCopy(void) {
+  pthread_mutex_lock(&fake.lock);
+  fake.failCopy = true;
+  pthread_mutex_unlock(&fake.lock);
+}
+
+FAKE_API
+void
 fakeCudaBetween(void (*call)(void *context), void *context) {
   pthread_mutex_lock(&fake.lock);
   fake.between        = call;
@@ -2124,12 +2495,6 @@ cuOccupancyMaxActiveClusters(int *count, CUfunction function, const CUlaunchConf
   FAKE_API CUresult name(void);                                               \
   FAKE_API CUresult name(void) { return FAKE_NOT_SUPPORTED; }
 
-FAKE_UNSUPPORTED(cuArray3DCreate_v2)
-FAKE_UNSUPPORTED(cuArrayDestroy)
-FAKE_UNSUPPORTED(cuMipmappedArrayCreate)
-FAKE_UNSUPPORTED(cuMipmappedArrayDestroy)
-FAKE_UNSUPPORTED(cuMipmappedArrayGetLevel)
-FAKE_UNSUPPORTED(cuMemcpy3D_v2)
 FAKE_UNSUPPORTED(cuSurfObjectCreate)
 FAKE_UNSUPPORTED(cuSurfObjectDestroy)
 FAKE_UNSUPPORTED(cuTexObjectCreate)

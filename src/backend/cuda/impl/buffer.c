@@ -40,11 +40,8 @@ cuda_contentsSize(const GPUBufferCuda *buffer) {
 #endif
 }
 
-/* HOST_READ: pinned host memory mapped into the device's address space, so
- * copies land where the host reads them with no transfer of its own */
-
-static bool
-cuda__allocHostRead(GPUDeviceCuda *device, uint64_t sizeBytes, GPUBufferCuda *native) {
+bool
+cuda_allocHost(GPUDeviceCuda *native, uint64_t size, void **outHost, CUdeviceptr *outAddress) {
   GPUCUDA *driver;
   void    *host;
 
@@ -52,23 +49,39 @@ cuda__allocHostRead(GPUDeviceCuda *device, uint64_t sizeBytes, GPUBufferCuda *na
   host   = NULL;
 
   if (!driver->memHostAlloc || !driver->memFreeHost || !driver->memHostGetDevicePointer
-      || cuda_push(driver, device->context) != GPU_OK) {
+      || cuda_push(driver, native->context) != GPU_OK) {
     return false;
   }
 
   /* portable: the other devices of a group reach it too */
   if (driver->memHostAlloc(&host,
-                           (size_t)sizeBytes,
-                           CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP) == CUDA_SUCCESS
-      && driver->memHostGetDevicePointer(&native->address, host, 0u) != CUDA_SUCCESS) {
+                           (size_t)size,
+                           CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP) != CUDA_SUCCESS) {
+    host = NULL;
+  } else if (driver->memHostGetDevicePointer(outAddress, host, 0u) != CUDA_SUCCESS) {
     (void)driver->memFreeHost(host);
     host = NULL;
   }
 
   cuda_pop(driver);
-  native->host = host;
+  *outHost = host;
 
   return host != NULL;
+}
+
+/* host memory for what the host reads (HOST_READ), or for what only it can
+ * write (COPY_SRC and nothing else): copies have no transfer of their own
+ * between the two. false: neither, or there is none */
+static bool
+cuda__placeHost(GPUDeviceCuda *device, const GPUBufferCreateInfo *info, GPUBufferCuda *native) {
+  if (info->usage == GPU_BUFFER_USAGE_COPY_SRC) {
+    if (cuda_poolAllocate(device, CUDA_POOL_HOST, info->sizeBytes, native))
+      return true;
+  } else if ((info->usage & GPU_BUFFER_USAGE_HOST_READ) == 0u) {
+    return false;
+  }
+
+  return cuda_allocHost(device, info->sizeBytes, &native->host, &native->address);
 }
 
 static GPUResult
@@ -125,15 +138,8 @@ cuda_createBuffer(GPUDevice                 *__restrict device,
   native->driver       = deviceNative->driver;
   native->contentsSize = contentsSize;
 
-  if ((info->usage & GPU_BUFFER_USAGE_HOST_READ) != 0u
-      && cuda__allocHostRead(deviceNative, info->sizeBytes, native)) {
-    buffer->_priv       = native;
-    buffer->_gpuAddress = native->address;
-    *outBuffer          = buffer;
-    return GPU_OK;
-  }
-
-  if (cuda_poolAllocate(deviceNative, info->sizeBytes, native)) {
+  if (cuda__placeHost(deviceNative, info, native)
+      || cuda_poolAllocate(deviceNative, CUDA_POOL_DEVICE, info->sizeBytes, native)) {
     buffer->_priv       = native;
     buffer->_gpuAddress = native->address;
     *outBuffer          = buffer;
@@ -164,6 +170,22 @@ cuda_createBuffer(GPUDevice                 *__restrict device,
 }
 
 static void
+cuda__freeHost(void *context, void *owner) {
+  GPUDeviceCuda *device;
+  GPUBufferCuda *native;
+
+  device = context;
+  native = owner;
+
+  if (cuda_push(device->driver, device->context) == GPU_OK) {
+    (void)device->driver->memFreeHost(native->host);
+    cuda_pop(device->driver);
+  }
+
+  free(native);
+}
+
+static void
 cuda_destroyBuffer(GPUBuffer *__restrict buffer) {
   GPUBufferCuda *native;
   GPUDeviceCuda *device;
@@ -183,13 +205,17 @@ cuda_destroyBuffer(GPUBuffer *__restrict buffer) {
     return;
   }
 
+  /* its free isn't said to wait for the device, as cuMemFree's is */
+  if (native && device && native->host) {
+    cuda_endWrites(device);
+    gpuRetire(&device->retire, device->queueList, device->queueCount, &native->retired, native, cuda__freeHost);
+    free(buffer);
+    return;
+  }
+
   if (native && device
       && cuda_push(native->driver, device->context) == GPU_OK) {
-    if (native->host) {
-      (void)native->driver->memFreeHost(native->host);
-    } else {
-      (void)native->driver->memFree(native->address);
-    }
+    (void)native->driver->memFree(native->address);
 
     if (native->externalMemory && native->driver->destroyExternalMemory) {
       (void)native->driver->destroyExternalMemory(native->externalMemory);
@@ -227,15 +253,12 @@ cuda_writeBuffer(GPUQueue   *__restrict queue,
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
-  result = queueNative->driver->streamSynchronize(queueNative->stream);
+  result = cuda_uploadBuffer(queueNative, native->address + dstOffset, data, (size_t)sizeBytes);
 
-  if (result == CUDA_SUCCESS) {
-    result = queueNative->driver->memcpyHtoD(native->address + dstOffset,
-                                             data,
-                                             (size_t)sizeBytes);
-  }
-
-  if (result == CUDA_SUCCESS && cuda_contentsSize(native) > 0u) {
+  /* under the lock: a launch after it in the stream finds the copy like this, one before it was given already */
+  if (result != CUDA_SUCCESS) {
+    cuda_forgetContents(native);
+  } else if (cuda_contentsSize(native) > 0u) {
     memcpy(native->contents + dstOffset, data, (size_t)sizeBytes);
   }
 

@@ -22,7 +22,9 @@
  * so results can be checked; the driver itself checks what a real one leaves
  * to luck: two steps on the same bytes with no order between them, a peer's
  * memory touched without access, a stream used outside its context, kernels
- * that wait for each other where one can't start.
+ * that wait for each other where one can't start, host memory or a texture
+ * freed under a copy, a copy the host doesn't wait for from memory that isn't
+ * pinned.
  *
  * its times come from the links' widths and say what overlaps what. they are
  * not a prediction of any device's speed.
@@ -157,6 +159,19 @@ fakeCudaSetTableWord(const char *prefix, uint32_t word, uint32_t value);
 /* driver calls that allocate, make objects or wait for the device */
 uint32_t
 fakeCudaSlowCalls(void);
+/* times the host waited for all a stream was given, since the last clear */
+uint32_t
+fakeCudaStreamWaits(void);
+/* the time of the host that gives the work, in the ops' ns: past all it waited
+ * for, and maybe before what it gave ends. runs nothing */
+double
+fakeCudaHostTime(void);
+/* pinned memory can be had count more times, UINT32_MAX: always */
+void
+fakeCudaLimitPinned(uint32_t count);
+/* what the last array made has in a level, rows and then images without gaps. outBytes: all of it */
+const uint8_t*
+fakeCudaArrayData(uint32_t level, uint64_t *outBytes);
 /* objects not destroyed and memory not freed yet */
 uint32_t
 fakeCudaLive(void);
@@ -183,6 +198,9 @@ fakeCudaRefuse(const char *what);
 /* the launch after count more is refused */
 void
 fakeCudaFailLaunch(uint32_t count);
+/* the next copy is */
+void
+fakeCudaFailCopy(void);
 /* called once, right after the next launch of a kernel that waits for others:
  * what other threads could do before the next of them is given */
 void

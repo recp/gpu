@@ -339,6 +339,7 @@ enum {
   CU_STREAM_NON_BLOCKING                       = 1,
   CU_MEMHOSTALLOC_PORTABLE                     = 0x01u,
   CU_MEMHOSTALLOC_DEVICEMAP                    = 0x02u,
+  CU_EVENT_BLOCKING_SYNC                       = 1,
   CU_EVENT_DISABLE_TIMING                      = 2,
   CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK    = 1,
   CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X          = 2,
@@ -463,6 +464,7 @@ typedef struct GPUCUDA {
   CUresult (CUDA_CALL *memFreeHost)(void *host);
   CUresult (CUDA_CALL *memHostGetDevicePointer)(CUdeviceptr *address, void *host, unsigned int flags);
   CUresult (CUDA_CALL *memcpyHtoD)(CUdeviceptr dst, const void *src, size_t sizeBytes);
+  CUresult (CUDA_CALL *memcpyHtoDAsync)(CUdeviceptr dst, const void *src, size_t sizeBytes, CUstream stream);
   CUresult (CUDA_CALL *memcpyDtoH)(void *dst, CUdeviceptr src, size_t sizeBytes);
   CUresult (CUDA_CALL *memcpyAsync)(CUdeviceptr dst, CUdeviceptr src, size_t sizeBytes, CUstream stream);
   CUresult (CUDA_CALL *array3DCreate)(CUarray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc);
@@ -473,6 +475,7 @@ typedef struct GPUCUDA {
   CUresult (CUDA_CALL *mipmappedArrayDestroy)(CUmipmappedArray array);
   CUresult (CUDA_CALL *mipmappedArrayGetLevel)(CUarray *level, CUmipmappedArray array, unsigned int mipLevel);
   CUresult (CUDA_CALL *memcpy3D)(const CUDA_MEMCPY3D *copy);
+  CUresult (CUDA_CALL *memcpy3DAsync)(const CUDA_MEMCPY3D *copy, CUstream stream);
   CUresult (CUDA_CALL *surfObjectCreate)(CUsurfObject *surface, const CUDA_RESOURCE_DESC *desc);
   CUresult (CUDA_CALL *surfObjectDestroy)(CUsurfObject surface);
   CUresult (CUDA_CALL *texObjectCreate)(CUtexObject                   *texture,

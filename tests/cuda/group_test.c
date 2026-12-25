@@ -52,7 +52,11 @@ dirtyStack(void) {
 }
 
 static bool
-createDevice(GroupTest *test, GPUAdapter *adapter, GroupDevice *device, const char *entry) {
+createDevice(GroupTest        *test,
+             GPUAdapter       *adapter,
+             GroupDevice      *device,
+             const char       *entry,
+             const GPUFeature *feature) {
   GPUComputePipelineCreateInfo pipelineInfo = {0};
   GPUDeviceCreateInfo          info         = {0};
   GPUQueueRequest              queues       = {0};
@@ -63,6 +67,8 @@ createDevice(GroupTest *test, GPUAdapter *adapter, GroupDevice *device, const ch
   info.chain.structSize         = sizeof(info);
   info.queues.pRequests         = &queues;
   info.queues.requestCount      = 1u;
+  info.required.pFeatures       = feature;
+  info.required.featureCount    = feature ? 1u : 0u;
   pipelineInfo.chain.sType      = GPU_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
   pipelineInfo.chain.structSize = sizeof(pipelineInfo);
   pipelineInfo.entryPoint       = entry;
@@ -85,8 +91,12 @@ createDevice(GroupTest *test, GPUAdapter *adapter, GroupDevice *device, const ch
   return true;
 }
 
-bool
-groupTestCreate(GroupTest *test, const FakeTopology *topology, const char *artifact, const char *entry) {
+static bool
+createGroup(GroupTest          *test,
+            const FakeTopology *topology,
+            const char         *artifact,
+            const char         *entry,
+            const GPUFeature   *feature) {
   GPUInstanceCreateInfo       info      = {0};
   GPUDeviceGroupCreateInfoEXT groupInfo = {0};
   GPUAdapter                 *adapters[FAKE_MAX_DEVICES];
@@ -107,7 +117,7 @@ groupTestCreate(GroupTest *test, const FakeTopology *topology, const char *artif
   CHECK(test->deviceCount == topology->deviceCount);
 
   for (i = 0u; i < test->deviceCount; i++) {
-    CHECK(createDevice(test, adapters[i], &test->devices[i], entry));
+    CHECK(createDevice(test, adapters[i], &test->devices[i], entry, feature));
     test->handles[i] = test->devices[i].device;
   }
 
@@ -118,6 +128,20 @@ groupTestCreate(GroupTest *test, const FakeTopology *topology, const char *artif
   CHECK(GPUCreateDeviceGroupEXT(&groupInfo, &test->group) == GPU_OK);
 
   return true;
+}
+
+bool
+groupTestCreate(GroupTest *test, const FakeTopology *topology, const char *artifact, const char *entry) {
+  return createGroup(test, topology, artifact, entry, NULL);
+}
+
+bool
+groupTestCreateWith(GroupTest          *test,
+                    const FakeTopology *topology,
+                    const char         *artifact,
+                    const char         *entry,
+                    GPUFeature          feature) {
+  return createGroup(test, topology, artifact, entry, &feature);
 }
 
 bool
@@ -158,7 +182,8 @@ groupTestBuffer(GroupTest *test, uint32_t device, uint64_t size, GPUBufferUsageF
 
 bool
 groupTestWrite(GroupTest *test, uint32_t device, GPUBuffer *buffer, const void *data, uint64_t size) {
-  return GPUQueueWriteBuffer(test->devices[device].queues[0], buffer, 0u, data, size) == GPU_OK;
+  return GPUQueueWriteBuffer(test->devices[device].queues[0], buffer, 0u, data, size) == GPU_OK
+         && GPUQueueWaitIdle(test->devices[device].queues[0]) == GPU_OK;
 }
 
 bool

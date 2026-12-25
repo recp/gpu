@@ -142,6 +142,7 @@ cuda__load(void) {
                                                        "cuMemHostGetDevicePointer_v2",
                                                        "cuMemHostGetDevicePointer");
   CUDA_LOAD_REQUIRED2(memcpyHtoD, "cuMemcpyHtoD_v2", "cuMemcpyHtoD");
+  CUDA_LOAD_REQUIRED2(memcpyHtoDAsync, "cuMemcpyHtoDAsync_v2", "cuMemcpyHtoDAsync");
   CUDA_LOAD_REQUIRED2(memcpyDtoH, "cuMemcpyDtoH_v2", "cuMemcpyDtoH");
   CUDA_LOAD_REQUIRED(memcpyAsync, "cuMemcpyAsync");
   CUDA_LOAD_REQUIRED(array3DCreate, "cuArray3DCreate_v2");
@@ -150,6 +151,7 @@ cuda__load(void) {
   CUDA_LOAD_REQUIRED(mipmappedArrayDestroy, "cuMipmappedArrayDestroy");
   CUDA_LOAD_REQUIRED(mipmappedArrayGetLevel, "cuMipmappedArrayGetLevel");
   CUDA_LOAD_REQUIRED(memcpy3D, "cuMemcpy3D_v2");
+  CUDA_LOAD_REQUIRED(memcpy3DAsync, "cuMemcpy3DAsync_v2");
   CUDA_LOAD_REQUIRED(surfObjectCreate, "cuSurfObjectCreate");
   CUDA_LOAD_REQUIRED(surfObjectDestroy, "cuSurfObjectDestroy");
   CUDA_LOAD_REQUIRED(texObjectCreate, "cuTexObjectCreate");

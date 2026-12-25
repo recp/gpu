@@ -438,8 +438,10 @@ checkUniform(const char *artifact) {
   FakeTopology      topology;
   TileTest          test;
   Shape             shape;
-  GPUCommandBuffer *commands[2];
+  GPUCommandBuffer *commands[4];
   uint32_t          slow;
+  uint32_t          runs;
+  uint32_t          i;
 
   fakeTopologySwitch(&topology, 1u, 0u);
   CHECK(openTile(&test, &topology, artifact));
@@ -459,6 +461,36 @@ checkUniform(const char *artifact) {
   CHECK(fakeCudaSlowCalls() == slow);
   CHECK(groupTestWait(&test.group));
   CHECK(gWrong == 0u && gMade == BOTH_MADE);
+
+  /* given at once, each launch with the numbers written before it: those of its maps are what it reads */
+  runs = gRuns;
+
+  for (i = 0u; i < 4u; i++) {
+    CHECK(record(&test, test.bindings, 1u, false, &commands[i]));
+  }
+
+  fakeCudaClearOps();
+  fakeCudaHold(true);
+
+  for (i = 0u; i < 4u; i++) {
+    shape.m = 40u - i * 8u;
+    CHECK(writeShape(&test, &shape));
+    CHECK(submit(&test, commands[i]));
+  }
+
+  shape.m = 0u;
+  CHECK(writeShape(&test, &shape));
+  CHECK(fakeCudaStreamWaits() == 0u && gRuns == runs);
+  fakeCudaHold(false);
+  CHECK(groupTestWait(&test.group));
+  CHECK(gRuns == runs + 4u && gWrong == 0u && gMade == BOTH_MADE);
+
+  /* what a write that failed left isn't known, until the next one */
+  fakeCudaFailCopy();
+  CHECK(!writeShape(&test, &shape));
+  CHECK(launch(&test, test.bindings, 0u));
+  shape.m = 40u;
+  CHECK(writeShape(&test, &shape));
 
   /* a copy writes the numbers: recorded before a launch's submit, it can run before the launch too */
   CHECK(record(&test, test.bindings, 1u, false, &commands[0]));

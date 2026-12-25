@@ -159,6 +159,8 @@ cuda__destroyQueue(GPUQueueCuda *queue) {
       free(command);
     }
 
+    cuda_destroyUploads(queue);
+
     if (queue->order) {
       (void)queue->driver->eventDestroy(queue->order);
     }
@@ -172,11 +174,50 @@ cuda__destroyQueue(GPUQueueCuda *queue) {
 
 #if defined(_WIN32) || defined(WIN32)
   DeleteCriticalSection(&queue->lock);
+  DeleteCriticalSection(&queue->submitLock);
 #else
   pthread_cond_destroy(&queue->condition);
   pthread_mutex_destroy(&queue->lock);
+  pthread_mutex_destroy(&queue->submitLock);
 #endif
   memset(queue, 0, sizeof(*queue));
+}
+
+static bool
+cuda__initLocks(GPUQueueCuda *queue) {
+#if defined(_WIN32) || defined(WIN32)
+  InitializeCriticalSection(&queue->submitLock); /* recursive as it is */
+  InitializeCriticalSection(&queue->lock);
+  InitializeConditionVariable(&queue->condition);
+
+  return true;
+#else
+  pthread_mutexattr_t recursive;
+  bool                ready;
+
+  if (pthread_mutexattr_init(&recursive) != 0)
+    return false;
+
+  ready = pthread_mutexattr_settype(&recursive, PTHREAD_MUTEX_RECURSIVE) == 0
+          && pthread_mutex_init(&queue->submitLock, &recursive) == 0;
+  pthread_mutexattr_destroy(&recursive);
+
+  if (!ready)
+    return false;
+
+  if (pthread_mutex_init(&queue->lock, NULL) != 0) {
+    pthread_mutex_destroy(&queue->submitLock);
+    return false;
+  }
+
+  if (pthread_cond_init(&queue->condition, NULL) != 0) {
+    pthread_mutex_destroy(&queue->lock);
+    pthread_mutex_destroy(&queue->submitLock);
+    return false;
+  }
+
+  return true;
+#endif
 }
 
 static bool
@@ -192,19 +233,9 @@ cuda__initQueue(GPUDevice     *device,
   queue->queue._priv   = queue;
   queue->queue._device = device;
   queue->queue.bits    = GPU_QUEUE_COMPUTE_BIT;
-#if defined(_WIN32) || defined(WIN32)
-  InitializeCriticalSection(&queue->lock);
-  InitializeConditionVariable(&queue->condition);
-#else
-  if (pthread_mutex_init(&queue->lock, NULL) != 0) {
-    return false;
-  }
 
-  if (pthread_cond_init(&queue->condition, NULL) != 0) {
-    pthread_mutex_destroy(&queue->lock);
+  if (!cuda__initLocks(queue))
     return false;
-  }
-#endif
 
   result = native->driver->streamCreate(&queue->stream,
                                         CU_STREAM_NON_BLOCKING);
@@ -488,6 +519,13 @@ cuda_hasComputeDerivatives(const GPUAdapterCuda *adapter) {
   return cuda_hasSubgroups(adapter) && adapter->computeMajor >= 7;
 }
 
+/* the upload buffers are the host's and the device's at once */
+static bool
+cuda_hasThreadedUploads(const GPUAdapterCuda *adapter) {
+  return adapter && adapter->driver->memHostAlloc && adapter->driver->memFreeHost
+         && adapter->driver->memHostGetDevicePointer;
+}
+
 static bool
 cuda_supportsFeature(const GPUAdapter *__restrict adapter,
                      GPUFeature                   feature) {
@@ -528,6 +566,9 @@ cuda_supportsFeature(const GPUAdapter *__restrict adapter,
 
     case GPU_FEATURE_BUFFER_DEVICE_ADDRESS:
       return native->unifiedAddressing != 0;
+
+    case GPU_FEATURE_THREADED_UPLOADS:
+      return cuda_hasThreadedUploads(native);
 
     default:
       return false;
@@ -686,6 +727,10 @@ cuda_createDevice(GPUAdapter   *__restrict adapter,
     supportedMask |= 1ull << GPU_FEATURE_BUFFER_DEVICE_ADDRESS;
   }
 
+  if (cuda_hasThreadedUploads(adapterNative)) {
+    supportedMask |= 1ull << GPU_FEATURE_THREADED_UPLOADS;
+  }
+
   if (!adapterNative || (enabledFeatureMask & ~supportedMask) != 0u) {
     return NULL;
   }
@@ -809,6 +854,7 @@ static GPUResult
 cuda_waitIdle(GPUDevice *__restrict device) {
   GPUDeviceCuda *native;
   GPUQueueCuda  *queue;
+  uint64_t       written;
   GPUResult      result;
   CUresult       cudaResult;
   uint32_t       i;
@@ -833,12 +879,22 @@ cuda_waitIdle(GPUDevice *__restrict device) {
 
     cudaResult = native->driver->streamSynchronize(queue->stream);
     cuda_pop(native->driver);
+    written = 0u;
+
+    if (cudaResult == CUDA_SUCCESS) {
+      written            = queue->writeSerial;
+      queue->writeSerial = 0u;
+    }
+
     cuda_queueUnlock(queue);
 
     if (cudaResult != CUDA_SUCCESS) {
       cuda_report(device, cudaResult, "stream synchronization");
       result = GPU_ERROR_BACKEND_FAILURE;
     }
+
+    /* writes that no submit came after are done too */
+    gpuRetireQueueDone(&native->retire, native->queueList, native->queueCount, &queue->queue, written);
   }
 
   for (i = 0u; i < native->queueCount; i++) {
@@ -893,6 +949,15 @@ cuda_queueLock(GPUQueueCuda *queue) {
   EnterCriticalSection(&queue->lock);
 #else
   pthread_mutex_lock(&queue->lock);
+#endif
+}
+
+bool
+cuda_queueTryLock(GPUQueueCuda *queue) {
+#if defined(_WIN32) || defined(WIN32)
+  return TryEnterCriticalSection(&queue->lock) != 0;
+#else
+  return pthread_mutex_trylock(&queue->lock) == 0;
 #endif
 }
 

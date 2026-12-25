@@ -94,10 +94,8 @@ cuda__textureValid(const GPUTextureCuda *native) {
   return native && (native->array || native->mipmap);
 }
 
-static CUresult
-cuda__textureLevel(GPUTextureCuda *native,
-                   uint32_t        mipLevel,
-                   CUarray        *outArray) {
+CUresult
+cuda_textureLevel(const GPUTextureCuda *native, uint32_t mipLevel, CUarray *outArray) {
   if (outArray) {
     *outArray = NULL;
   }
@@ -122,15 +120,14 @@ cuda__textureLevel(GPUTextureCuda *native,
 }
 
 static void
-cuda_destroyTexture(GPUTexture *__restrict texture) {
+cuda__freeTexture(void *context, void *owner) {
   GPUTextureCuda *native;
   GPUDeviceCuda  *device;
 
-  native = texture ? texture->_priv : NULL;
-  device = texture ? cuda_device(texture->device) : NULL;
+  device = context;
+  native = owner;
 
-  if (cuda__textureValid(native) && device
-      && cuda_push(native->driver, device->context) == GPU_OK) {
+  if (cuda_push(native->driver, device->context) == GPU_OK) {
     if (native->mipmap) {
       (void)native->driver->mipmappedArrayDestroy(native->mipmap);
     } else {
@@ -145,6 +142,23 @@ cuda_destroyTexture(GPUTexture *__restrict texture) {
   }
 
   free(native);
+}
+
+static void
+cuda_destroyTexture(GPUTexture *__restrict texture) {
+  GPUTextureCuda *native;
+  GPUDeviceCuda  *device;
+
+  native = texture ? texture->_priv : NULL;
+  device = texture ? cuda_device(texture->device) : NULL;
+
+  if (cuda__textureValid(native) && device) {
+    cuda_endWrites(device);
+    gpuRetire(&device->retire, device->queueList, device->queueCount, &native->retired, native, cuda__freeTexture);
+  } else {
+    free(native);
+  }
+
   free(texture);
 }
 
@@ -232,9 +246,7 @@ cuda_createTextureView(GPUTexture                     *__restrict texture,
       return GPU_ERROR_BACKEND_FAILURE;
     }
 
-    result = cuda__textureLevel(textureNative,
-                                plan.mipLevel,
-                                &native->array);
+    result = cuda_textureLevel(textureNative, plan.mipLevel, &native->array);
 
     if (result == CUDA_SUCCESS
         && (texture->usage & GPU_TEXTURE_USAGE_STORAGE) != 0u
@@ -362,15 +374,8 @@ cuda_writeTexture(GPUQueue                        *__restrict queue,
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
-  result = queueNative->driver->streamSynchronize(queueNative->stream);
-
-  if (result == CUDA_SUCCESS) {
-    result = cuda__textureLevel(native, region->mipLevel, &copy.dstArray);
-  }
-
-  if (result == CUDA_SUCCESS) {
-    result = queueNative->driver->memcpy3D(&copy);
-  }
+  if ((result = cuda_textureLevel(native, region->mipLevel, &copy.dstArray)) == CUDA_SUCCESS)
+    result = cuda_uploadTexture(queueNative, &copy);
 
   cuda_pop(queueNative->driver);
   cuda_queueUnlock(queueNative);

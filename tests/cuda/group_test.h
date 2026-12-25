@@ -61,11 +61,19 @@ typedef struct GroupTest {
 /* every device of the topology, in one group. entry: a pipeline of each, or NULL */
 bool
 groupTestCreate(GroupTest *test, const FakeTopology *topology, const char *artifact, const char *entry);
+/* ... whose devices have a feature that has to be asked for */
+bool
+groupTestCreateWith(GroupTest          *test,
+                    const FakeTopology *topology,
+                    const char         *artifact,
+                    const char         *entry,
+                    GPUFeature          feature);
 /* false: something the test made is still there, or the driver saw a rule broken */
 bool
 groupTestDestroy(GroupTest *test);
 GPUBuffer*
 groupTestBuffer(GroupTest *test, uint32_t device, uint64_t size, GPUBufferUsageFlags usage);
+/* waits too: the data is there for every queue of every device */
 bool
 groupTestWrite(GroupTest *test, uint32_t device, GPUBuffer *buffer, const void *data, uint64_t size);
 bool

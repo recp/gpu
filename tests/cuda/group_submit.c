@@ -180,6 +180,9 @@ createRing(GroupTest *test, Ring *ring, uint32_t rankCount, const uint32_t *devi
                                 size + sizeof(float)) == GPU_OK);
     }
 
+    /* the ring's queue can be the other one */
+    CHECK(GPUQueueWaitIdle(test->devices[devices[i]].queues[0]) == GPU_OK);
+
     CHECK(GPUCreateFence(test->devices[devices[i]].device, NULL, &ring->fences[i]) == GPU_OK);
   }
 

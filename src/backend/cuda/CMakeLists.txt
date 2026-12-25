@@ -23,6 +23,7 @@ target_sources(gpu PRIVATE
   impl/texture_plan.c
   impl/timeline.c
   impl/transfer.c
+  impl/upload.c
   impl/world.c
 )
 
