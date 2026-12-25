@@ -56,6 +56,7 @@ static ReleaseState kBusy;
 static ReleaseState kKept;
 static ReleaseState kApart;
 static ReleaseState kImported;
+static ReleaseState kHuge;
 static char         kReleaseKey;
 
 @implementation ReleaseObserver
@@ -1088,6 +1089,72 @@ cleanup:
   return correct;
 }
 
+/* a buffer too large for the pool, used again and again: in the set of its first command buffers, in the queues' after,
+ * what the GPU writes in it read back, and it goes with the last one using it */
+static bool
+check_huge(GPUDevice *device) {
+  enum { USES = 8, OWN = 4 };
+  GPUQueueSubmitInfo submit  = {0};
+  GPUCommandBuffer  *command = NULL;
+  GPUBuffer         *huge = NULL, *source = NULL, *readback = NULL;
+  GPUFence          *fence = NULL;
+  GPUQueue          *queue;
+  uint32_t           i;
+  bool               correct = false, released = true;
+
+  if (((GPUDeviceMT *)device->_priv)->commandMode != MTCommandMode4)
+    return true;
+
+  queue = GPUGetQueue(device, GPU_QUEUE_GRAPHICS, 0u);
+  @autoreleasepool {
+    if (!(source = probe_buffer(device, LARGE_PROBE)) || !(readback = probe_buffer(device, LARGE_PROBE))
+        || !(huge = probe_buffer(device, 257u << 20)) || buffer_heap(huge)
+        || GPUCreateFence(device, NULL, &fence) != GPU_OK)
+      goto cleanup;
+    observe_release((id<MTLBuffer>)huge->_priv, &kHuge);
+
+    for (i = 0u; i < USES; i++) {
+      if (!probe_filled(source, readback, i)
+          || !encode_through(queue, source, huge, readback, 256u << 20, &command)
+          || [(id<MTLResidencySet>)mt_commandBuffer(command)->residency containsAllocation:(id<MTLBuffer>)huge->_priv]
+                 != (i < OWN))
+        goto cleanup;
+
+      if (i + 1u == USES) {
+        GPUDestroyBuffer(huge);
+        huge = NULL;
+        if (atomic_load_explicit(&kHuge.count, memory_order_acquire))
+          goto cleanup;
+      }
+
+      submit.ppCommandBuffers   = &command;
+      submit.commandBufferCount = 1u;
+      submit.fence              = fence;
+      GPUResetFence(fence);
+      if (GPUQueueSubmit(queue, &submit) != GPU_OK)
+        goto cleanup;
+      command = NULL;
+      if (GPUWaitFence(fence, UINT64_C(5000000000)) != GPU_OK || !probe_read(readback, i, "huge"))
+        goto cleanup;
+      finish_pending(queue);
+    }
+    correct = true;
+
+cleanup:
+    if (command)
+      GPUDiscardCommandBuffer(command);
+    finish_pending(queue);
+    GPUDestroyBuffer(huge);
+    GPUDestroyBuffer(source);
+    GPUDestroyBuffer(readback);
+    GPUDestroyFence(fence);
+  }
+
+  released = wait_releases(&kHuge, 1u);
+  printf("residency: past the pool's largest=%s released=%s\n", correct ? "pass" : "fail", released ? "pass" : "fail");
+  return correct && released;
+}
+
 /* a full trim with large pooled resources alive: their heaps stay resident while they live, and go with them, no
  * later trim needed (kept, they'd wait empty for a next one that may never come); one the GPU is still on only once
  * it's done. one made after the trim is kept when it goes, for the next that fits */
@@ -1311,6 +1378,7 @@ main(void) {
   atomic_init(&kKept.count, 0u);
   atomic_init(&kApart.count, 0u);
   atomic_init(&kImported.count, 0u);
+  atomic_init(&kHuge.count, 0u);
   kCompleted.signal = dispatch_semaphore_create(0);
   kDiscarded.signal = dispatch_semaphore_create(0);
   kTrimmed.signal   = dispatch_semaphore_create(0);
@@ -1319,6 +1387,7 @@ main(void) {
   kKept.signal      = dispatch_semaphore_create(0);
   kApart.signal     = dispatch_semaphore_create(0);
   kImported.signal  = dispatch_semaphore_create(0);
+  kHuge.signal      = dispatch_semaphore_create(0);
   @autoreleasepool {
     if (GPUCreateInstance(NULL, &instance) != GPU_OK)
       goto cleanup;
@@ -1355,7 +1424,7 @@ main(void) {
     large     = check_large(device);
     apart     = check_formats_apart(device);
     mediums   = check_mediums(device);
-    many      = check_many_large(device);
+    many      = check_many_large(device) && check_huge(device);
     trimmed   = check_trim_in_use(device);
     later     = check_resident_later(adapter, device);
     imported  = check_imported(adapter);
@@ -1374,5 +1443,6 @@ cleanup:
   dispatch_release(kKept.signal);
   dispatch_release(kApart.signal);
   dispatch_release(kImported.signal);
+  dispatch_release(kHuge.signal);
   return status;
 }

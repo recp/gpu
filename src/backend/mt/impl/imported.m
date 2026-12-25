@@ -15,10 +15,11 @@
  */
 
 /* memory a buffer imported, like a model's mapped weights, is in none of the
- * pool's heaps. once a few command buffers used it, it joins one residency set
- * every queue holds: command buffers then say nothing about it. what goes
- * unused for a while leaves the set, so two large ones taking turns needn't
- * both fit, and comes back once it's used as often again.
+ * pool's heaps, nor is a buffer too large for them (buffer->_alone). once a few
+ * command buffers used it, it joins one residency set every queue holds:
+ * command buffers then say nothing about it. what goes unused for a while
+ * leaves the set, so two large ones taking turns needn't both fit, and comes
+ * back once it's used as often again.
  *
  * Metal unmaps what no work used for a second or two, the queues' sets
  * included, and the next command buffer waits for all of it: 17-44 ms for 2 GB

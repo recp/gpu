@@ -135,6 +135,9 @@ mt_createBuffer(GPUDevice                 *__restrict device,
   }
 
   (*outBuffer)->_pooled = pooled;
+  @autoreleasepool {
+    (*outBuffer)->_alone = host || !buffer.heap;
+  }
   if (host) {
     (*outBuffer)->_hostImported   = true;
     (*outBuffer)->_allocationSize = host->allocationSize;

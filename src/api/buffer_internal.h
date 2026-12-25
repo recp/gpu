@@ -35,8 +35,9 @@ struct GPUBuffer {
   bool                         _sparse;
   bool                         _hostImported;
   bool                         _pooled;        /* Metal: in a heap every queue holds resident */
+  bool                         _alone;         /* Metal: an allocation of its own, in no heap */
   uint32_t                     _residencyUses; /* Metal: mt_useImported */
-  void                        *_residency;     /* Metal: imported memory's place in impl/imported.m */
+  void                        *_residency;     /* Metal: the place of one alone in impl/imported.m */
   uint64_t                     _metBy;         /* Metal: the command buffer that saw to its residency last */
   uint64_t                     _uid; /* the bind group cache's key (descr/descriptor.c): never repeats, 0 until first bound */
 };

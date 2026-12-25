@@ -379,10 +379,11 @@ mt_meetBuffer(GPUCommandBuffer *cmdb, MTCommandBuffer *native, GPUBuffer *buffer
     return;
   }
 
-  /* imported memory is in no heap: every queue holds it too once it's used
-   * again and again. the buffer may go once recorded, so that is held; room
-   * for the hold comes first, as failing leaves the other way open */
-  if (buffer->_hostImported && native->modern && mt__reserveHeld(native)
+  /* imported memory and what is too large for the pool are in no heap: every
+   * queue holds them too once they're used again and again. the buffer may go
+   * once recorded, so that is held; room for the hold comes first, as failing
+   * leaves the other way open */
+  if (buffer->_alone && native->modern && mt__reserveHeld(native)
       && (held = mt_useImported((GPUDeviceMT *)cmdb->_queue->_device->_priv, buffer, native->serial))) {
     if (mt__residencyFirstUse(native, held))
       native->heldObjects[native->heldObjectCount++] = held;
