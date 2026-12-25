@@ -7,6 +7,7 @@ struct Shape {
   c_stride: uint
   a_offset: uint
   b_offset: uint
+  extra:    uint /* the first of the values */
 }
 
 kern(128) tile(lhs: [uint] #buffer(0) #group(0),
@@ -48,6 +49,20 @@ kern(128) square(lhs: [uint] #buffer(0) #group(0),
   let c = tensor_slice(tensor_view(output, 0, s.k, s.k, s.c_stride), group.x * 64, group.y * 64)
 
   tensor_store(tensor_matmul<float, 64, 64, workgroup>(a, b), c)
+}
+
+/* neighbours along x have a head's next queries, and its keys and values in common */
+kern(128) attend(lhs: [uint] #buffer(0) #group(0),
+                 rhs: [uint] #buffer(1) #group(0),
+                 inout output: [float] #buffer(2) #group(0),
+                 s: Shape #buffer(3) #group(0),
+                 group: uint2 #workgroup_id) {
+  let queries = tensor_slice(tensor_view<bf16>(lhs, s.a_offset, 64, s.m, s.a_stride), 0, group.x * 64)
+  let keys    = tensor_view<bf16>(rhs, s.b_offset, 64, s.k, s.b_stride)
+  let values  = tensor_view<bf16>(rhs, s.extra, 64, s.k, s.b_stride)
+  let means   = tensor_slice(tensor_view(output, 0, 64, s.m, s.c_stride), 0, group.x * 64)
+
+  tensor_store(tensor_attention<float, 64, 64, workgroup>(queries, keys, values, 0.125), means)
 }
 
 /* neighbours along x have no side in common */

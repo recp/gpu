@@ -31,6 +31,8 @@ enum {
   UNIFORM_OFFSET = 256u,
   BATCH_OFFSET   = 512u, /* of the left matrices in their buffer */
   BOTH_MADE      = 3u,
+  ATTENTION_MAPS = 3u, /* queries, keys and values */
+  FETCHED_KEYS   = 128u,
   GRIDS          = 16u,
   KERNEL_OBJECTS = 2u /* the module and its table */
 };
@@ -56,7 +58,7 @@ typedef struct Shape {
   uint32_t cStride;
   uint32_t aOffset;
   uint32_t bOffset;
-  uint32_t extra; /* the scales' stride, or how far apart the right ones of a batch are, in fours */
+  uint32_t extra; /* the scales' stride, how far apart the right ones of a batch are, in fours, or the first value */
 } Shape;
 
 /* how far apart the matrices of a batch are, pushed */
@@ -108,7 +110,15 @@ static uint32_t gStride;     /* the pipeline's own constant, 0: it has none */
 static bool     gHasMaps;
 static Kind     gKind;
 
-static const Shape kShape = {.k = 80u, .m = 48u, .n = 56u, .aStride = 80u, .bStride = 64u, .cStride = 56u};
+static const Shape kShape = {
+  .k       = 80u,
+  .m       = 48u,
+  .n       = 56u,
+  .aStride = 80u,
+  .bStride = 64u,
+  .cStride = 56u,
+  .extra   = 2048u
+};
 
 /* an odd depth: the last byte of a row has one element */
 static const Shape kPacked = {
@@ -287,6 +297,62 @@ squareRun(FakeCall *call) {
                           shape->aStride,
                           0u);
   }
+}
+
+/* a cluster shares the keys and the values, and each of its groups has queries of its own */
+static void
+attendRun(FakeCall *call) {
+  FakeTensorMap map;
+  const uint8_t *maps;
+  const Shape   *shape;
+  uint32_t       sharing;
+  uint32_t       found[ATTENTION_MAPS] = {0};
+  uint32_t       i;
+
+  sharing  = noteLaunch(call);
+  gHasMaps = call->paramCount == 5u;
+
+  if (!gHasMaps)
+    return;
+
+  shape   = *(const Shape *const *)call->params[3];
+  maps    = call->params[4];
+  gWrong += call->paramSizes[4] != 64u + ATTENTION_MAPS * 128u;
+  memcpy(&gMade, maps, sizeof(gMade));
+  gWrong += gMade != (1u << ATTENTION_MAPS) - 1u;
+
+  for (i = 0u; i < ATTENTION_MAPS; i++) {
+    memcpy(&map, maps + 64u + i * 128u, sizeof(map));
+    found[0] += mapMatches(&map,
+                           64u,
+                           *(const uint64_t *)call->params[0],
+                           LHS_COUNT,
+                           shape->aOffset,
+                           64u,
+                           shape->m,
+                           shape->aStride,
+                           0u);
+    found[1] += mapMatches(&map,
+                           FETCHED_KEYS / sharing,
+                           *(const uint64_t *)call->params[1],
+                           RHS_COUNT,
+                           shape->bOffset,
+                           64u,
+                           shape->k,
+                           shape->bStride,
+                           0u);
+    found[2] += mapMatches(&map,
+                           FETCHED_KEYS / sharing,
+                           *(const uint64_t *)call->params[1],
+                           RHS_COUNT,
+                           shape->extra,
+                           64u,
+                           shape->k,
+                           shape->bStride,
+                           0u);
+  }
+
+  gWrong += found[0] != 1u || found[1] != 1u || found[2] != 1u;
 }
 
 static bool
@@ -933,6 +999,23 @@ checkConstants(const char *artifact) {
   return true;
 }
 
+/* a device whose units don't take maps for it has no clusters either */
+static bool
+checkAttention(const char *artifact) {
+  static const ClusterCase cases[] = {
+    {"0", 0u, 0u, 9}, {"2", 2u, 0u, 9}, {"4", 4u, 0u, 9}, {"8", 8u, 0u, 9}, {"4", 0u, 0u, 10}
+  };
+  Objects                  objects;
+  uint32_t                 i;
+
+  for (i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    CHECK(runGrids(artifact, "attend", &cases[i], &objects));
+    CHECK(gHasMaps == (cases[i].computeMajor == 9));
+  }
+
+  return true;
+}
+
 /* its tile is the device's to pick: each launch has the threads of the first */
 static void
 pickedRun(FakeCall *call) {
@@ -997,12 +1080,13 @@ checkPicked(const char *artifact) {
 
 int
 main(int argc, char **argv) {
-  static const FakeKernel kernels[5] = {
+  static const FakeKernel kernels[] = {
     {.name = "tile", .describe = tileDescribe, .run = tileRun},
     {.name = "square", .describe = squareDescribe, .run = squareRun},
     {.name = "apart", .describe = tileDescribe, .run = tileRun},
     {.name = "stated", .describe = tileDescribe, .run = tileRun},
-    {.name = "picked", .describe = tileDescribe, .run = pickedRun}
+    {.name = "picked", .describe = tileDescribe, .run = pickedRun},
+    {.name = "attend", .describe = tileDescribe, .run = attendRun}
   };
   uint32_t i;
 
@@ -1053,6 +1137,11 @@ main(int argc, char **argv) {
     return 1;
 
   puts("pipeline constants ok");
+
+  if (!checkAttention(argv[1]))
+    return 1;
+
+  puts("attention ok");
 
   if (!checkPicked(argv[1]))
     return 1;
