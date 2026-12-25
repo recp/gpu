@@ -279,35 +279,25 @@ uslCUDAExactSM(uint32_t architecture) {
   }
 }
 
+/* the newest target that isn't newer than the device: code for one, without
+ * what is only that one's ("a"), runs on all that come after it */
 static inline uint32_t
 uslCUDATargetSM(uint32_t architecture) {
-  switch (architecture) {
-    case 50u:
-    case 52u:
-    case 53u:
-    case 60u:
-    case 61u:
-    case 62u:
-    case 70u:
-    case 72u:
-    case 75u:
-    case 80u:
-    case 86u:
-    case 87u:
-    case 89u:
-    case 90u:
-    case 100u:
-    case 101u:
-    case 103u:
-    case 107u:
-    case 110u:
-    case 120u:
-    case 121u:
-      return architecture;
+  static const uint8_t targets[] = {
+    121u, 120u, 110u, 107u, 103u, 100u, 90u, 89u, 88u, 87u, 86u, 80u, 75u, 72u, 70u, 62u, 61u, 60u, 53u, 52u, 50u
+  };
+  uint32_t i;
 
-    default:
-      return architecture > 121u ? 121u : 0u;
+  /* PTX 9.0 calls it 110, so it stands for no other */
+  if (architecture == 101u)
+    return architecture;
+
+  for (i = 0u; i < GPU_ARRAY_LEN(targets); i++) {
+    if (targets[i] <= architecture)
+      return targets[i];
   }
+
+  return 0u;
 }
 
 static inline int

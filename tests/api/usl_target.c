@@ -130,6 +130,8 @@ main(void) {
   ok &= target.profile == USL_TARGET_PROFILE_NONE;
   ok &= uslCUDASMAtom(&atom, 89u);
   ok &= strcmp(atom.text, "sm_89") == 0;
+  ok &= uslCUDASMAtom(&atom, 88u);
+  ok &= strcmp(atom.text, "sm_88") == 0;
   ok &= uslCUDASMAtom(&atom, 90u);
   ok &= strcmp(atom.text, "sm_90a") == 0;
   ok &= uslCUDASMAtom(&atom, 107u);
@@ -138,7 +140,13 @@ main(void) {
   ok &= strcmp(atom.text, "sm_120a") == 0;
   ok &= uslCUDASMAtom(&atom, 130u);
   ok &= strcmp(atom.text, "sm_121") == 0;
-  ok &= !uslCUDASMAtom(&atom, 91u);
+  ok &= uslCUDASMAtom(&atom, 91u);
+  ok &= strcmp(atom.text, "sm_90") == 0;
+  ok &= uslCUDASMAtom(&atom, 101u);
+  ok &= strcmp(atom.text, "sm_101a") == 0;
+  ok &= uslCUDASMAtom(&atom, 102u);
+  ok &= strcmp(atom.text, "sm_100") == 0;
+  ok &= !uslCUDASMAtom(&atom, 37u);
   ok &= !uslCUDASMAtom(&atom, 0u);
   ok &= uslCUDAPTXVersion(10999) == 0u;
   ok &= uslCUDAPTXVersion(11000) == 700u;
