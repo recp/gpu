@@ -1,0 +1,29 @@
+struct Shape {
+  k:            uint
+  m:            uint
+  n:            uint
+  a_stride:     uint
+  b_stride:     uint
+  c_stride:     uint
+  a_offset:     uint
+  b_offset:     uint
+  scale_stride: uint
+}
+
+kern(256) tile(lhs: [uint] #buffer(0) #group(0),
+               rhs: [uint] #buffer(1) #group(0),
+               inout output: [float] #buffer(2) #group(0),
+               s: Shape #buffer(3) #group(0),
+               lhs_scales: [uint] #buffer(4) #group(0),
+               rhs_scales: [uint] #buffer(5) #group(0),
+               group: uint2 #workgroup_id) {
+  let blocks = (s.k + 15u) / 16u
+  let a = tensor_scale<16>(tensor_view<f4>(lhs, s.a_offset, s.k, s.m, s.a_stride),
+                           tensor_view<e4m3>(lhs_scales, 0, blocks, s.m, s.scale_stride))
+  let b = tensor_scale<16>(tensor_view<f4>(rhs, s.b_offset, s.k, s.n, s.b_stride),
+                           tensor_view<e4m3>(rhs_scales, 0, blocks, s.n, s.scale_stride))
+  let c = tensor_slice(tensor_view(output, 0, s.n, s.m, s.c_stride), group.x * 128, group.y * 128)
+
+  tensor_store(tensor_matmul<float, 128, 128, workgroup>(tensor_slice(a, 0, group.y * 128),
+                                                         tensor_slice(tensor_transpose(b), group.x * 128, 0)), c)
+}

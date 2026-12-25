@@ -34,15 +34,18 @@ gpu_add_usl_fixtures(GPU_CUDA_GROUP_USL_FIXTURES ptx group
   "${PROJECT_SOURCE_DIR}/benchmarks/device_group.usl"
 )
 set(GPU_USL_FIXTURE_TARGET_CAPS sm_80)
-gpu_add_usl_fixtures(GPU_CUDA_TENSOR_MAP_USL_FIXTURE ptx group "${CMAKE_CURRENT_SOURCE_DIR}/tensor_map.usl")
+gpu_add_usl_fixtures(GPU_CUDA_TENSOR_MAP_USL_FIXTURES ptx group
+  "${CMAKE_CURRENT_SOURCE_DIR}/tensor_map.usl"
+  "${CMAKE_CURRENT_SOURCE_DIR}/tensor_map_packed.usl"
+)
 unset(GPU_USL_FIXTURE_TARGET_CAPS)
 add_custom_target(gpu-cuda-group-fixtures DEPENDS
   ${GPU_CUDA_GROUP_USL_FIXTURES}
-  ${GPU_CUDA_TENSOR_MAP_USL_FIXTURE}
+  ${GPU_CUDA_TENSOR_MAP_USL_FIXTURES}
 )
 
-# gpu_add_fake_cuda_test(name source fixture)
-function(gpu_add_fake_cuda_test name source fixture)
+# gpu_add_fake_cuda_test(name source [fixture...])
+function(gpu_add_fake_cuda_test name source)
   set(target "gpu-${name}-test")
   add_executable(${target} "${source}" group_test.c)
   add_dependencies(${target} gpu-cuda-group-fixtures gpu-fake-nvml gpu-fake-nccl)
@@ -53,7 +56,7 @@ function(gpu_add_fake_cuda_test name source fixture)
     C_EXTENSIONS NO
   )
   target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
-  add_test(NAME ${name} COMMAND ${target} "${fixture}")
+  add_test(NAME ${name} COMMAND ${target} ${ARGN})
   set_tests_properties(${name} PROPERTIES
     ENVIRONMENT "LD_LIBRARY_PATH=${fakeDriverDir};DYLD_LIBRARY_PATH=${fakeDriverDir}"
     LABELS "cuda;fake"
@@ -65,9 +68,9 @@ list(GET GPU_CUDA_GROUP_USL_FIXTURES 0 groupFixture)
 list(GET GPU_CUDA_GROUP_USL_FIXTURES 1 launchFixture)
 gpu_add_fake_cuda_test(cuda-device-group device_group.c "${groupFixture}")
 gpu_add_fake_cuda_test(cuda-launch launch.c "${launchFixture}")
-gpu_add_fake_cuda_test(cuda-tensor-map tensor_map.c "${GPU_CUDA_TENSOR_MAP_USL_FIXTURE}")
+gpu_add_fake_cuda_test(cuda-tensor-map tensor_map.c ${GPU_CUDA_TENSOR_MAP_USL_FIXTURES})
 gpu_add_fake_cuda_test(cuda-collective collective.c "${groupFixture}")
-gpu_add_fake_cuda_test(cuda-world world.c "")
+gpu_add_fake_cuda_test(cuda-world world.c)
 target_link_libraries(gpu-cuda-world-test PRIVATE Threads::Threads)
 
 # a library too old for it is as good as none

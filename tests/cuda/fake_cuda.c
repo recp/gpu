@@ -176,6 +176,8 @@ static struct {
   uint32_t        touchCapacity;
   uint32_t        errors;
   uint32_t        slowCalls;
+  uint32_t        tableWord;  /* 0: none */
+  uint32_t        tableValue;
   uint32_t        live;
   bool            initialized;
   bool            hold;
@@ -700,6 +702,13 @@ FAKE_API
 uint32_t
 fakeCudaErrors(void) {
   return fake.errors;
+}
+
+FAKE_API
+void
+fakeCudaSetTableWord(uint32_t word, uint32_t value) {
+  fake.tableWord  = word;
+  fake.tableValue = value;
 }
 
 FAKE_API
@@ -1513,6 +1522,9 @@ fakeParseGlobal(const char *text) {
     global->words[i] = (uint32_t)strtoul(text, (char **)&text, 10);
     text += *text == ',';
   }
+
+  if (fake.tableWord > 0u && fake.tableWord < global->count)
+    global->words[fake.tableWord] = fake.tableValue;
 
   return global;
 }

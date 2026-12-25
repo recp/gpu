@@ -45,7 +45,15 @@ typedef struct Shape {
   uint32_t cStride;
   uint32_t aOffset;
   uint32_t bOffset;
+  uint32_t scaleStride; /* of packed elements only */
 } Shape;
+
+/* a number of the shape, and the maps a launch has with it */
+typedef struct Place {
+  size_t   member;
+  uint32_t value;
+  uint32_t made;
+} Place;
 
 typedef struct TileTest {
   GroupTest     group;
@@ -61,8 +69,20 @@ static uint32_t gRuns;
 static uint32_t gWrong;
 static uint32_t gMade;
 static bool     gHasMaps;
+static bool     gPacked; /* elements of 4 bits, with a scale for each 16 */
 
 static const Shape kShape = {.k = 80u, .m = 48u, .n = 56u, .aStride = 80u, .bStride = 64u, .cStride = 56u};
+
+/* an odd depth: the last byte of a row has one element */
+static const Shape kPacked = {
+  .k           = 81u,
+  .m           = 48u,
+  .n           = 56u,
+  .aStride     = 96u,
+  .bStride     = 128u,
+  .cStride     = 56u,
+  .scaleStride = 8u
+};
 
 static void
 tileDescribe(FakeCall *call) {
@@ -80,6 +100,11 @@ mapMatches(const FakeTensorMap *map,
            uint32_t             columns,
            uint32_t             rows,
            uint32_t             stride) {
+  /* two in a byte */
+  if (gPacked)
+    return map->address == address + first / 2u && map->rowBytes == stride / 2u && map->columns == (columns + 1u) / 2u
+           && map->rows == rows && map->bits == 8u && map->box[0] == 128u && map->box[1] == 128u;
+
   return map->address == address + first * 2u && map->rowBytes == stride * 2u && map->columns == columns
          && map->rows == rows && map->bits == 16u && map->box[0] == 64u;
 }
@@ -90,17 +115,19 @@ tileRun(FakeCall *call) {
   FakeTensorMap map;
   const uint8_t *maps;
   const Shape   *shape;
+  uint32_t       last;
 
+  last = gPacked ? 6u : 4u;
   gRuns++;
   gMade    = 0u;
-  gHasMaps = call->paramCount == 5u;
+  gHasMaps = call->paramCount == last + 1u;
 
   if (!gHasMaps)
     return;
 
   shape = *(const Shape *const *)call->params[3];
-  maps  = call->params[4];
-  gWrong += call->paramSizes[4] != 64u + 2u * 128u;
+  maps  = call->params[last];
+  gWrong += call->paramSizes[last] != 64u + 2u * 128u;
   memcpy(&gMade, maps, sizeof(gMade));
 
   if ((gMade & 1u) != 0u) {
@@ -110,7 +137,12 @@ tileRun(FakeCall *call) {
 
   if ((gMade & 2u) != 0u) {
     memcpy(&map, maps + 192u, sizeof(map));
-    gWrong += !mapMatches(&map, *(const uint64_t *)call->params[1], shape->bOffset, shape->n, shape->k, shape->bStride);
+    gWrong += !mapMatches(&map,
+                          *(const uint64_t *)call->params[1],
+                          shape->bOffset,
+                          gPacked ? shape->k : shape->n,
+                          gPacked ? shape->n : shape->k,
+                          shape->bStride);
   }
 }
 
@@ -123,7 +155,7 @@ writeShape(TileTest *test, const Shape *shape) {
 static bool
 bindTile(TileTest *test, GPUBuffer *output, GPUBindGroup **outGroup) {
   GPUBindGroupCreateInfo info       = {0};
-  GPUBindGroupEntry      entries[4] = {0};
+  GPUBindGroupEntry      entries[6] = {0};
 
   entries[0].bindingType   = GPU_BINDING_READ_ONLY_STORAGE_BUFFER;
   entries[0].buffer.buffer = test->lhs;
@@ -141,11 +173,15 @@ bindTile(TileTest *test, GPUBuffer *output, GPUBindGroup **outGroup) {
   entries[3].buffer.buffer = test->uniform;
   entries[3].buffer.offset = UNIFORM_OFFSET;
   entries[3].buffer.size   = sizeof(Shape);
+  entries[4]               = entries[0];
+  entries[4].binding       = 4u;
+  entries[5]               = entries[0];
+  entries[5].binding       = 5u;
   info.chain.sType         = GPU_STRUCTURE_TYPE_BIND_GROUP_CREATE_INFO;
   info.chain.structSize    = sizeof(info);
   info.layout              = test->group.devices[0].layout->bindGroupLayouts[0];
   info.pEntries            = entries;
-  info.entryCount          = 4u;
+  info.entryCount          = gPacked ? 6u : 4u;
 
   return GPUCreateBindGroup(test->group.devices[0].device, &info, outGroup) == GPU_OK;
 }
@@ -235,25 +271,15 @@ launch(TileTest *test, GPUBindGroup *bindings, uint32_t made) {
 
 /* rows that don't lie on 16 bytes, first elements that don't, and matrices of nothing */
 static bool
-checkPlaces(TileTest *test) {
+checkPlaces(TileTest *test, const Shape *base, const Place *places, uint32_t count) {
   Shape    shape;
   uint32_t i;
 
-  static const struct {
-    size_t   member;
-    uint32_t value;
-    uint32_t made;
-  } cases[] = {
-    {offsetof(Shape, aStride), 88u, 3u}, {offsetof(Shape, aStride), 84u, 2u}, {offsetof(Shape, bStride), 60u, 1u},
-    {offsetof(Shape, aOffset), 24u, 3u}, {offsetof(Shape, aOffset), 4u, 2u},  {offsetof(Shape, bOffset), 9u, 1u},
-    {offsetof(Shape, m), 0u, 2u},        {offsetof(Shape, k), 0u, 0u},        {offsetof(Shape, n), 0u, 1u}
-  };
-
-  for (i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
-    shape = kShape;
-    memcpy((uint8_t *)&shape + cases[i].member, &cases[i].value, sizeof(cases[i].value));
+  for (i = 0u; i < count; i++) {
+    shape = *base;
+    memcpy((uint8_t *)&shape + places[i].member, &places[i].value, sizeof(places[i].value));
     CHECK(writeShape(test, &shape));
-    CHECK(launch(test, test->bindings, cases[i].made));
+    CHECK(launch(test, test->bindings, places[i].made));
   }
 
   return true;
@@ -261,6 +287,12 @@ checkPlaces(TileTest *test) {
 
 static bool
 checkUniform(const char *artifact) {
+  static const Place places[] = {
+    {offsetof(Shape, aStride), 88u, 3u}, {offsetof(Shape, aStride), 84u, 2u}, {offsetof(Shape, bStride), 60u, 1u},
+    {offsetof(Shape, aOffset), 24u, 3u}, {offsetof(Shape, aOffset), 4u, 2u},  {offsetof(Shape, bOffset), 9u, 1u},
+    {offsetof(Shape, m), 0u, 2u},        {offsetof(Shape, k), 0u, 0u},        {offsetof(Shape, n), 0u, 1u}
+  };
+
   FakeTopology      topology;
   TileTest          test;
   Shape             shape;
@@ -272,7 +304,7 @@ checkUniform(const char *artifact) {
   CHECK(writeShape(&test, &kShape));
   CHECK(launch(&test, test.bindings, BOTH_MADE));
   CHECK(gHasMaps);
-  CHECK(checkPlaces(&test));
+  CHECK(checkPlaces(&test, &kShape, places, sizeof(places) / sizeof(places[0])));
 
   /* the numbers are those of the submit, and making maps allocates nothing */
   shape         = kShape;
@@ -358,6 +390,56 @@ checkWriter(const char *artifact, Writer writer) {
   return closeTile(&test);
 }
 
+/* elements of 4 bits are described as bytes. a first one or a row that ends inside a byte can't be */
+static bool
+checkPacked(const char *artifact) {
+  static const Place places[] = {
+    {offsetof(Shape, k), 80u, 3u},        {offsetof(Shape, aStride), 128u, 3u}, {offsetof(Shape, aStride), 112u, 2u},
+    {offsetof(Shape, aStride), 97u, 2u},  {offsetof(Shape, bStride), 130u, 1u}, {offsetof(Shape, aOffset), 32u, 3u},
+    {offsetof(Shape, aOffset), 33u, 2u},  {offsetof(Shape, bOffset), 16u, 1u},  {offsetof(Shape, bOffset), 1u, 1u},
+    {offsetof(Shape, bOffset), 224u, 3u}, {offsetof(Shape, m), 0u, 2u},         {offsetof(Shape, k), 0u, 0u}
+  };
+
+  FakeTopology topology;
+  TileTest     test;
+
+  fakeTopologySwitch(&topology, 1u, 0u);
+  topology.computeMajor = 10;
+  topology.computeMinor = 0;
+  gPacked               = true;
+  CHECK(openTile(&test, &topology, artifact));
+  CHECK(writeShape(&test, &kPacked));
+  CHECK(launch(&test, test.bindings, BOTH_MADE));
+  CHECK(gHasMaps);
+  CHECK(checkPlaces(&test, &kPacked, places, sizeof(places) / sizeof(places[0])));
+  CHECK(closeTile(&test));
+  gPacked = false;
+
+  return true;
+}
+
+/* a kernel whose first matrix is of a kind the host doesn't know: it runs, without that map */
+static bool
+checkUnknown(const char *artifact) {
+  static const uint32_t words[][2] = {{3u, 32u}, {3u, 0u}, {6u, 64u}}; /* bits, swizzle */
+  FakeTopology          topology;
+  TileTest              test;
+  uint32_t              i;
+
+  for (i = 0u; i < sizeof(words) / sizeof(words[0]); i++) {
+    fakeCudaSetTableWord(words[i][0], words[i][1]);
+    fakeTopologySwitch(&topology, 1u, 0u);
+    CHECK(openTile(&test, &topology, artifact));
+    CHECK(writeShape(&test, &kShape));
+    CHECK(launch(&test, test.bindings, 2u));
+    CHECK(closeTile(&test));
+  }
+
+  fakeCudaSetTableWord(0u, 0u);
+
+  return true;
+}
+
 /* a device without the engine compiles kernels that don't ask for maps */
 static bool
 checkWithout(const char *artifact) {
@@ -379,8 +461,8 @@ int
 main(int argc, char **argv) {
   static const FakeKernel kernel = {.name = "tile", .describe = tileDescribe, .run = tileRun};
 
-  if (argc != 2) {
-    fprintf(stderr, "usage: gpu-cuda-tensor-map-test artifact.us\n");
+  if (argc != 3) {
+    fprintf(stderr, "usage: gpu-cuda-tensor-map-test artifact.us packed.us\n");
     return 1;
   }
 
@@ -392,6 +474,11 @@ main(int argc, char **argv) {
   }
 
   puts("tensor maps ok");
+
+  if (!checkPacked(argv[2]) || !checkUnknown(argv[1]))
+    return 1;
+
+  puts("packed elements ok");
 
   if (!checkWithout(argv[1]))
     return 1;

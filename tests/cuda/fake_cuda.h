@@ -134,6 +134,10 @@ fakeCudaClearOps(void);
 /* rules broken so far; the first is printed when it happens */
 uint32_t
 fakeCudaErrors(void);
+/* another value for a word of the tables in the modules loaded from now on.
+ * word 0: they are as they were compiled */
+void
+fakeCudaSetTableWord(uint32_t word, uint32_t value);
 /* driver calls that allocate, make objects or wait for the device */
 uint32_t
 fakeCudaSlowCalls(void);

@@ -26,7 +26,10 @@
  *
  * a map has to hold the numbers the kernel reads in that launch, so it is made
  * when they are final, at the launch. without a map the kernel fetches its
- * tiles by itself: leaving one out is always right.
+ * tiles by itself: leaving one out is always right. so a kind of matrix that
+ * isn't known here gets none, and its kernel still runs.
+ *
+ * the engine has no elements of 4 bits: their maps are of bytes, two in each.
  */
 
 #include "../common.h"
@@ -166,14 +169,16 @@ cuda_readTensorMaps(GPUComputePipelineCuda *pipeline, const char *entryPoint) {
   for (i = 0u; i < count && valid; i++) {
     words        = &table[2u + i * CUDA__TABLE_MAP_WORDS];
     map          = &maps->maps[i];
-    map->param   = words[0];
-    map->bits    = words[1];
-    map->box[0]  = words[2];
-    map->box[1]  = words[3];
-    map->swizzle = words[4];
-    valid        = map->param < pipeline->paramCount
-                   && pipeline->params[map->param].kind == GPUShaderPTXParamBuffer
-                   && (map->bits == 8u || map->bits == 16u) && map->swizzle == 128u;
+    map->param  = words[0];
+    map->box[0] = words[1] == 4u ? words[2] / 2u : words[2];
+    map->box[1] = words[3];
+
+    if ((words[1] != 4u && words[1] != 8u && words[1] != 16u) || words[4] != 128u)
+      continue;
+
+    map->bits = words[1];
+    valid     = map->param < pipeline->paramCount
+                && pipeline->params[map->param].kind == GPUShaderPTXParamBuffer;
 
     for (j = 0u; j < CUDA_TENSOR_MAP_NUMBERS && valid; j++) {
       valid = cuda__placeNumber(pipeline, maps, words[5u + 2u * j], words[6u + 2u * j], &map->numbers[j]);
@@ -235,6 +240,8 @@ cuda_makeTensorMaps(const GPUComputePipelineCuda *pipeline, const uint8_t *param
   GPUCUDA                 *driver;
   uint64_t                 dims[2];
   CUdeviceptr              address;
+  uint64_t                 first;
+  uint64_t                 rowBits;
   uint64_t                 rowBytes;
   uint32_t                 numbers[CUDA_TENSOR_MAP_NUMBERS];
   uint32_t                 i;
@@ -251,7 +258,10 @@ cuda_makeTensorMaps(const GPUComputePipelineCuda *pipeline, const uint8_t *param
   for (i = 0u; i < maps->count; i++) {
     map = &maps->maps[i];
 
-    j   = 0u;
+    if (map->bits == 0u)
+      continue;
+
+    j = 0u;
 
     while (j < CUDA_TENSOR_MAP_NUMBERS && cuda__number(pipeline, paramData, &map->numbers[j], &numbers[j])) {
       j++;
@@ -261,17 +271,19 @@ cuda_makeTensorMaps(const GPUComputePipelineCuda *pipeline, const uint8_t *param
       continue;
 
     memcpy(&address, paramData + pipeline->params[map->param].dataOffset, sizeof(address));
-    address += (uint64_t)numbers[CUDA__FIRST] * (map->bits / 8u);
-    rowBytes = (uint64_t)numbers[CUDA__STRIDE] * (map->bits / 8u);
-    dims[0]  = numbers[CUDA__COLUMNS];
-    dims[1]  = numbers[CUDA__ROWS];
+    first     = (uint64_t)numbers[CUDA__FIRST] * map->bits;
+    rowBits   = (uint64_t)numbers[CUDA__STRIDE] * map->bits;
+    address  += first / 8u;
+    rowBytes  = rowBits / 8u;
+    dims[0]   = map->bits == 4u ? ((uint64_t)numbers[CUDA__COLUMNS] + 1u) / 2u : numbers[CUDA__COLUMNS];
+    dims[1]   = numbers[CUDA__ROWS];
 
-    /* what the engine can't address, or has nothing of */
-    if (((address | rowBytes) & 15u) != 0u || dims[0] == 0u || dims[1] == 0u)
+    /* what the engine can't address, on 16 bytes, or has nothing of */
+    if ((first & 7u) != 0u || (address & 15u) != 0u || (rowBits & 127u) != 0u || dims[0] == 0u || dims[1] == 0u)
       continue;
 
     if (driver->tensorMapEncodeTiled(&outParam->maps[i],
-                                     map->bits == 8u ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_UINT16,
+                                     map->bits == 16u ? CU_TENSOR_MAP_DATA_TYPE_UINT16 : CU_TENSOR_MAP_DATA_TYPE_UINT8,
                                      2u,
                                      (void *)(uintptr_t)address,
                                      dims,

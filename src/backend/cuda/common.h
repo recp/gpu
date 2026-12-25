@@ -167,10 +167,9 @@ typedef struct GPUCudaNumber {
 
 /* a matrix the kernel's tiles are copied from */
 typedef struct GPUCudaTensorMap {
-  uint32_t      param; /* its address */
-  uint32_t      bits;  /* of an element */
-  uint32_t      box[2];
-  uint32_t      swizzle;
+  uint32_t      param;  /* its address */
+  uint32_t      bits;   /* of an element, 0: of a kind that gets no map */
+  uint32_t      box[2]; /* its columns are bytes for elements of 4 bits */
   GPUCudaNumber numbers[CUDA_TENSOR_MAP_NUMBERS]; /* its first element, columns, rows and stride */
 } GPUCudaTensorMap;
 
