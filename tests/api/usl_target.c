@@ -132,6 +132,8 @@ main(void) {
   ok &= strcmp(atom.text, "sm_89") == 0;
   ok &= uslCUDASMAtom(&atom, 90u);
   ok &= strcmp(atom.text, "sm_90a") == 0;
+  ok &= uslCUDASMAtom(&atom, 107u);
+  ok &= strcmp(atom.text, "sm_107a") == 0;
   ok &= uslCUDASMAtom(&atom, 120u);
   ok &= strcmp(atom.text, "sm_120a") == 0;
   ok &= uslCUDASMAtom(&atom, 130u);
@@ -145,9 +147,11 @@ main(void) {
   ok &= uslCUDAPTXVersion(12090) == 808u;
   ok &= uslCUDAPTXVersion(13000) == 900u;
   ok &= uslCUDAPTXVersion(13030) == 903u;
-  ok &= uslCUDAPTXVersion(14000) == 903u;
-  ok &= uslCUDAPTXAtom(&atom, 903u);
-  ok &= strcmp(atom.text, "ptx_9_3") == 0;
+  ok &= uslCUDAPTXVersion(13040) == 904u;
+  ok &= uslCUDAPTXVersion(13050) == 905u;
+  ok &= uslCUDAPTXVersion(14000) == 905u;
+  ok &= uslCUDAPTXAtom(&atom, 905u);
+  ok &= strcmp(atom.text, "ptx_9_5") == 0;
   ok &= !uslCUDAPTXAtom(&atom, 0u);
 
   return ok ? 0 : 1;

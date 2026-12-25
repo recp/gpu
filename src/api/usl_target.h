@@ -268,6 +268,7 @@ uslCUDAExactSM(uint32_t architecture) {
     case 100u:
     case 101u:
     case 103u:
+    case 107u:
     case 110u:
     case 120u:
     case 121u:
@@ -298,6 +299,7 @@ uslCUDATargetSM(uint32_t architecture) {
     case 100u:
     case 101u:
     case 103u:
+    case 107u:
     case 110u:
     case 120u:
     case 121u:
@@ -336,6 +338,12 @@ uslCUDASMAtom(USLCapabilityAtomDesc *outAtom,
 
 static inline uint32_t
 uslCUDAPTXVersion(int driverVersion) {
+  if (driverVersion >= 13050)
+    return 905u;
+
+  if (driverVersion >= 13040)
+    return 904u;
+
   if (driverVersion >= 13030)
     return 903u;
 
