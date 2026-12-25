@@ -51,27 +51,46 @@ dirtyStack(void) {
   }
 }
 
+GPUResult
+groupTestPipeline(const GroupDevice   *device,
+                  const char          *entry,
+                  const GPUConstant   *constants,
+                  uint32_t             count,
+                  GPUComputePipeline **outPipeline) {
+  GPUComputePipelineCreateInfo info = {0};
+  GPUPipelineConstants         own  = {0};
+
+  own.chain.sType       = GPU_STRUCTURE_TYPE_PIPELINE_CONSTANTS;
+  own.chain.structSize  = sizeof(own);
+  own.pConstants        = constants;
+  own.constantCount     = count;
+  info.chain.sType      = GPU_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+  info.chain.structSize = sizeof(info);
+  info.chain.pNext      = count > 0u ? &own : NULL;
+  info.layout           = device->layout->pipelineLayout;
+  info.library          = device->library;
+  info.entryPoint       = entry;
+
+  return GPUCreateComputePipeline(device->device, &info, outPipeline);
+}
+
 static bool
 createDevice(GroupTest        *test,
              GPUAdapter       *adapter,
              GroupDevice      *device,
              const char       *entry,
              const GPUFeature *feature) {
-  GPUComputePipelineCreateInfo pipelineInfo = {0};
-  GPUDeviceCreateInfo          info         = {0};
-  GPUQueueRequest              queues       = {0};
+  GPUDeviceCreateInfo info   = {0};
+  GPUQueueRequest     queues = {0};
 
-  queues.type                   = GPU_QUEUE_COMPUTE_BIT;
-  queues.count                  = 2u;
-  info.chain.sType              = GPU_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-  info.chain.structSize         = sizeof(info);
-  info.queues.pRequests         = &queues;
-  info.queues.requestCount      = 1u;
-  info.required.pFeatures       = feature;
-  info.required.featureCount    = feature ? 1u : 0u;
-  pipelineInfo.chain.sType      = GPU_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-  pipelineInfo.chain.structSize = sizeof(pipelineInfo);
-  pipelineInfo.entryPoint       = entry;
+  queues.type                = GPU_QUEUE_COMPUTE_BIT;
+  queues.count               = 2u;
+  info.chain.sType           = GPU_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+  info.chain.structSize      = sizeof(info);
+  info.queues.pRequests      = &queues;
+  info.queues.requestCount   = 1u;
+  info.required.pFeatures    = feature;
+  info.required.featureCount = feature ? 1u : 0u;
 
   dirtyStack();
   CHECK(GPUCreateDevice(adapter, &info, &device->device) == GPU_OK);
@@ -83,10 +102,7 @@ createDevice(GroupTest        *test,
 
   CHECK(GPUCreateShaderLibraryFromUSL(device->device, test->artifact, test->artifactSize, &device->library) == GPU_OK);
   CHECK(GPUCreateShaderLayout(device->device, device->library, &device->layout) == GPU_OK);
-
-  pipelineInfo.layout  = device->layout->pipelineLayout;
-  pipelineInfo.library = device->library;
-  CHECK(GPUCreateComputePipeline(device->device, &pipelineInfo, &device->pipeline) == GPU_OK);
+  CHECK(groupTestPipeline(device, entry, NULL, 0u, &device->pipeline) == GPU_OK);
 
   return true;
 }

@@ -71,6 +71,7 @@ typedef struct FakeAccess {
 
 /* one launch: its parameters by value, as the PTX entry declares them */
 typedef struct FakeCall {
+  const char *text;                    /* the entry's PTX */
   const void *params[FAKE_MAX_PARAMS];
   uint32_t    paramSizes[FAKE_MAX_PARAMS];
   uint32_t    paramCount;

@@ -104,6 +104,7 @@ static uint32_t gCluster;    /* the device's, 0: none */
 static uint32_t gClustered;  /* launches in one */
 static uint32_t gThreads;    /* a group's, where the device picks them */
 static uint32_t gRows = 64u; /* a tile's */
+static uint32_t gStride;     /* the pipeline's own constant, 0: it has none */
 static bool     gHasMaps;
 static Kind     gKind;
 
@@ -609,6 +610,7 @@ checkWriter(const char *artifact, Writer writer) {
 /* every grid on a device, in one pass, by each of the two submits. outObjects: with the pipeline there */
 static bool
 runGrids(const char *artifact, const char *entry, const ClusterCase *info, Objects *outObjects) {
+  GPUConstant       constant = {0};
   FakeTopology      topology;
   TileTest          test;
   Shape             shape;
@@ -629,6 +631,14 @@ runGrids(const char *artifact, const char *entry, const ClusterCase *info, Objec
   CHECK(openKernel(&test, &topology, artifact, entry));
   outObjects->made = fakeCudaSlowCalls() - slow;
   outObjects->kept = fakeCudaLive();
+
+  if (gStride > 0u) {
+    constant.id        = 2u;
+    constant.type      = GPU_CONSTANT_U32;
+    constant.value.u32 = gStride;
+    GPUDestroyComputePipeline(test.group.devices[0].pipeline);
+    CHECK(groupTestPipeline(&test.group.devices[0], entry, &constant, 1u, &test.group.devices[0].pipeline) == GPU_OK);
+  }
 
   for (i = 1u; i <= 2u; i++) {
     shape = gKind == KIND_PACKED ? kPacked : gKind == KIND_BATCH ? kBatch : kShape;
@@ -904,6 +914,25 @@ checkClusters(const char *artifact) {
   return true;
 }
 
+/* a pipeline's own constant is in both of its kernels: their maps have the stride that the submits' numbers have.
+ * without clusters nothing but the constants keeps the kernels' source */
+static bool
+checkConstants(const char *artifact) {
+  static const ClusterCase cases[] = {{"0", 0u, 0u, 9}, {"2", 2u, 0u, 9}, {"4", 4u, 0u, 9}};
+  Objects                  objects;
+  uint32_t                 i;
+
+  gStride = kShape.aStride + 32u;
+
+  for (i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    CHECK(runGrids(artifact, "stated", &cases[i], &objects));
+  }
+
+  gStride = 0u;
+
+  return true;
+}
+
 /* its tile is the device's to pick: each launch has the threads of the first */
 static void
 pickedRun(FakeCall *call) {
@@ -968,10 +997,11 @@ checkPicked(const char *artifact) {
 
 int
 main(int argc, char **argv) {
-  static const FakeKernel kernels[4] = {
+  static const FakeKernel kernels[5] = {
     {.name = "tile", .describe = tileDescribe, .run = tileRun},
     {.name = "square", .describe = squareDescribe, .run = squareRun},
     {.name = "apart", .describe = tileDescribe, .run = tileRun},
+    {.name = "stated", .describe = tileDescribe, .run = tileRun},
     {.name = "picked", .describe = tileDescribe, .run = pickedRun}
   };
   uint32_t i;
@@ -1018,6 +1048,11 @@ main(int argc, char **argv) {
     return 1;
 
   puts("clusters ok");
+
+  if (!checkConstants(argv[1]))
+    return 1;
+
+  puts("pipeline constants ok");
 
   if (!checkPicked(argv[1]))
     return 1;

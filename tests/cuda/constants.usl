@@ -12,6 +12,18 @@ spec const FLOAT: float = 2.5
 spec const LONG: long = -5000000000
 #function_constant(6)
 spec const DOUBLE: double = 0.1
+#function_constant(8)
+spec const FACTOR: float = 2.5
+#function_constant(9)
+spec const SHIFT: uint = 3
+#function_constant(10)
+spec const BIASED: bool = false
+
+struct Push {
+  offset: uint
+  count:  uint
+  factor: float
+}
 
 /* the words of each value, which the kernel's text has whole */
 kern(1, 1, 1) valued(inout result: [uint] #buffer(0)) {
@@ -26,4 +38,21 @@ kern(1, 1, 1) valued(inout result: [uint] #buffer(0)) {
   result[6] = uint(LONG >> 32)
   result[7] = bits.x
   result[8] = bits.y
+}
+
+/* the last buffer is read only by a pipeline that says so, and is a parameter of each */
+kern(64) launched(inout output: [float] #buffer(0) #group(0),
+                  values: [float] #buffer(1) #group(0),
+                  biases: [float] #buffer(2) #group(0),
+                  push: Push #push_constant,
+                  globalId: uint #global_id) {
+  if globalId < push.count {
+    let at = push.offset + globalId
+    let x  = values[at ^ SHIFT] * FACTOR * push.factor
+    if (BIASED) {
+      output[at] = x + biases[at]
+    } else {
+      output[at] = x
+    }
+  }
 }

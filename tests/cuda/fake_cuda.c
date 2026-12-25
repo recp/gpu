@@ -117,6 +117,7 @@ typedef struct CUmipmappedArray_st {
 
 typedef struct FakeEntry {
   struct FakeEntry *next;
+  char             *text;
   char              name[128];
   uint32_t          paramSizes[FAKE_MAX_PARAMS];
   uint32_t          paramAligns[FAKE_MAX_PARAMS];
@@ -2149,6 +2150,17 @@ fakeParseEntry(const char *text) {
   if (!(entry = calloc(1, sizeof(*entry))))
     return NULL;
 
+  end    = strstr(text, ".entry");
+  length = end ? (size_t)(end - text) : strlen(text);
+
+  if (!(entry->text = malloc(length + 1u))) {
+    free(entry);
+    return NULL;
+  }
+
+  memcpy(entry->text, text, length);
+  entry->text[length] = '\0';
+
   text   = fakeSkipSpace(text);
   length = strcspn(text, " \t\r\n({");
   snprintf(entry->name, sizeof(entry->name), "%.*s", (int)length, text);
@@ -2286,6 +2298,7 @@ cuModuleUnload(CUmodule module) {
 
   for (entry = module->entries; entry; entry = next) {
     next = entry->next;
+    free(entry->text);
     free(entry);
   }
 
@@ -2604,6 +2617,7 @@ fakeLaunch(const FakeEntry *entry,
   }
 
   op->paramData       = data = calloc(1, size + 16u);
+  op->call.text       = entry->text;
   op->call.paramCount = entry->paramCount;
 
   for (i = 0u; i < entry->paramCount; i++) {

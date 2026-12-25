@@ -58,6 +58,13 @@ typedef struct GroupTest {
     }                                                                         \
   } while (0)
 
+/* a pipeline of the device's library, with constants of its own */
+GPUResult
+groupTestPipeline(const GroupDevice   *device,
+                  const char          *entry,
+                  const GPUConstant   *constants,
+                  uint32_t             count,
+                  GPUComputePipeline **outPipeline);
 /* every device of the topology, in one group. entry: a pipeline of each, or NULL */
 bool
 groupTestCreate(GroupTest *test, const FakeTopology *topology, const char *artifact, const char *entry);
