@@ -656,6 +656,80 @@ runGrids(const char *artifact, const char *entry, const ClusterCase *info, Objec
   return true;
 }
 
+/* the same grids from a buffer that a copy writes: the launches wait for it, and their maps are the submit's */
+static bool
+runIndirect(const char *artifact, const ClusterCase *info) {
+  GPUBufferCopyRegion     region = {0};
+  FakeTopology            topology;
+  TileTest                test;
+  Shape                   shape;
+  GroupDevice            *device;
+  GPUCommandBuffer       *command;
+  GPUTransferPassEncoder *transfer;
+  GPUComputePassEncoder  *pass;
+  GPUBuffer              *numbers;
+  GPUBuffer              *args;
+  uint32_t                counts[GRIDS][3];
+  uint32_t                clustered;
+  uint32_t                runs;
+  uint32_t                i;
+
+  CHECK(setenv("GPU_CUDA_CLUSTER", info->setting, 1) == 0);
+  fakeTopologySwitch(&topology, 1u, 0u);
+  topology.computeMajor = info->computeMajor;
+  gCluster              = info->cluster;
+  runs                  = gRuns;
+  clustered             = gClustered;
+  CHECK(openTile(&test, &topology, artifact));
+  device = &test.group.devices[0];
+  CHECK(numbers = groupTestBuffer(&test.group, 0u, sizeof(counts), GPU_BUFFER_USAGE_STORAGE));
+  CHECK(args = groupTestBuffer(&test.group, 0u, sizeof(counts), GPU_BUFFER_USAGE_INDIRECT));
+
+  for (i = 0u; i < GRIDS; i++) {
+    counts[i][0] = i + 1u;
+    counts[i][1] = counts[i][2] = 1u;
+  }
+
+  CHECK(groupTestWrite(&test.group, 0u, numbers, counts, sizeof(counts)));
+
+  for (i = 1u; i <= 2u; i++) {
+    shape = kShape;
+    CHECK(writeShape(&test, &shape));
+    CHECK(GPUAcquireCommandBuffer(device->queues[0], "tile", &command) == GPU_OK);
+    CHECK(transfer = GPUBeginTransferPass(command, "tile"));
+    region.sizeBytes = sizeof(counts);
+    GPUCopyBufferToBuffer(transfer, numbers, args, &region);
+    GPUEndTransferPass(transfer);
+    CHECK(pass = GPUBeginComputePass(command, "tile"));
+    GPUBindComputePipeline(pass, device->pipeline);
+    GPUBindComputeGroup(pass, 0u, test.bindings, 0u, NULL);
+    GPUMultiDispatchIndirect(pass, args, 0u, GRIDS, sizeof(counts[0]));
+    GPUEndComputePass(pass);
+    fakeCudaHold(true);
+    CHECK(submit(&test, command));
+    CHECK(gRuns == runs + GRIDS * (i - 1u));
+
+    /* the numbers are others before the first launch is given */
+    shape.k        = 16u;
+    shape.aStride += 32u;
+    shape.aOffset  = 32u;
+    CHECK(writeShape(&test, &shape));
+    fakeCudaHold(false);
+    CHECK(groupTestWait(&test.group));
+    CHECK(gRuns == runs + GRIDS * i);
+    CHECK(gWrong == 0u);
+    CHECK(gClustered - clustered == (gCluster > 0u ? GRIDS / gCluster : 0u) * i);
+  }
+
+  GPUDestroyBuffer(args);
+  GPUDestroyBuffer(numbers);
+  CHECK(closeTile(&test));
+  gCluster = 0u;
+  CHECK(unsetenv("GPU_CUDA_CLUSTER") == 0);
+
+  return true;
+}
+
 /* elements of 4 bits are described as bytes. a first one or a row that ends inside a byte can't be */
 static bool
 checkPacked(const char *artifact) {
@@ -817,6 +891,7 @@ checkClusters(const char *artifact) {
   }
 
   CHECK(runGrids(artifact, "tile", &old, &objects));
+  CHECK(runIndirect(artifact, &none) && runIndirect(artifact, &cases[0]));
 
   /* neighbours that share nothing: no second module, not even for a moment */
   for (i = 0u; i < 3u; i++) {
