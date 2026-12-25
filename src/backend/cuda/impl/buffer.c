@@ -18,6 +18,28 @@
 
 #include <string.h>
 
+void
+cuda_forgetContents(GPUBufferCuda *buffer) {
+  /* most have none: leave their line alone */
+  if (cuda_contentsSize(buffer) == 0u)
+    return;
+
+#if defined(_WIN32) || defined(WIN32)
+  InterlockedExchange((volatile LONG *)&buffer->contentsSize, 0);
+#else
+  __atomic_store_n(&buffer->contentsSize, 0u, __ATOMIC_RELAXED);
+#endif
+}
+
+uint32_t
+cuda_contentsSize(const GPUBufferCuda *buffer) {
+#if defined(_WIN32) || defined(WIN32)
+  return *(const volatile uint32_t *)&buffer->contentsSize;
+#else
+  return __atomic_load_n(&buffer->contentsSize, __ATOMIC_RELAXED);
+#endif
+}
+
 /* HOST_READ: pinned host memory mapped into the device's address space, so
  * copies land where the host reads them with no transfer of its own */
 
@@ -58,6 +80,7 @@ cuda_createBuffer(GPUDevice                 *__restrict device,
   GPUBuffer          *buffer;
   GPUBufferUsageFlags allowedUsage;
   CUresult            result;
+  uint32_t            contentsSize;
 
   if (!device || !info || !outBuffer || info->sizeBytes > SIZE_MAX) {
     return GPU_ERROR_INVALID_ARGUMENT;
@@ -81,8 +104,17 @@ cuda_createBuffer(GPUDevice                 *__restrict device,
     return GPU_ERROR_INVALID_ARGUMENT;
   }
 
+  /* a tensor map is made from the numbers its kernel will read, so uniform data stays here too */
+  contentsSize = 0u;
+
+  if (deviceNative->tensorMaps && info->sizeBytes <= CUDA_MAX_UNIFORM_COPY_BYTES
+      && (info->usage & GPU_BUFFER_USAGE_UNIFORM) != 0u
+      && (info->usage & (GPU_BUFFER_USAGE_DEVICE_ADDRESS_EXT | GPU_BUFFER_USAGE_HOST_READ)) == 0u) {
+    contentsSize = (uint32_t)info->sizeBytes;
+  }
+
   buffer = calloc(1, sizeof(*buffer));
-  native = calloc(1, sizeof(*native));
+  native = calloc(1, sizeof(*native) + contentsSize);
 
   if (!buffer || !native) {
     free(native);
@@ -90,7 +122,8 @@ cuda_createBuffer(GPUDevice                 *__restrict device,
     return GPU_ERROR_OUT_OF_MEMORY;
   }
 
-  native->driver = deviceNative->driver;
+  native->driver       = deviceNative->driver;
+  native->contentsSize = contentsSize;
 
   if ((info->usage & GPU_BUFFER_USAGE_HOST_READ) != 0u
       && cuda__allocHostRead(deviceNative, info->sizeBytes, native)) {
@@ -200,6 +233,10 @@ cuda_writeBuffer(GPUQueue   *__restrict queue,
     result = queueNative->driver->memcpyHtoD(native->address + dstOffset,
                                              data,
                                              (size_t)sizeBytes);
+  }
+
+  if (result == CUDA_SUCCESS && cuda_contentsSize(native) > 0u) {
+    memcpy(native->contents + dstOffset, data, (size_t)sizeBytes);
   }
 
   cuda_pop(queueNative->driver);

@@ -18,6 +18,7 @@ target_sources(gpu PRIVATE
   impl/pool.c
   impl/sampler.c
   impl/sampler_plan.c
+  impl/tensor_map.c
   impl/texture.c
   impl/texture_plan.c
   impl/timeline.c

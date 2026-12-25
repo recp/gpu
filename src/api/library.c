@@ -3382,6 +3382,10 @@ deviceUSLTarget(const GPUDevice       *device,
       return GPU_ERROR_BACKEND_FAILURE;
     }
 
+    if (device->uslTensorMaps && us_cap_atom_text(&targetAtoms[targetAtomCount++], "tensor_maps") != USLOk) {
+      return GPU_ERROR_BACKEND_FAILURE;
+    }
+
     if (GPUIsFeatureEnabled(device, GPU_FEATURE_SHADER_F16)) {
       if (us_cap_atom_init(&targetAtoms[targetAtomCount++],
                            USL_CAPABILITY_ATOM_FAMILY_SEMANTIC_FEATURE,

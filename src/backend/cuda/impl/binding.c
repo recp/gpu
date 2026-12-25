@@ -404,8 +404,10 @@ cuda_setComputeBuffer(GPUComputePassEncoder *encoder,
   GPUCommandCuda              *command;
   GPUBufferCuda               *native;
   const GPUShaderPTXParamInfo *param;
+  const GPUCudaTensorMaps     *maps;
   CUdeviceptr                  address;
   GPUBufferUsageFlags          usage;
+  uint32_t                     i;
 
   command = encoder ? encoder->_priv : NULL;
   native  = buffer ? buffer->_priv : NULL;
@@ -438,6 +440,17 @@ cuda_setComputeBuffer(GPUComputePassEncoder *encoder,
          &address,
          sizeof(address));
   command->boundParamMask[index / 64u] |= UINT64_C(1) << (index % 64u);
+
+  if (param->bindingType == GPU_BINDING_STORAGE_BUFFER)
+    cuda_forgetContents(native);
+
+  if (!(maps = command->pipeline->tensorMaps))
+    return;
+
+  for (i = 0u; i < maps->uniformCount; i++) {
+    if (maps->uniforms[i] == index)
+      memcpy(command->boundParams + maps->uniformOffset + i * sizeof(native), &native, sizeof(native));
+  }
 }
 
 void

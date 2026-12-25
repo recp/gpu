@@ -86,7 +86,8 @@ cuda__launch(GPUQueueCuda                 *queue,
 
 static CUresult
 cuda__launchCommand(GPUQueueCuda *queue, GPUCommandCuda *command) {
-  void                   *parameters[GPU_SHADER_PTX_MAX_PARAM_COUNT];
+  GPUCudaTensorMapParam   maps;
+  void                   *parameters[GPU_SHADER_PTX_MAX_PARAM_COUNT + 1u];
   GPUComputePipelineCuda *pipeline;
   GPUDispatchCuda        *dispatch;
   uint8_t                *paramData;
@@ -126,6 +127,11 @@ cuda__launchCommand(GPUQueueCuda *queue, GPUCommandCuda *command) {
 
     for (j = 0u; j < pipeline->paramCount; j++) {
       parameters[j] = paramData + pipeline->params[j].dataOffset;
+    }
+
+    if (pipeline->tensorMaps) {
+      cuda_makeTensorMaps(pipeline, paramData, &maps);
+      parameters[j] = &maps;
     }
 
     result = cuda__launch(queue, pipeline, dispatch, pipeline->paramCount > 0u ? parameters : NULL);

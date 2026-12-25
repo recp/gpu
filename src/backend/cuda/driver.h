@@ -323,6 +323,7 @@ enum {
   CUDA_SUCCESS                                 = 0,
   CUDA_ERROR_INVALID_VALUE                     = 1,
   CUDA_ERROR_OUT_OF_MEMORY                     = 2,
+  CUDA_ERROR_NOT_FOUND                         = 500,
   CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED       = 704,
   CUDA_EXTERNAL_MEMORY_DEDICATED               = 1u,
   CUDA_ARRAY3D_LAYERED                         = 0x01u,
@@ -351,13 +352,20 @@ enum {
   CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75,
   CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76,
   CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH           = 120,
+  CU_DEVICE_ATTRIBUTE_TENSOR_MAP_ACCESS        = 127,
   CU_FUNC_ATTRIBUTE_CLUSTER_SIZE_MUST_BE_SET   = 10,
   CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH     = 11,
   CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT    = 12,
   CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH     = 13,
   CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION        = 4,
   CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK     = 1,
-  CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC        = 3
+  CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC        = 3,
+  CU_TENSOR_MAP_DATA_TYPE_UINT8                = 0,
+  CU_TENSOR_MAP_DATA_TYPE_UINT16               = 1,
+  CU_TENSOR_MAP_INTERLEAVE_NONE                = 0,
+  CU_TENSOR_MAP_SWIZZLE_128B                   = 3,
+  CU_TENSOR_MAP_L2_PROMOTION_NONE              = 0,
+  CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE            = 0
 };
 
 /* cuda.h's, cut to what is used; the padding is the union's own */
@@ -386,6 +394,12 @@ typedef struct CUlaunchConfig {
   unsigned int       attributeCount;
 } CUlaunchConfig;
 
+/* a matrix as the copy engine is told of it */
+typedef struct CUtensorMap {
+  _Alignas(64) uint64_t opaque[16];
+} CUtensorMap;
+
+_Static_assert(sizeof(CUtensorMap) == 128u, "CUDA tensor map ABI drift");
 _Static_assert(sizeof(CUlaunchAttribute) == 72u, "CUDA launch attribute ABI drift");
 _Static_assert(sizeof(CUlaunchConfig) == 56u, "CUDA launch config ABI drift");
 
@@ -468,6 +482,7 @@ typedef struct GPUCUDA {
                                        void       **optionValues);
   CUresult (CUDA_CALL *moduleUnload)(CUmodule module);
   CUresult (CUDA_CALL *moduleGetFunction)(CUfunction *function, CUmodule module, const char *name);
+  CUresult (CUDA_CALL *moduleGetGlobal)(CUdeviceptr *address, size_t *sizeBytes, CUmodule module, const char *name);
   CUresult (CUDA_CALL *launchKernel)(CUfunction   function,
                                      unsigned int gridX,
                                      unsigned int gridY,
@@ -484,6 +499,18 @@ typedef struct GPUCUDA {
                                        void                **kernelParams,
                                        void                **extra);
   CUresult (CUDA_CALL *functionGetAttribute)(int *value, int attribute, CUfunction function);
+  CUresult (CUDA_CALL *tensorMapEncodeTiled)(CUtensorMap    *map,
+                                             int             dataType,
+                                             uint32_t        rank,
+                                             void           *address,
+                                             const uint64_t *dims,
+                                             const uint64_t *strides,
+                                             const uint32_t *box,
+                                             const uint32_t *elementStrides,
+                                             int             interleave,
+                                             int             swizzle,
+                                             int             l2Promotion,
+                                             int             oobFill);
   CUresult (CUDA_CALL *getErrorName)(CUresult result, const char **name);
   CUresult (CUDA_CALL *getErrorString)(CUresult result, const char **message);
   int driverVersion;

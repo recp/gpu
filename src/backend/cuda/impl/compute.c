@@ -319,6 +319,12 @@ cuda_createComputePipeline(GPUDevice                          *device,
     param->staticSamplerId = samplerIndex;
   }
 
+  if ((compiled = cuda_readTensorMaps(native, info->entryPoint)) != GPU_OK) {
+    cuda_releaseModule(native->module);
+    free(native);
+    return compiled;
+  }
+
   native->base._priv            = native;
   native->base.workgroupSize[0] = block[0];
   native->base.workgroupSize[1] = block[1];
@@ -335,8 +341,10 @@ cuda_destroyComputePipeline(GPUComputePipeline *pipeline) {
 
   native = pipeline ? pipeline->_state : NULL;
 
-  if (native)
+  if (native) {
     cuda_releaseModule(native->module);
+    free(native->tensorMaps);
+  }
 
   free(native);
   free(pipeline);

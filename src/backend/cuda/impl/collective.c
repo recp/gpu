@@ -201,7 +201,7 @@ cuda__resolveRefs(GPUCollectiveEXT *collective) {
   const GPUCollectiveRank *rank;
   const GPUCollectiveStep *step;
   const GPUCollectiveRef  *ref;
-  const GPUBufferCuda     *buffer;
+  GPUBufferCuda           *buffer;
   GPUDeviceGroupCuda      *group;
   GPUCudaCollective       *native;
   uint64_t                 offset;
@@ -224,6 +224,9 @@ cuda__resolveRefs(GPUCollectiveEXT *collective) {
     /* the device's own memory only: what peers reach */
     if (!buffer || buffer->group || buffer->host || buffer->externalMemory)
       return GPU_ERROR_UNSUPPORTED;
+
+    if (ref->space != GPU_COLLECTIVE_SPACE_SRC)
+      cuda_forgetContents(buffer);
 
     native->addresses[i] = buffer->address + offset + ref->offset;
   }

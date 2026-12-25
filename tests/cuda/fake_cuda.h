@@ -82,6 +82,16 @@ typedef struct FakeKernel {
   uint32_t cluster[3]; /* as if the entry were compiled for one; 0: what its PTX says */
 } FakeKernel;
 
+/* what the fake encoder makes of a matrix: the start of a CUtensorMap */
+typedef struct FakeTensorMap {
+  uint64_t address;
+  uint64_t rowBytes;
+  uint64_t columns;
+  uint64_t rows;
+  uint32_t box[2];
+  uint32_t bits;
+} FakeTensorMap;
+
 typedef enum FakeOpKind {
   FAKE_OP_COPY   = 0,
   FAKE_OP_KERNEL = 1,

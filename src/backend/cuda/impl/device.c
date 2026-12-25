@@ -323,6 +323,9 @@ cuda_getAvailableAdapters(GPUInstance *__restrict inst,
     (void)driver->deviceGetAttribute(&candidate.clusterLaunch,
                                      CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH,
                                      candidate.device);
+    (void)driver->deviceGetAttribute(&candidate.tensorMaps,
+                                     CU_DEVICE_ATTRIBUTE_TENSOR_MAP_ACCESS,
+                                     candidate.device);
 
     adapter = calloc(1, sizeof(*adapter));
     native  = malloc(sizeof(*native));
@@ -703,6 +706,7 @@ cuda_createDevice(GPUAdapter   *__restrict adapter,
   native->maxThreadsPerBlock = (uint32_t)adapterNative->maxThreadsPerBlock;
   native->clusterLaunch      = adapterNative->clusterLaunch != 0 && adapterNative->driver->launchKernelEx
                                && adapterNative->driver->functionGetAttribute;
+  native->tensorMaps         = adapterNative->tensorMaps != 0 && adapterNative->driver->tensorMapEncodeTiled;
 
   for (uint32_t i = 0u; i < 3u; i++) {
     native->maxBlockDim[i] = (uint32_t)adapterNative->maxBlockDim[i];
@@ -716,6 +720,7 @@ cuda_createDevice(GPUAdapter   *__restrict adapter,
 
   device->uslTargetArchitecture = (uint32_t)(adapterNative->computeMajor * 10 + adapterNative->computeMinor);
   device->uslTargetVersion      = uslCUDAPTXVersion(adapterNative->driver->driverVersion);
+  device->uslTensorMaps         = native->tensorMaps;
 
   if (device->uslTargetVersion == 0u) {
     free(native->queues);

@@ -172,6 +172,7 @@ cuda_copyBufferToBuffer(GPUTransferPassEncoder    *pass,
     return;
   }
 
+  cuda_forgetContents(dstNative);
   copy->stage         = stage;
   copy->dst           = dstNative->address + region->dstOffset;
   copy->src           = srcNative->address + region->srcOffset;

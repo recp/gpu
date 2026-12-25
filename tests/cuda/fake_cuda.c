@@ -35,7 +35,7 @@ enum {
   FAKE_ERROR_NOT_INIT = 3,
   FAKE_INVALID_DEVICE = 101,
   FAKE_INVALID_HANDLE = 400,
-  FAKE_NOT_FOUND      = 500,
+  FAKE_NOT_FOUND      = CUDA_ERROR_NOT_FOUND,
   FAKE_NOT_READY      = 600,
   FAKE_TOO_MANY_PEERS = 711,
   FAKE_NOT_SUPPORTED  = 801,
@@ -96,8 +96,17 @@ typedef struct FakeEntry {
   uint32_t          cluster[3];
 } FakeEntry;
 
+/* an initialized array of 32-bit words */
+typedef struct FakeGlobal {
+  struct FakeGlobal *next;
+  char               name[128];
+  uint32_t          *words; /* in the device's memory */
+  uint32_t           count;
+} FakeGlobal;
+
 typedef struct CUmod_st {
-  FakeEntry *entries;
+  FakeEntry  *entries;
+  FakeGlobal *globals;
 } FakeModule;
 
 typedef struct FakeFlow {
@@ -890,6 +899,7 @@ cuDeviceGetAttribute(int *value, int attribute, CUdevice device) {
       *value = 1;
       break;
     case CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH:
+    case CU_DEVICE_ATTRIBUTE_TENSOR_MAP_ACCESS:
       *value = fake.topology.computeMajor >= 9;
       break;
     case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR:
@@ -1478,6 +1488,35 @@ fakeParseEntry(const char *text) {
   return entry;
 }
 
+/* .global .align 4 .b32 name[count] = {words}; */
+static FakeGlobal*
+fakeParseGlobal(const char *text) {
+  FakeGlobal *global;
+  const char *end;
+  uint32_t    i;
+
+  end  = strchr(text, ';');
+  text = strstr(text, ".b32");
+
+  if (!end || !text || text > end || !(global = calloc(1, sizeof(*global))))
+    return NULL;
+
+  if (sscanf(text, ".b32 %127[A-Za-z0-9_$][%u] = {", global->name, &global->count) != 2 || global->count == 0u
+      || !(global->words = fakeAllocate(global->count * sizeof(uint32_t), fakeCurrent()->device, false))) {
+    free(global);
+    return NULL;
+  }
+
+  text = strchr(text, '{') + 1;
+
+  for (i = 0u; i < global->count; i++) {
+    global->words[i] = (uint32_t)strtoul(text, (char **)&text, 10);
+    text += *text == ',';
+  }
+
+  return global;
+}
+
 FAKE_API
 CUresult
 cuModuleLoadDataEx(CUmodule    *module,
@@ -1486,6 +1525,7 @@ cuModuleLoadDataEx(CUmodule    *module,
                    int         *options,
                    void       **optionValues) {
   FakeModule *native;
+  FakeGlobal *global;
   FakeEntry  *entry;
   const char *text;
 
@@ -1506,6 +1546,13 @@ cuModuleLoadDataEx(CUmodule    *module,
     }
   }
 
+  for (text = image; (text = strstr(text, ".visible .global")); text += 16u) {
+    if ((global = fakeParseGlobal(text))) {
+      global->next    = native->globals;
+      native->globals = global;
+    }
+  }
+
   pthread_mutex_lock(&fake.lock);
   fake.live++;
   fake.slowCalls++;
@@ -1518,8 +1565,9 @@ cuModuleLoadDataEx(CUmodule    *module,
 FAKE_API
 CUresult
 cuModuleUnload(CUmodule module) {
-  FakeEntry *entry;
-  FakeEntry *next;
+  FakeGlobal *global;
+  FakeEntry  *entry;
+  FakeEntry  *next;
 
   pthread_mutex_lock(&fake.lock);
   fakeRunLocked();
@@ -1529,6 +1577,12 @@ cuModuleUnload(CUmodule module) {
   for (entry = module->entries; entry; entry = next) {
     next = entry->next;
     free(entry);
+  }
+
+  while ((global = module->globals)) {
+    module->globals = global->next;
+    (void)fakeFree(global->words);
+    free(global);
   }
 
   free(module);
@@ -1546,6 +1600,69 @@ cuModuleGetFunction(CUfunction *function, CUmodule module, const char *name) {
   *function = (CUfunction)entry;
 
   return entry ? CUDA_SUCCESS : FAKE_NOT_FOUND;
+}
+
+FAKE_API
+CUresult
+cuModuleGetGlobal_v2(CUdeviceptr *address, size_t *size, CUmodule module, const char *name) {
+  const FakeGlobal *global;
+
+  for (global = module->globals; global && strcmp(global->name, name) != 0; global = global->next) {}
+
+  if (!global)
+    return FAKE_NOT_FOUND;
+
+  *address = (CUdeviceptr)(uintptr_t)global->words;
+  *size    = global->count * sizeof(uint32_t);
+
+  return CUDA_SUCCESS;
+}
+
+/* what the engine takes, two dimensions in rows of 128 bytes with their units swizzled */
+FAKE_API
+CUresult
+cuTensorMapEncodeTiled(CUtensorMap    *map,
+                       int             dataType,
+                       uint32_t        rank,
+                       void           *address,
+                       const uint64_t *dims,
+                       const uint64_t *strides,
+                       const uint32_t *box,
+                       const uint32_t *elementStrides,
+                       int             interleave,
+                       int             swizzle,
+                       int             l2Promotion,
+                       int             oobFill) {
+  FakeTensorMap description;
+  uint32_t      bytes;
+
+  bytes = dataType == CU_TENSOR_MAP_DATA_TYPE_UINT8 ? 1u : dataType == CU_TENSOR_MAP_DATA_TYPE_UINT16 ? 2u : 0u;
+
+  if (!fakeCurrent() || ((uintptr_t)map & 63u) != 0u || bytes == 0u || rank != 2u
+      || interleave != CU_TENSOR_MAP_INTERLEAVE_NONE || swizzle != CU_TENSOR_MAP_SWIZZLE_128B
+      || l2Promotion != CU_TENSOR_MAP_L2_PROMOTION_NONE || oobFill != CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) {
+    fakeCudaRefuse("a tensor map of a kind the test's kernels don't have");
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  if (((uintptr_t)address & 15u) != 0u || (strides[0] & 15u) != 0u || strides[0] >= UINT64_C(1) << 40u
+      || dims[0] == 0u || dims[1] == 0u || box[0] == 0u || box[1] == 0u || box[0] > 256u || box[1] > 256u
+      || box[0] * bytes > 128u || elementStrides[0] != 1u || elementStrides[1] != 1u) {
+    fakeCudaRefuse("a tensor map the encoder refuses");
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  memset(map, 0, sizeof(*map));
+  description.address  = (uint64_t)(uintptr_t)address;
+  description.rowBytes = strides[0];
+  description.columns  = dims[0];
+  description.rows     = dims[1];
+  description.box[0]   = box[0];
+  description.box[1]   = box[1];
+  description.bits     = bytes * 8u;
+  memcpy(map, &description, sizeof(description));
+
+  return CUDA_SUCCESS;
 }
 
 /* the owner of what a launch touches, for its flows */

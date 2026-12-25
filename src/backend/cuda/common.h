@@ -47,7 +47,12 @@ enum {
   CUDA_INLINE_TEXTURE_CACHE_CAPACITY = 4u,
   CUDA_TEXTURE_CACHE_CAPACITY        = 64u,
   CUDA_MAX_QUEUE_COUNT               = 64u,
-  CUDA_PARAM_MASK_WORD_COUNT         = GPU_SHADER_PTX_MAX_PARAM_COUNT / 64u
+  CUDA_PARAM_MASK_WORD_COUNT         = GPU_SHADER_PTX_MAX_PARAM_COUNT / 64u,
+  CUDA_MAX_UNIFORM_COPY_BYTES        = 1024u * 1024u,
+  CUDA_MAX_TENSOR_MAPS               = 16u,
+  CUDA_TENSOR_MAP_NUMBERS            = 4u,
+  CUDA_MAX_TENSOR_MAP_UNIFORMS       = CUDA_MAX_TENSOR_MAPS * CUDA_TENSOR_MAP_NUMBERS,
+  CUDA_MAX_PARAM_DATA_BYTES          = GPU_SHADER_PTX_MAX_PARAM_BYTES + CUDA_MAX_TENSOR_MAP_UNIFORMS * 8u
 };
 
 typedef struct GPUCudaStage       GPUCudaStage;
@@ -68,6 +73,7 @@ typedef struct GPUAdapterCuda {
   int      warpSize;
   int      unifiedAddressing;
   int      clusterLaunch;
+  int      tensorMaps;
 } GPUAdapterCuda;
 
 typedef struct GPUBufferCuda {
@@ -81,6 +87,8 @@ typedef struct GPUBufferCuda {
   GPURetired          retired; /* a pooled range waits here for the work using it */
   GPUDeviceGroupCuda *group;   /* a handle to the memory of the group's device owner, or NULL: its own */
   uint32_t            owner;
+  uint32_t            contentsSize; /* of the uniform data's copy, 0: none, or the device may have written the data */
+  uint8_t             contents[];
 } GPUBufferCuda;
 
 typedef struct GPUTextureCuda {
@@ -148,15 +156,51 @@ typedef struct GPUSamplerCuda {
   CUDA_TEXTURE_DESC desc;
 } GPUSamplerCuda;
 
+/* a number the host has too */
+typedef struct GPUCudaNumber {
+  uint32_t source; /* CUDA_NUMBER_VALUE, CUDA_NUMBER_PUSHED, or its uniform buffer: an index of the maps' uniforms */
+  uint32_t value;  /* the number, or its bytes from the start of the parameters or of the uniform data */
+} GPUCudaNumber;
+
+#define CUDA_NUMBER_VALUE  UINT32_MAX
+#define CUDA_NUMBER_PUSHED (UINT32_MAX - 1u)
+
+/* a matrix the kernel's tiles are copied from */
+typedef struct GPUCudaTensorMap {
+  uint32_t      param; /* its address */
+  uint32_t      bits;  /* of an element */
+  uint32_t      box[2];
+  uint32_t      swizzle;
+  GPUCudaNumber numbers[CUDA_TENSOR_MAP_NUMBERS]; /* its first element, columns, rows and stride */
+} GPUCudaTensorMap;
+
+/* what a kernel has the host describe to the copy engine at each launch (impl/tensor_map.c) */
+typedef struct GPUCudaTensorMaps {
+  uint32_t         uniformOffset; /* in a dispatch's parameters: the GPUBufferCuda* of each of the uniforms */
+  uint32_t         uniformCount;
+  uint32_t         uniforms[CUDA_MAX_TENSOR_MAP_UNIFORMS]; /* the parameters whose data has numbers */
+  uint32_t         count;
+  GPUCudaTensorMap maps[];
+} GPUCudaTensorMaps;
+
+/* the kernel's last parameter: bit k of made says that map k is there */
+typedef struct GPUCudaTensorMapParam {
+  _Alignas(64) uint32_t made;
+  CUtensorMap           maps[CUDA_MAX_TENSOR_MAPS];
+} GPUCudaTensorMapParam;
+
+_Static_assert(offsetof(GPUCudaTensorMapParam, maps) == 64u, "tensor map parameter drift");
+
 typedef struct GPUComputePipelineCuda {
   GPUComputePipelineState base;
   GPUComputePipeline     *pipeline;
   GPUCudaModule          *module;
   CUDA_TEXTURE_DESC      *staticSamplers;
+  GPUCudaTensorMaps      *tensorMaps; /* NULL: the kernel has none */
   CUfunction              function;
   uint32_t                cluster[3]; /* the blocks of a cluster, 0: the kernel has none */
   uint32_t                paramCount;
-  uint32_t                paramDataSize;
+  uint32_t                paramDataSize; /* with the uniform buffers the tensor maps read */
   uint32_t                staticSamplerCount;
   GPUShaderPTXParamInfo   params[];
 } GPUComputePipelineCuda;
@@ -226,7 +270,7 @@ struct GPUCommandCuda {
   uint32_t                paramDataCapacity;
   GPUResult               recordResult;
   bool                    pending;
-  uint8_t                 boundParams[GPU_SHADER_PTX_MAX_PARAM_BYTES];
+  uint8_t                 boundParams[CUDA_MAX_PARAM_DATA_BYTES];
 };
 
 typedef struct GPUDeviceCuda {
@@ -242,6 +286,7 @@ typedef struct GPUDeviceCuda {
   uint32_t      queueCount;
   uint32_t      maxThreadsPerBlock;
   bool          clusterLaunch;
+  bool          tensorMaps;
 } GPUDeviceCuda;
 
 /* small buffers in pooled cuMemAlloc blocks (impl/pool.c) */
@@ -278,6 +323,18 @@ CUresult
 cuda_getModuleFunction(GPUCudaModule *module,
                        const char    *name,
                        CUfunction    *outFunction);
+/* what the entry's module says of its tensor maps; none is GPU_OK too */
+GPUResult
+cuda_readTensorMaps(GPUComputePipelineCuda *pipeline, const char *entryPoint);
+/* the maps of one launch, from its parameters. in the device's context */
+void
+cuda_makeTensorMaps(const GPUComputePipelineCuda *pipeline, const uint8_t *paramData, GPUCudaTensorMapParam *outParam);
+/* the device may write the buffer from now on: its copy on the host says nothing */
+void
+cuda_forgetContents(GPUBufferCuda *buffer);
+/* the bytes of the copy that hold what the last write left, 0: none */
+uint32_t
+cuda_contentsSize(const GPUBufferCuda *buffer);
 void
 cuda_queueLock(GPUQueueCuda *queue);
 void

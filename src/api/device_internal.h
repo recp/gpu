@@ -192,6 +192,7 @@ struct GPUDevice {
   GPUShaderStageFlags         subgroupStages; /* SUBGROUPS enabled: the stages with the device's own, the
                                                  others one lane wide (USL_SUBGROUP_LANE_ATOM_PREFIX) */
   bool                        uslUntypedPointers;
+  bool                        uslTensorMaps; /* tensor_maps: the backend describes a kernel's matrices to the copy engine */
   GPUFeature                  enabledFeatureStorage[GPU_FEATURE_DEVICE_FENCE + 1u];
   uint64_t                    imageBufferFormats; /* USL texel formats whose read-write images are buffers */
   uint64_t                    imageBufferWriteFormats; /* of those, no storage at all: write-only images too */

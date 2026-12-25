@@ -157,9 +157,11 @@ cuda__load(void) {
   CUDA_LOAD_REQUIRED(moduleLoadData, "cuModuleLoadDataEx");
   CUDA_LOAD_REQUIRED(moduleUnload, "cuModuleUnload");
   CUDA_LOAD_REQUIRED(moduleGetFunction, "cuModuleGetFunction");
+  CUDA_LOAD_REQUIRED2(moduleGetGlobal, "cuModuleGetGlobal_v2", "cuModuleGetGlobal");
   CUDA_LOAD_REQUIRED(launchKernel, "cuLaunchKernel");
   CUDA_LOAD_OPTIONAL(launchKernelEx, "cuLaunchKernelEx");
   CUDA_LOAD_OPTIONAL(functionGetAttribute, "cuFuncGetAttribute");
+  CUDA_LOAD_OPTIONAL(tensorMapEncodeTiled, "cuTensorMapEncodeTiled");
   CUDA_LOAD_OPTIONAL(getErrorName, "cuGetErrorName");
   CUDA_LOAD_OPTIONAL(getErrorString, "cuGetErrorString");
 

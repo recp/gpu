@@ -337,6 +337,8 @@ cuda_createPeerBuffer(GPUDeviceGroupEXT   *group,
     return GPU_ERROR_OUT_OF_MEMORY;
   }
 
+  /* its peers write it too */
+  cuda_forgetContents(source);
   native->driver    = source->driver;
   native->address   = source->address;
   native->host      = source->host;
