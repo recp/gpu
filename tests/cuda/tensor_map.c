@@ -59,6 +59,12 @@ typedef struct Shape {
   uint32_t extra; /* the scales' stride, or how far apart the right ones of a batch are, in fours */
 } Shape;
 
+/* how far apart the matrices of a batch are, pushed */
+typedef struct Apart {
+  uint32_t c;
+  uint32_t b;
+} Apart;
+
 /* a number of the shape, and the maps a launch has with it */
 typedef struct Place {
   size_t   member;
@@ -87,6 +93,7 @@ typedef struct TileTest {
   GPUBuffer    *rhs;
   GPUBuffer    *output;
   GPUBuffer    *uniform;
+  Apart         apart;
 } TileTest;
 
 /* what the launches that ran had */
@@ -197,17 +204,19 @@ tileRun(FakeCall *call) {
   FakeTensorMap map;
   const uint8_t *maps;
   const Shape   *shape;
+  uint32_t       extra;
   uint32_t       sharing;
   uint32_t       last;
 
   sharing  = noteLaunch(call);
-  last     = gKind == KIND_PACKED ? 6u : 4u;
+  last     = gKind == KIND_PACKED ? 6u : gKind == KIND_BATCH ? 5u : 4u;
   gHasMaps = call->paramCount == last + 1u;
 
   if (!gHasMaps)
     return;
 
   shape = *(const Shape *const *)call->params[3];
+  extra = gKind == KIND_BATCH ? ((const Apart *)call->params[4])->b : shape->extra;
   maps  = call->params[last];
   gWrong += call->paramSizes[last] != 64u + 2u * 128u;
   memcpy(&gMade, maps, sizeof(gMade));
@@ -236,7 +245,7 @@ tileRun(FakeCall *call) {
                           gKind == KIND_PACKED ? shape->k : shape->n,
                           gKind == KIND_PACKED ? shape->n : shape->k,
                           shape->bStride,
-                          (uint64_t)shape->extra * 4u);
+                          (uint64_t)extra * 4u);
   }
 }
 
@@ -279,6 +288,9 @@ squareRun(FakeCall *call) {
 
 static bool
 writeShape(TileTest *test, const Shape *shape) {
+  test->apart.c = shape->m * shape->cStride;
+  test->apart.b = shape->extra;
+
   return GPUQueueWriteBuffer(test->group.devices[0].queues[0], test->uniform, UNIFORM_OFFSET, shape, sizeof(*shape))
          == GPU_OK;
 }
@@ -364,6 +376,9 @@ record(TileTest *test, GPUBindGroup *bindings, uint32_t grids, bool copy, GPUCom
   CHECK(pass = GPUBeginComputePass(*outCommand, "tile"));
   GPUBindComputePipeline(pass, device->pipeline);
   GPUBindComputeGroup(pass, 0u, bindings, 0u, NULL);
+
+  if (gKind == KIND_BATCH)
+    GPUSetComputePushConstants(pass, 0u, sizeof(test->apart), &test->apart);
 
   for (i = 1u; i <= grids; i++) {
     GPUDispatch(pass, i, 1u, 1u);
@@ -485,12 +500,9 @@ checkUniform(const char *artifact) {
   CHECK(groupTestWait(&test.group));
   CHECK(gRuns == runs + 4u && gWrong == 0u && gMade == BOTH_MADE);
 
-  /* what a write that failed left isn't known, until the next one */
-  fakeCudaFailCopy();
-  CHECK(!writeShape(&test, &shape));
-  CHECK(launch(&test, test.bindings, 0u));
   shape.m = 40u;
   CHECK(writeShape(&test, &shape));
+  CHECK(launch(&test, test.bindings, BOTH_MADE));
 
   /* a copy writes the numbers: recorded before a launch's submit, it can run before the launch too */
   CHECK(record(&test, test.bindings, 1u, false, &commands[0]));
@@ -500,6 +512,15 @@ checkUniform(const char *artifact) {
   CHECK(groupTestWait(&test.group));
   CHECK(gWrong == 0u && gMade == 0u);
   CHECK(writeShape(&test, &kShape));
+  CHECK(launch(&test, test.bindings, 0u));
+  CHECK(closeTile(&test));
+
+  /* what a write that failed left isn't known */
+  CHECK(openTile(&test, &topology, artifact));
+  CHECK(writeShape(&test, &kShape));
+  CHECK(launch(&test, test.bindings, BOTH_MADE));
+  fakeCudaFailCopy();
+  CHECK(!writeShape(&test, &kShape));
   CHECK(launch(&test, test.bindings, 0u));
 
   return closeTile(&test);
