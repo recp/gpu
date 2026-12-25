@@ -51,8 +51,10 @@ enum {
   CUDA_MAX_UNIFORM_COPY_BYTES        = 1024u * 1024u,
   CUDA_MAX_TENSOR_MAPS               = 16u,
   CUDA_TENSOR_MAP_NUMBERS            = 4u,
-  CUDA_MAX_TENSOR_MAP_UNIFORMS       = CUDA_MAX_TENSOR_MAPS * CUDA_TENSOR_MAP_NUMBERS,
-  CUDA_MAX_PARAM_DATA_BYTES          = GPU_SHADER_PTX_MAX_PARAM_BYTES + CUDA_MAX_TENSOR_MAP_UNIFORMS * 8u
+  CUDA_TENSOR_BATCH_NUMBERS          = 2u, /* more, for a matrix of a batch */
+  CUDA_MAX_TENSOR_MAP_NUMBERS        = CUDA_TENSOR_MAP_NUMBERS + CUDA_TENSOR_BATCH_NUMBERS,
+  CUDA_MAX_TENSOR_MAP_BUFFERS        = CUDA_MAX_TENSOR_MAPS * (CUDA_MAX_TENSOR_MAP_NUMBERS + 1u),
+  CUDA_MAX_PARAM_DATA_BYTES          = GPU_SHADER_PTX_MAX_PARAM_BYTES + CUDA_MAX_TENSOR_MAP_BUFFERS * 8u
 };
 
 typedef struct GPUCudaStage       GPUCudaStage;
@@ -159,26 +161,29 @@ typedef struct GPUSamplerCuda {
 
 /* a number the host has too */
 typedef struct GPUCudaNumber {
-  uint32_t source; /* CUDA_NUMBER_VALUE, CUDA_NUMBER_PUSHED, or its uniform buffer: an index of the maps' uniforms */
+  uint32_t source; /* CUDA_NUMBER_VALUE, CUDA_NUMBER_PUSHED, or its uniform buffer: an index of the maps' buffers */
   uint32_t value;  /* the number, or its bytes from the start of the parameters or of the uniform data */
 } GPUCudaNumber;
 
 #define CUDA_NUMBER_VALUE  UINT32_MAX
 #define CUDA_NUMBER_PUSHED (UINT32_MAX - 1u)
 
-/* a matrix the kernel's tiles are copied from */
+/* a matrix the kernel's tiles are copied from, or a batch of them: only the kernel knows which one it takes */
 typedef struct GPUCudaTensorMap {
   uint32_t      param;  /* its address */
   uint32_t      bits;   /* of an element, 0: of a kind that gets no map */
-  uint32_t      box[2]; /* its columns are bytes for elements of 4 bits */
-  GPUCudaNumber numbers[CUDA_TENSOR_MAP_NUMBERS]; /* its first element, columns, rows and stride */
+  uint32_t      box[3]; /* its columns are bytes for elements of 4 bits */
+  uint32_t      factor; /* of a batch: with the last two numbers, how many elements apart they are. 0: one matrix */
+  uint32_t      room;   /* of a batch: its buffer, an index of the maps' */
+  GPUCudaNumber numbers[CUDA_MAX_TENSOR_MAP_NUMBERS]; /* first element, columns, rows and stride */
 } GPUCudaTensorMap;
 
 /* what a kernel has the host describe to the copy engine at each launch (impl/tensor_map.c) */
 typedef struct GPUCudaTensorMaps {
-  uint32_t         uniformOffset; /* in a dispatch's parameters: the GPUBufferCuda* of each of the uniforms */
-  uint32_t         uniformCount;
-  uint32_t         uniforms[CUDA_MAX_TENSOR_MAP_UNIFORMS]; /* the parameters whose data has numbers */
+  uint32_t         bufferOffset; /* in a dispatch's parameters, 8 bytes for each of the buffers: a uniform buffer's
+                                  * GPUBufferCuda*, or how many bytes a storage buffer has from its address on */
+  uint32_t         bufferCount;
+  uint32_t         buffers[CUDA_MAX_TENSOR_MAP_BUFFERS]; /* the parameters with numbers, or with a batch */
   uint32_t         count;
   GPUCudaTensorMap maps[];
 } GPUCudaTensorMaps;
@@ -200,7 +205,7 @@ typedef struct GPUComputePipelineCuda {
   CUfunction              function;
   uint32_t                cluster[3]; /* the blocks of a cluster, 0: the kernel has none */
   uint32_t                paramCount;
-  uint32_t                paramDataSize; /* with the uniform buffers the tensor maps read */
+  uint32_t                paramDataSize; /* with what the tensor maps need of the buffers */
   uint32_t                staticSamplerCount;
   GPUShaderPTXParamInfo   params[];
 } GPUComputePipelineCuda;

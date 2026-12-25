@@ -38,6 +38,7 @@ set(GPU_USL_FIXTURE_TARGET_CAPS sm_80)
 gpu_add_usl_fixtures(GPU_CUDA_TENSOR_MAP_USL_FIXTURES ptx group
   "${CMAKE_CURRENT_SOURCE_DIR}/tensor_map.usl"
   "${CMAKE_CURRENT_SOURCE_DIR}/tensor_map_packed.usl"
+  "${CMAKE_CURRENT_SOURCE_DIR}/tensor_map_batch.usl"
 )
 unset(GPU_USL_FIXTURE_TARGET_CAPS)
 add_custom_target(gpu-cuda-group-fixtures DEPENDS

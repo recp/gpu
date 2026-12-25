@@ -27,6 +27,7 @@ enum {
   OUTPUT_COUNT   = 8192u,
   UNIFORM_SIZE   = 512u,
   UNIFORM_OFFSET = 256u,
+  BATCH_OFFSET   = 512u, /* of the left matrices in their buffer */
   BOTH_MADE      = 3u
 };
 
@@ -35,6 +36,12 @@ typedef enum Writer {
   WRITER_PEER       = 1,
   WRITER_COLLECTIVE = 2
 } Writer;
+
+typedef enum Kind {
+  KIND_ALONE  = 0,
+  KIND_PACKED = 1, /* elements of 4 bits, with a scale for each 16 */
+  KIND_BATCH  = 2  /* one of many, which is the kernel's to say */
+} Kind;
 
 typedef struct Shape {
   uint32_t k;
@@ -45,7 +52,7 @@ typedef struct Shape {
   uint32_t cStride;
   uint32_t aOffset;
   uint32_t bOffset;
-  uint32_t scaleStride; /* of packed elements only */
+  uint32_t extra; /* the scales' stride, or how far apart the right ones of a batch are, in fours */
 } Shape;
 
 /* a number of the shape, and the maps a launch has with it */
@@ -69,39 +76,69 @@ static uint32_t gRuns;
 static uint32_t gWrong;
 static uint32_t gMade;
 static bool     gHasMaps;
-static bool     gPacked; /* elements of 4 bits, with a scale for each 16 */
+static Kind     gKind;
 
 static const Shape kShape = {.k = 80u, .m = 48u, .n = 56u, .aStride = 80u, .bStride = 64u, .cStride = 56u};
 
 /* an odd depth: the last byte of a row has one element */
 static const Shape kPacked = {
-  .k           = 81u,
-  .m           = 48u,
-  .n           = 56u,
-  .aStride     = 96u,
-  .bStride     = 128u,
-  .cStride     = 56u,
-  .scaleStride = 8u
+  .k       = 81u,
+  .m       = 48u,
+  .n       = 56u,
+  .aStride = 96u,
+  .bStride = 128u,
+  .cStride = 56u,
+  .extra   = 8u
 };
+
+/* five on the left. on the right a row has one of each */
+static const Shape kBatch = {
+  .k       = 24u,
+  .m       = 48u,
+  .n       = 56u,
+  .aStride = 32u,
+  .bStride = 256u,
+  .cStride = 56u,
+  .extra   = 16u
+};
+
+static uint32_t
+lhsOffset(void) {
+  return gKind == KIND_BATCH ? BATCH_OFFSET : 0u;
+}
 
 static void
 tileDescribe(FakeCall *call) {
   call->accessCount = 4u;
-  call->accesses[0] = (FakeAccess){.address = *(const uint64_t *)call->params[0], .size = LHS_COUNT * 2u};
+  call->accesses[0] = (FakeAccess){.address = *(const uint64_t *)call->params[0], .size = LHS_COUNT * 2u - lhsOffset()};
   call->accesses[1] = (FakeAccess){.address = *(const uint64_t *)call->params[1], .size = RHS_COUNT * 2u};
   call->accesses[2] = (FakeAccess){.address = *(const uint64_t *)call->params[2], .size = 64u, .write = true};
   call->accesses[3] = (FakeAccess){.address = *(const uint64_t *)call->params[3], .size = sizeof(Shape)};
 }
 
+/* apart: of a batch, whose matrices all lie in the elements there are, and one more wouldn't */
 static bool
 mapMatches(const FakeTensorMap *map,
            uint64_t             address,
+           uint32_t             elements,
            uint32_t             first,
            uint32_t             columns,
            uint32_t             rows,
-           uint32_t             stride) {
+           uint32_t             stride,
+           uint64_t             apart) {
+  uint64_t end;
+
+  if (gKind == KIND_BATCH) {
+    end = first + map->layers * apart + (uint64_t)(rows - 1u) * stride + columns;
+
+    if (map->layers == 0u || map->layerBytes != apart * 2u || end <= elements || end - apart > elements)
+      return false;
+  } else if (map->layers != 0u) {
+    return false;
+  }
+
   /* two in a byte */
-  if (gPacked)
+  if (gKind == KIND_PACKED)
     return map->address == address + first / 2u && map->rowBytes == stride / 2u && map->columns == (columns + 1u) / 2u
            && map->rows == rows && map->bits == 8u && map->box[0] == 128u && map->box[1] == 128u;
 
@@ -117,7 +154,7 @@ tileRun(FakeCall *call) {
   const Shape   *shape;
   uint32_t       last;
 
-  last = gPacked ? 6u : 4u;
+  last = gKind == KIND_PACKED ? 6u : 4u;
   gRuns++;
   gMade    = 0u;
   gHasMaps = call->paramCount == last + 1u;
@@ -132,17 +169,26 @@ tileRun(FakeCall *call) {
 
   if ((gMade & 1u) != 0u) {
     memcpy(&map, maps + 64u, sizeof(map));
-    gWrong += !mapMatches(&map, *(const uint64_t *)call->params[0], shape->aOffset, shape->k, shape->m, shape->aStride);
+    gWrong += !mapMatches(&map,
+                          *(const uint64_t *)call->params[0],
+                          LHS_COUNT - lhsOffset() / 2u,
+                          shape->aOffset,
+                          shape->k,
+                          shape->m,
+                          shape->aStride,
+                          (uint64_t)shape->m * shape->aStride);
   }
 
   if ((gMade & 2u) != 0u) {
     memcpy(&map, maps + 192u, sizeof(map));
     gWrong += !mapMatches(&map,
                           *(const uint64_t *)call->params[1],
+                          RHS_COUNT,
                           shape->bOffset,
-                          gPacked ? shape->k : shape->n,
-                          gPacked ? shape->n : shape->k,
-                          shape->bStride);
+                          gKind == KIND_PACKED ? shape->k : shape->n,
+                          gKind == KIND_PACKED ? shape->n : shape->k,
+                          shape->bStride,
+                          (uint64_t)shape->extra * 4u);
   }
 }
 
@@ -159,7 +205,8 @@ bindTile(TileTest *test, GPUBuffer *output, GPUBindGroup **outGroup) {
 
   entries[0].bindingType   = GPU_BINDING_READ_ONLY_STORAGE_BUFFER;
   entries[0].buffer.buffer = test->lhs;
-  entries[0].buffer.size   = LHS_COUNT * 2u;
+  entries[0].buffer.offset = lhsOffset();
+  entries[0].buffer.size   = LHS_COUNT * 2u - lhsOffset();
   entries[1].binding       = 1u;
   entries[1].bindingType   = GPU_BINDING_READ_ONLY_STORAGE_BUFFER;
   entries[1].buffer.buffer = test->rhs;
@@ -181,7 +228,7 @@ bindTile(TileTest *test, GPUBuffer *output, GPUBindGroup **outGroup) {
   info.chain.structSize    = sizeof(info);
   info.layout              = test->group.devices[0].layout->bindGroupLayouts[0];
   info.pEntries            = entries;
-  info.entryCount          = gPacked ? 6u : 4u;
+  info.entryCount          = gKind == KIND_PACKED ? 6u : 4u;
 
   return GPUCreateBindGroup(test->group.devices[0].device, &info, outGroup) == GPU_OK;
 }
@@ -406,36 +453,99 @@ checkPacked(const char *artifact) {
   fakeTopologySwitch(&topology, 1u, 0u);
   topology.computeMajor = 10;
   topology.computeMinor = 0;
-  gPacked               = true;
+  gKind                 = KIND_PACKED;
   CHECK(openTile(&test, &topology, artifact));
   CHECK(writeShape(&test, &kPacked));
   CHECK(launch(&test, test.bindings, BOTH_MADE));
   CHECK(gHasMaps);
   CHECK(checkPlaces(&test, &kPacked, places, sizeof(places) / sizeof(places[0])));
   CHECK(closeTile(&test));
-  gPacked = false;
+  gKind = KIND_ALONE;
 
   return true;
 }
 
-/* a kernel whose first matrix is of a kind the host doesn't know: it runs, without that map */
+/* one of a batch: as many as the buffer has from its address on. what is between two of them has to lie on 16 bytes,
+ * and to fit the kernel's 32 bits */
 static bool
-checkUnknown(const char *artifact) {
-  static const uint32_t words[][2] = {{3u, 32u}, {3u, 0u}, {6u, 64u}}; /* bits, swizzle */
-  FakeTopology          topology;
-  TileTest              test;
-  uint32_t              i;
+checkBatch(const char *artifact) {
+  static const Place places[] = {
+    {offsetof(Shape, aStride), 40u, 3u},
+    {offsetof(Shape, aStride), 36u, 2u},
+    {offsetof(Shape, aStride), 160u, 3u},
+    {offsetof(Shape, aStride), 176u, 2u},
+    {offsetof(Shape, aOffset), 1280u, 3u},
+    {offsetof(Shape, bOffset), 2248u, 3u},
+    {offsetof(Shape, bOffset), 2256u, 1u},
+    {offsetof(Shape, m), 1u, 3u},
+    {offsetof(Shape, m), 0u, 2u},
+    {offsetof(Shape, k), 0u, 0u},
+    {offsetof(Shape, extra), 0u, 1u},
+    {offsetof(Shape, extra), 1u, 1u},
+    {offsetof(Shape, extra), 2u, 3u},
+    {offsetof(Shape, extra), 562u, 3u},
+    {offsetof(Shape, extra), 564u, 3u},
+    {offsetof(Shape, extra), 1u << 30u, 1u},
+    {offsetof(Shape, extra), (1u << 30u) + 16u, 1u},
+    {offsetof(Shape, extra), (1u << 30u) - 4u, 3u}
+  };
+
+  FakeTopology topology;
+  TileTest     test;
+
+  gKind = KIND_BATCH;
+  fakeTopologySwitch(&topology, 1u, 0u);
+  CHECK(openTile(&test, &topology, artifact));
+  CHECK(writeShape(&test, &kBatch));
+  CHECK(launch(&test, test.bindings, BOTH_MADE));
+  CHECK(gHasMaps);
+  CHECK(checkPlaces(&test, &kBatch, places, sizeof(places) / sizeof(places[0])));
+  CHECK(closeTile(&test));
+  gKind = KIND_ALONE;
+
+  return true;
+}
+
+/* a kernel with matrices of a kind the host doesn't know: it runs, without their maps */
+static bool
+checkUnknown(const char *artifact, const char *batchArtifact) {
+  static const struct {
+    const char *table;
+    uint32_t    word;
+    uint32_t    value;
+    uint32_t    made;
+    Kind        kind;
+  } words[] = {
+    {"tensor_maps_", 3u, 32u, 2u, KIND_ALONE}, /* bits */
+    {"tensor_maps_", 3u, 0u, 2u, KIND_ALONE},
+    {"tensor_maps_", 6u, 64u, 2u, KIND_ALONE}, /* swizzle */
+    {"tensor_maps_", 6u, 128u + (2u << 16u), 2u, KIND_ALONE},
+    {"tensor_maps_", 6u, 128u + (1u << 16u), 2u, KIND_ALONE}, /* one of a batch no table tells of */
+    {"tensor_maps_", 6u, 64u, 2u, KIND_BATCH},
+    {"tensor_maps_", 6u, 64u + (1u << 16u), 2u, KIND_BATCH},
+    {"tensor_maps_", 19u, 128u + (3u << 16u), 1u, KIND_BATCH},
+    {"tensor_batches_", 0u, 0u, 2u, KIND_BATCH},
+    {"tensor_batches_", UINT32_MAX, 9u, 0u, KIND_BATCH}, /* that many words */
+    {"tensor_batches_", UINT32_MAX, 5u, 0u, KIND_BATCH},
+    {"tensor_batches_", UINT32_MAX, 0u, 0u, KIND_BATCH}
+  };
+  FakeTopology topology;
+  TileTest     test;
+  uint32_t     i;
 
   for (i = 0u; i < sizeof(words) / sizeof(words[0]); i++) {
-    fakeCudaSetTableWord(words[i][0], words[i][1]);
+    gKind = words[i].kind;
+    fakeCudaSetTableWord(words[i].table, words[i].word, words[i].value);
     fakeTopologySwitch(&topology, 1u, 0u);
-    CHECK(openTile(&test, &topology, artifact));
-    CHECK(writeShape(&test, &kShape));
-    CHECK(launch(&test, test.bindings, 2u));
+    CHECK(openTile(&test, &topology, gKind == KIND_BATCH ? batchArtifact : artifact));
+    CHECK(writeShape(&test, gKind == KIND_BATCH ? &kBatch : &kShape));
+    CHECK(launch(&test, test.bindings, words[i].made));
+    CHECK(gHasMaps);
     CHECK(closeTile(&test));
   }
 
-  fakeCudaSetTableWord(0u, 0u);
+  gKind = KIND_ALONE;
+  fakeCudaSetTableWord(NULL, 0u, 0u);
 
   return true;
 }
@@ -461,8 +571,8 @@ int
 main(int argc, char **argv) {
   static const FakeKernel kernel = {.name = "tile", .describe = tileDescribe, .run = tileRun};
 
-  if (argc != 3) {
-    fprintf(stderr, "usage: gpu-cuda-tensor-map-test artifact.us packed.us\n");
+  if (argc != 4) {
+    fprintf(stderr, "usage: gpu-cuda-tensor-map-test artifact.us packed.us batch.us\n");
     return 1;
   }
 
@@ -475,10 +585,20 @@ main(int argc, char **argv) {
 
   puts("tensor maps ok");
 
-  if (!checkPacked(argv[2]) || !checkUnknown(argv[1]))
+  if (!checkPacked(argv[2]))
     return 1;
 
   puts("packed elements ok");
+
+  if (!checkBatch(argv[3]))
+    return 1;
+
+  puts("batches ok");
+
+  if (!checkUnknown(argv[1], argv[3]))
+    return 1;
+
+  puts("unknown kinds ok");
 
   if (!checkWithout(argv[1]))
     return 1;

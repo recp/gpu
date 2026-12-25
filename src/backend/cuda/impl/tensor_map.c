@@ -24,6 +24,14 @@
  *   and its first element, columns, rows and stride, two words each:
  *   a parameter and the number's bytes in it, or ~0 and the number.
  *
+ * where only the kernel knows which matrix of a batch it takes, the swizzle
+ * has a bit more and a second table, tensor_batches_<entry>, for each map
+ *
+ *   a constant and two numbers as those above: their product is how many
+ *   elements the matrices of the batch are apart.
+ *
+ * the map has a third dimension then, as many matrices as the buffer holds.
+ *
  * a map has to hold the numbers the kernel reads in that launch, so it is made
  * when they are final, at the launch. without a map the kernel fetches its
  * tiles by itself: leaving one out is always right. so a kind of matrix that
@@ -37,7 +45,11 @@
 enum {
   CUDA__TABLE_VERSION   = 1u,
   CUDA__TABLE_MAP_WORDS = 5u + 2u * CUDA_TENSOR_MAP_NUMBERS,
-  CUDA__TABLE_MAX_WORDS = 2u + CUDA_MAX_TENSOR_MAPS * CUDA__TABLE_MAP_WORDS
+  CUDA__TABLE_MAX_WORDS = 2u + CUDA_MAX_TENSOR_MAPS * CUDA__TABLE_MAP_WORDS,
+  CUDA__BATCH_WORDS     = 1u + 2u * CUDA_TENSOR_BATCH_NUMBERS,
+  CUDA__BATCH_MAX_WORDS = CUDA_MAX_TENSOR_MAPS * CUDA__BATCH_WORDS,
+  CUDA__SWIZZLE         = 128u,
+  CUDA__BATCH           = 1u << 16u /* in the swizzle's word */
 };
 
 /* the numbers' order in the table */
@@ -45,32 +57,36 @@ enum {
   CUDA__FIRST   = 0u,
   CUDA__COLUMNS = 1u,
   CUDA__ROWS    = 2u,
-  CUDA__STRIDE  = 3u
+  CUDA__STRIDE  = 3u,
+  CUDA__APART   = 4u /* two of them */
 };
 
-/* the entry's table, in host memory. outCount: its words, 0 where it has none */
+/* one of the entry's tables, in host memory. outCount: its words, 0 where it has none */
 static GPUResult
 cuda__readTable(const GPUCudaModule *module,
+                const char          *prefix,
                 const char          *entryPoint,
-                uint32_t             table[CUDA__TABLE_MAX_WORDS],
+                uint32_t             capacity,
+                uint32_t            *table,
                 uint32_t            *outCount) {
-  static const char prefix[] = "tensor_maps_";
-  GPUCUDA          *driver;
-  char             *name;
-  CUdeviceptr       address;
-  size_t            size;
-  size_t            length;
-  CUresult          result;
+  GPUCUDA    *driver;
+  char       *name;
+  CUdeviceptr address;
+  size_t      size;
+  size_t      start;
+  size_t      length;
+  CUresult    result;
 
   driver    = module->driver;
+  start     = strlen(prefix);
   length    = strlen(entryPoint) + 1u;
   *outCount = 0u;
 
-  if (!(name = malloc(sizeof(prefix) - 1u + length)))
+  if (!(name = malloc(start + length)))
     return GPU_ERROR_OUT_OF_MEMORY;
 
-  memcpy(name, prefix, sizeof(prefix) - 1u);
-  memcpy(name + sizeof(prefix) - 1u, entryPoint, length);
+  memcpy(name, prefix, start);
+  memcpy(name + start, entryPoint, length);
 
   if (cuda_push(driver, module->context) != GPU_OK) {
     free(name);
@@ -80,7 +96,7 @@ cuda__readTable(const GPUCudaModule *module,
   size   = 0u;
   result = driver->moduleGetGlobal(&address, &size, module->module, name);
 
-  if (result == CUDA_SUCCESS && size <= CUDA__TABLE_MAX_WORDS * sizeof(table[0]))
+  if (result == CUDA_SUCCESS && size <= capacity * sizeof(table[0]))
     result = driver->memcpyDtoH(table, address, size);
 
   cuda_pop(driver);
@@ -92,16 +108,25 @@ cuda__readTable(const GPUCudaModule *module,
   if (result != CUDA_SUCCESS)
     return GPU_ERROR_BACKEND_FAILURE;
 
-  /* another layout, whose parameter is unknown here */
-  if (size < 2u * sizeof(table[0]) || size > CUDA__TABLE_MAX_WORDS * sizeof(table[0])
-      || table[0] != CUDA__TABLE_VERSION || table[1] == 0u || table[1] > CUDA_MAX_TENSOR_MAPS
-      || size != (2u + table[1] * CUDA__TABLE_MAP_WORDS) * sizeof(table[0])) {
+  if (size == 0u || size > capacity * sizeof(table[0]) || size % sizeof(table[0]) != 0u)
     return GPU_ERROR_UNSUPPORTED;
-  }
 
-  *outCount = table[1];
+  *outCount = (uint32_t)(size / sizeof(table[0]));
 
   return GPU_OK;
+}
+
+/* the index of param in the maps' buffers */
+static uint32_t
+cuda__useBuffer(GPUCudaTensorMaps *maps, uint32_t param) {
+  uint32_t i;
+
+  for (i = 0u; i < maps->bufferCount && maps->buffers[i] != param; i++) {}
+
+  if (i == maps->bufferCount)
+    maps->buffers[maps->bufferCount++] = param;
+
+  return i;
 }
 
 /* where the host finds the number that word value of param is */
@@ -112,7 +137,6 @@ cuda__placeNumber(const GPUComputePipelineCuda *pipeline,
                   uint32_t                      value,
                   GPUCudaNumber                *outNumber) {
   const GPUShaderPTXParamInfo *info;
-  uint32_t                     i;
 
   outNumber->source = CUDA_NUMBER_VALUE;
   outNumber->value  = value;
@@ -135,12 +159,7 @@ cuda__placeNumber(const GPUComputePipelineCuda *pipeline,
   if (info->kind != GPUShaderPTXParamBuffer || info->bindingType != GPU_BINDING_UNIFORM_BUFFER)
     return false;
 
-  for (i = 0u; i < maps->uniformCount && maps->uniforms[i] != param; i++) {}
-
-  if (i == maps->uniformCount)
-    maps->uniforms[maps->uniformCount++] = param;
-
-  outNumber->source = i;
+  outNumber->source = cuda__useBuffer(maps, param);
 
   return true;
 }
@@ -148,17 +167,51 @@ cuda__placeNumber(const GPUComputePipelineCuda *pipeline,
 GPUResult
 cuda_readTensorMaps(GPUComputePipelineCuda *pipeline, const char *entryPoint) {
   uint32_t           table[CUDA__TABLE_MAX_WORDS];
+  uint32_t           batches[CUDA__BATCH_MAX_WORDS];
   GPUCudaTensorMaps *maps;
   GPUCudaTensorMap  *map;
   const uint32_t    *words;
+  const uint32_t    *batch;
   GPUResult          result;
+  uint32_t           wordCount;
+  uint32_t           batchWords;
   uint32_t           count;
   uint32_t           i;
   uint32_t           j;
   bool               valid;
 
-  if ((result = cuda__readTable(pipeline->module, entryPoint, table, &count)) != GPU_OK || count == 0u)
+  result = cuda__readTable(pipeline->module,
+                           "tensor_maps_",
+                           entryPoint,
+                           CUDA__TABLE_MAX_WORDS,
+                           table,
+                           &wordCount);
+
+  if (result != GPU_OK || wordCount == 0u)
     return result;
+
+  /* another layout, whose parameter is unknown here */
+  if (wordCount < 2u || table[0] != CUDA__TABLE_VERSION || (count = table[1]) == 0u || count > CUDA_MAX_TENSOR_MAPS
+      || wordCount != 2u + count * CUDA__TABLE_MAP_WORDS) {
+    return GPU_ERROR_UNSUPPORTED;
+  }
+
+  for (i = 0u; i < count && table[2u + i * CUDA__TABLE_MAP_WORDS + 4u] != (CUDA__SWIZZLE | CUDA__BATCH); i++) {}
+
+  batchWords = 0u;
+
+  /* one of another layout is as good as none: its maps are left out */
+  if (i < count) {
+    result = cuda__readTable(pipeline->module,
+                             "tensor_batches_",
+                             entryPoint,
+                             CUDA__BATCH_MAX_WORDS,
+                             batches,
+                             &batchWords);
+
+    if (result != GPU_OK && result != GPU_ERROR_UNSUPPORTED)
+      return result;
+  }
 
   if (!(maps = calloc(1, sizeof(*maps) + count * sizeof(maps->maps[0]))))
     return GPU_ERROR_OUT_OF_MEMORY;
@@ -167,14 +220,23 @@ cuda_readTensorMaps(GPUComputePipelineCuda *pipeline, const char *entryPoint) {
   valid       = true;
 
   for (i = 0u; i < count && valid; i++) {
-    words        = &table[2u + i * CUDA__TABLE_MAP_WORDS];
-    map          = &maps->maps[i];
+    words       = &table[2u + i * CUDA__TABLE_MAP_WORDS];
+    batch       = &batches[i * CUDA__BATCH_WORDS];
+    map         = &maps->maps[i];
     map->param  = words[0];
     map->box[0] = words[1] == 4u ? words[2] / 2u : words[2];
     map->box[1] = words[3];
+    map->box[2] = 1u;
 
-    if ((words[1] != 4u && words[1] != 8u && words[1] != 16u) || words[4] != 128u)
+    if ((words[1] != 4u && words[1] != 8u && words[1] != 16u) || (words[4] & ~CUDA__BATCH) != CUDA__SWIZZLE)
       continue;
+
+    if ((words[4] & CUDA__BATCH) != 0u) {
+      if (batchWords != count * CUDA__BATCH_WORDS || batch[0] == 0u)
+        continue;
+
+      map->factor = batch[0];
+    }
 
     map->bits = words[1];
     valid     = map->param < pipeline->paramCount
@@ -183,6 +245,25 @@ cuda_readTensorMaps(GPUComputePipelineCuda *pipeline, const char *entryPoint) {
     for (j = 0u; j < CUDA_TENSOR_MAP_NUMBERS && valid; j++) {
       valid = cuda__placeNumber(pipeline, maps, words[5u + 2u * j], words[6u + 2u * j], &map->numbers[j]);
     }
+
+    if (map->factor == 0u || !valid)
+      continue;
+
+    /* how much a uniform buffer has isn't kept, and it hardly has a batch */
+    if (pipeline->params[map->param].bindingType == GPU_BINDING_UNIFORM_BUFFER) {
+      map->bits = 0u;
+      continue;
+    }
+
+    map->room = cuda__useBuffer(maps, map->param);
+
+    for (j = 0u; j < CUDA_TENSOR_BATCH_NUMBERS && valid; j++) {
+      valid = cuda__placeNumber(pipeline,
+                                maps,
+                                batch[1u + 2u * j],
+                                batch[2u + 2u * j],
+                                &map->numbers[CUDA__APART + j]);
+    }
   }
 
   if (!valid) {
@@ -190,8 +271,8 @@ cuda_readTensorMaps(GPUComputePipelineCuda *pipeline, const char *entryPoint) {
     return GPU_ERROR_UNSUPPORTED;
   }
 
-  maps->uniformOffset     = (pipeline->paramDataSize + 7u) & ~7u;
-  pipeline->paramDataSize = maps->uniformOffset + maps->uniformCount * (uint32_t)sizeof(GPUBufferCuda *);
+  maps->bufferOffset      = (pipeline->paramDataSize + 7u) & ~7u;
+  pipeline->paramDataSize = maps->bufferOffset + maps->bufferCount * (uint32_t)sizeof(uint64_t);
   pipeline->tensorMaps    = maps;
 
   return GPU_OK;
@@ -219,8 +300,8 @@ cuda__number(const GPUComputePipelineCuda *pipeline,
   }
 
   maps = pipeline->tensorMaps;
-  memcpy(&buffer, paramData + maps->uniformOffset + number->source * sizeof(buffer), sizeof(buffer));
-  memcpy(&address, paramData + pipeline->params[maps->uniforms[number->source]].dataOffset, sizeof(address));
+  memcpy(&buffer, paramData + maps->bufferOffset + number->source * sizeof(buffer), sizeof(buffer));
+  memcpy(&address, paramData + pipeline->params[maps->buffers[number->source]].dataOffset, sizeof(address));
   offset = address - buffer->address + number->value;
   size   = cuda_contentsSize(buffer);
 
@@ -232,18 +313,56 @@ cuda__number(const GPUComputePipelineCuda *pipeline,
   return true;
 }
 
+/* how far apart the matrices of a batch are, in elements, and how many of them a buffer of size bytes has */
+static bool
+cuda__batch(const GPUCudaTensorMap *map,
+            const uint32_t         *numbers,
+            uint64_t                size,
+            uint64_t               *outApart,
+            uint64_t               *outLayers) {
+  uint64_t apart;
+  uint64_t end;
+  uint64_t held;
+  uint32_t i;
+
+  apart = map->factor;
+
+  for (i = 0u; i < CUDA_TENSOR_BATCH_NUMBERS; i++) {
+    apart *= numbers[CUDA__APART + i];
+
+    /* the kernel has 32 bits for it */
+    if (apart == 0u || apart > UINT32_MAX)
+      return false;
+  }
+
+  end  = (uint64_t)numbers[CUDA__FIRST] + (uint64_t)(numbers[CUDA__ROWS] - 1u) * numbers[CUDA__STRIDE]
+         + numbers[CUDA__COLUMNS];
+  held = size * 8u / map->bits;
+
+  if (held < end)
+    return false;
+
+  *outApart  = apart;
+  *outLayers = (held - end) / apart + 1u;
+
+  return true;
+}
+
 void
 cuda_makeTensorMaps(const GPUComputePipelineCuda *pipeline, const uint8_t *paramData, GPUCudaTensorMapParam *outParam) {
-  static const uint32_t    everyElement[2] = {1u, 1u};
+  static const uint32_t    everyElement[3] = {1u, 1u, 1u};
   const GPUCudaTensorMaps *maps;
   const GPUCudaTensorMap  *map;
   GPUCUDA                 *driver;
-  uint64_t                 dims[2];
+  uint64_t                 dims[3];
+  uint64_t                 strides[2];
   CUdeviceptr              address;
+  uint64_t                 room;
   uint64_t                 first;
   uint64_t                 rowBits;
-  uint64_t                 rowBytes;
-  uint32_t                 numbers[CUDA_TENSOR_MAP_NUMBERS];
+  uint64_t                 apart;
+  uint32_t                 numbers[CUDA_MAX_TENSOR_MAP_NUMBERS];
+  uint32_t                 count;
   uint32_t                 i;
   uint32_t                 j;
 
@@ -261,33 +380,47 @@ cuda_makeTensorMaps(const GPUComputePipelineCuda *pipeline, const uint8_t *param
     if (map->bits == 0u)
       continue;
 
-    j = 0u;
+    count = map->factor != 0u ? CUDA_MAX_TENSOR_MAP_NUMBERS : CUDA_TENSOR_MAP_NUMBERS;
+    j     = 0u;
 
-    while (j < CUDA_TENSOR_MAP_NUMBERS && cuda__number(pipeline, paramData, &map->numbers[j], &numbers[j])) {
+    while (j < count && cuda__number(pipeline, paramData, &map->numbers[j], &numbers[j])) {
       j++;
     }
 
-    if (j < CUDA_TENSOR_MAP_NUMBERS)
+    /* nothing is described of nothing */
+    if (j < count || numbers[CUDA__COLUMNS] == 0u || numbers[CUDA__ROWS] == 0u)
       continue;
 
-    memcpy(&address, paramData + pipeline->params[map->param].dataOffset, sizeof(address));
-    first     = (uint64_t)numbers[CUDA__FIRST] * map->bits;
-    rowBits   = (uint64_t)numbers[CUDA__STRIDE] * map->bits;
-    address  += first / 8u;
-    rowBytes  = rowBits / 8u;
-    dims[0]   = map->bits == 4u ? ((uint64_t)numbers[CUDA__COLUMNS] + 1u) / 2u : numbers[CUDA__COLUMNS];
-    dims[1]   = numbers[CUDA__ROWS];
+    apart   = 0u;
+    dims[2] = 0u;
 
-    /* what the engine can't address, on 16 bytes, or has nothing of */
-    if ((first & 7u) != 0u || (address & 15u) != 0u || (rowBits & 127u) != 0u || dims[0] == 0u || dims[1] == 0u)
+    if (map->factor != 0u) {
+      memcpy(&room, paramData + maps->bufferOffset + map->room * sizeof(room), sizeof(room));
+
+      if (!cuda__batch(map, numbers, room, &apart, &dims[2]))
+        continue;
+    }
+
+    memcpy(&address, paramData + pipeline->params[map->param].dataOffset, sizeof(address));
+    first       = (uint64_t)numbers[CUDA__FIRST] * map->bits;
+    rowBits     = (uint64_t)numbers[CUDA__STRIDE] * map->bits;
+    apart      *= map->bits;
+    address    += first / 8u;
+    strides[0]  = rowBits / 8u;
+    strides[1]  = apart / 8u;
+    dims[0]     = map->bits == 4u ? ((uint64_t)numbers[CUDA__COLUMNS] + 1u) / 2u : numbers[CUDA__COLUMNS];
+    dims[1]     = numbers[CUDA__ROWS];
+
+    /* what the engine can't address, on 16 bytes */
+    if ((first & 7u) != 0u || (address & 15u) != 0u || (rowBits & 127u) != 0u || (apart & 127u) != 0u)
       continue;
 
     if (driver->tensorMapEncodeTiled(&outParam->maps[i],
                                      map->bits == 16u ? CU_TENSOR_MAP_DATA_TYPE_UINT16 : CU_TENSOR_MAP_DATA_TYPE_UINT8,
-                                     2u,
+                                     map->factor != 0u ? 3u : 2u,
                                      (void *)(uintptr_t)address,
                                      dims,
-                                     &rowBytes,
+                                     strides,
                                      map->box,
                                      everyElement,
                                      CU_TENSOR_MAP_INTERLEAVE_NONE,

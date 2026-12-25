@@ -99,6 +99,8 @@ typedef struct FakeTensorMap {
   uint64_t rowBytes;
   uint64_t columns;
   uint64_t rows;
+  uint64_t layerBytes;
+  uint64_t layers; /* 0: it has two dimensions */
   uint32_t box[2];
   uint32_t bits;
 } FakeTensorMap;
@@ -146,10 +148,11 @@ fakeCudaClearOps(void);
 /* rules broken so far; the first is printed when it happens */
 uint32_t
 fakeCudaErrors(void);
-/* another value for a word of the tables in the modules loaded from now on.
- * word 0: they are as they were compiled */
+/* another value for a word of the tables whose names start with prefix, in the
+ * modules loaded from now on; a word past their end cuts them to value words.
+ * prefix NULL: they are as they were compiled */
 void
-fakeCudaSetTableWord(uint32_t word, uint32_t value);
+fakeCudaSetTableWord(const char *prefix, uint32_t word, uint32_t value);
 /* driver calls that allocate, make objects or wait for the device */
 uint32_t
 fakeCudaSlowCalls(void);

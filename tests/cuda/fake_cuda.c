@@ -187,7 +187,8 @@ static struct {
   uint32_t        touchCapacity;
   uint32_t        errors;
   uint32_t        slowCalls;
-  uint32_t        tableWord;  /* 0: none */
+  const char     *table; /* NULL: none */
+  uint32_t        tableWord;
   uint32_t        tableValue;
   uint32_t        live;
   bool            initialized;
@@ -792,7 +793,8 @@ fakeCudaErrors(void) {
 
 FAKE_API
 void
-fakeCudaSetTableWord(uint32_t word, uint32_t value) {
+fakeCudaSetTableWord(const char *prefix, uint32_t word, uint32_t value) {
+  fake.table      = prefix;
   fake.tableWord  = word;
   fake.tableValue = value;
 }
@@ -1625,8 +1627,12 @@ fakeParseGlobal(const char *text) {
     text += *text == ',';
   }
 
-  if (fake.tableWord > 0u && fake.tableWord < global->count)
-    global->words[fake.tableWord] = fake.tableValue;
+  if (fake.table && strncmp(global->name, fake.table, strlen(fake.table)) == 0) {
+    if (fake.tableWord < global->count)
+      global->words[fake.tableWord] = fake.tableValue;
+    else if (fake.tableValue < global->count)
+      global->count = fake.tableValue;
+  }
 
   return global;
 }
@@ -1732,7 +1738,7 @@ cuModuleGetGlobal_v2(CUdeviceptr *address, size_t *size, CUmodule module, const 
   return CUDA_SUCCESS;
 }
 
-/* what the engine takes, two dimensions in rows of 128 bytes with their units swizzled */
+/* what the engine takes: matrices, or layers of them, in rows of 128 bytes with their units swizzled */
 FAKE_API
 CUresult
 cuTensorMapEncodeTiled(CUtensorMap    *map,
@@ -1749,31 +1755,41 @@ cuTensorMapEncodeTiled(CUtensorMap    *map,
                        int             oobFill) {
   FakeTensorMap description;
   uint32_t      bytes;
+  uint32_t      i;
+  bool          valid;
 
   bytes = dataType == CU_TENSOR_MAP_DATA_TYPE_UINT8 ? 1u : dataType == CU_TENSOR_MAP_DATA_TYPE_UINT16 ? 2u : 0u;
 
-  if (!fakeCurrent() || ((uintptr_t)map & 63u) != 0u || bytes == 0u || rank != 2u
+  if (!fakeCurrent() || ((uintptr_t)map & 63u) != 0u || bytes == 0u || rank < 2u || rank > 3u
       || interleave != CU_TENSOR_MAP_INTERLEAVE_NONE || swizzle != CU_TENSOR_MAP_SWIZZLE_128B
       || l2Promotion != CU_TENSOR_MAP_L2_PROMOTION_NONE || oobFill != CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) {
     fakeCudaRefuse("a tensor map of a kind the test's kernels don't have");
     return CUDA_ERROR_INVALID_VALUE;
   }
 
-  if (((uintptr_t)address & 15u) != 0u || (strides[0] & 15u) != 0u || strides[0] >= UINT64_C(1) << 40u
-      || dims[0] == 0u || dims[1] == 0u || box[0] == 0u || box[1] == 0u || box[0] > 256u || box[1] > 256u
-      || box[0] * bytes > 128u || elementStrides[0] != 1u || elementStrides[1] != 1u) {
+  valid = ((uintptr_t)address & 15u) == 0u && box[0] * bytes <= 128u && (box[0] * bytes & 15u) == 0u;
+
+  for (i = 0u; i < rank; i++) {
+    valid = valid && dims[i] > 0u && dims[i] <= UINT64_C(1) << 31u && box[i] > 0u && box[i] <= 256u
+            && elementStrides[i] == 1u;
+    valid = valid && (i == 0u || ((strides[i - 1u] & 15u) == 0u && strides[i - 1u] < UINT64_C(1) << 40u));
+  }
+
+  if (!valid || (rank == 3u && box[2] != 1u)) {
     fakeCudaRefuse("a tensor map the encoder refuses");
     return CUDA_ERROR_INVALID_VALUE;
   }
 
   memset(map, 0, sizeof(*map));
-  description.address  = (uint64_t)(uintptr_t)address;
-  description.rowBytes = strides[0];
-  description.columns  = dims[0];
-  description.rows     = dims[1];
-  description.box[0]   = box[0];
-  description.box[1]   = box[1];
-  description.bits     = bytes * 8u;
+  description.address    = (uint64_t)(uintptr_t)address;
+  description.rowBytes   = strides[0];
+  description.columns    = dims[0];
+  description.rows       = dims[1];
+  description.layerBytes = rank == 3u ? strides[1] : 0u;
+  description.layers     = rank == 3u ? dims[2] : 0u;
+  description.box[0]     = box[0];
+  description.box[1]     = box[1];
+  description.bits       = bytes * 8u;
   memcpy(map, &description, sizeof(description));
 
   return CUDA_SUCCESS;
