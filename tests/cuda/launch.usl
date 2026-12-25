@@ -46,3 +46,13 @@ kern(64) counted(values: [float] #buffer(0) #group(0),
     counts[push.offset + globalId] = uint(values[push.offset + globalId])
   }
 }
+
+kern(64) countedFirst(inout counts: [uint] #buffer(0) #group(1),
+                      inout output: [float] #buffer(1) #group(1),
+                      push: Push #push_constant,
+                      globalId: uint #global_id) {
+  if globalId < push.count {
+    counts[push.offset + globalId] = 1
+    output[push.offset + globalId] = push.factor
+  }
+}

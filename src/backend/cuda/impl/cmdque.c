@@ -199,7 +199,8 @@ cuda_launchCommand(GPUQueueCuda *queue, GPUCommandCuda *command) {
 
   for (; command->nextDispatch < command->dispatchCount; command->nextDispatch++) {
     if ((result = cuda__launchCopies(queue, command)) != CUDA_SUCCESS
-        || (result = cuda_launchCounts(queue, command)) != CUDA_SUCCESS
+        || (command->nextCounts < command->countsCount
+            && (result = cuda_launchCounts(queue, command)) != CUDA_SUCCESS)
         || (result = cuda__launchDispatch(queue, command, command->nextDispatch, true)) != CUDA_SUCCESS) {
       return result;
     }

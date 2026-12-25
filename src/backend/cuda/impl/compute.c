@@ -494,8 +494,12 @@ cuda_setComputePipeline(GPUComputePassEncoder   *encoder,
 
   if (command->pipeline != native) {
     memset(command->boundParamMask, 0, sizeof(command->boundParamMask));
-    memset(command->peerParamMask, 0, sizeof(command->peerParamMask));
-    memset(command->argsParamMask, 0, sizeof(command->argsParamMask));
+
+    if (command->marked) {
+      memset(command->peerParamMask, 0, sizeof(command->peerParamMask));
+      memset(command->argsParamMask, 0, sizeof(command->argsParamMask));
+      command->marked = false;
+    }
   }
 
   command->pipeline          = native;
@@ -601,6 +605,27 @@ cuda_chooseKernel(const GPUDeviceCuda          *device,
          && cuda__divides(&kernels[*outKernel], grid);
 }
 
+/* what the dispatch may write through its marked parameters: other devices' memory, and grids */
+static void
+cuda__noteWrites(GPUCommandCuda *command, GPUDispatchCuda *dispatch, bool remoteDomain) {
+  uint64_t peers;
+  uint64_t args;
+  uint32_t i;
+
+  peers = 0u;
+  args  = 0u;
+
+  for (i = 0u; i < (command->pipeline->paramCount + 63u) / 64u; i++) {
+    peers |= command->peerParamMask[i];
+    args  |= command->argsParamMask[i];
+  }
+
+  dispatch->remote = remoteDomain && peers != 0u;
+
+  if (args != 0u)
+    command->argsWritten = command->dispatchCount;
+}
+
 GPUDispatchCuda*
 cuda_newDispatch(GPUComputePassEncoder *encoder) {
   GPUCommandCuda  *command;
@@ -610,8 +635,6 @@ cuda_newDispatch(GPUComputePassEncoder *encoder) {
   uint8_t         *paramData;
   size_t           size;
   uint32_t         capacity;
-  uint32_t         i;
-  bool             writesArgs;
 
   command = encoder->_priv;
   device  = cuda_device(encoder->_device);
@@ -676,16 +699,10 @@ cuda_newDispatch(GPUComputePassEncoder *encoder) {
   dispatch->block[0] = encoder->_workgroupSize[0];
   dispatch->block[1] = encoder->_workgroupSize[1];
   dispatch->block[2] = encoder->_workgroupSize[2];
-  writesArgs         = false;
   retainComputePipeline(dispatch->pipeline);
 
-  for (i = 0u; i < (command->pipeline->paramCount + 63u) / 64u; i++) {
-    dispatch->remote = dispatch->remote || (device->remoteDomain && command->peerParamMask[i] != 0u);
-    writesArgs       = writesArgs || command->argsParamMask[i] != 0u;
-  }
-
-  if (writesArgs)
-    command->argsWritten = command->dispatchCount;
+  if (command->marked)
+    cuda__noteWrites(command, dispatch, device->remoteDomain);
 
   return dispatch;
 }

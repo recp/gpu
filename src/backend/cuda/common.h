@@ -416,6 +416,7 @@ struct GPUCommandCuda {
   bool                    staged;       /* a copy goes through host memory */
   bool                    pending;
   bool                    counting;     /* a copy of counts may still be under way */
+  bool                    marked;       /* one of the two masks after boundParamMask may have a bit */
   uint8_t                 boundParams[CUDA_MAX_PARAM_DATA_BYTES];
 };
 

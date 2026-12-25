@@ -158,6 +158,33 @@ countedRun(FakeCall *call) {
   }
 }
 
+/* its counts are its first parameter, and what it writes besides comes after them */
+static void
+countedFirstDescribe(FakeCall *call) {
+  pushedDescribe(call);
+  call->accesses[0].write = true;
+}
+
+static void
+countedFirstRun(FakeCall *call) {
+  const Scale *push;
+  uint32_t    *counts;
+  float       *output;
+  uint32_t     i;
+
+  push   = call->params[2];
+  counts = (uint32_t *)(uintptr_t)call->accesses[0].address;
+  output = (float *)(uintptr_t)call->accesses[1].address;
+
+  for (i = 0u; i < pushedCount(call); i++) {
+    counts[i] = 1u;
+    output[i] = push->factor;
+  }
+
+  if (gGridCount < GRID_LIMIT)
+    memcpy(gGrids[gGridCount++], call->grid, sizeof(gGrids[0]));
+}
+
 static bool
 countedReady(FakeCall *call) {
   (void)call;
@@ -846,6 +873,69 @@ checkNeighbours(const char *artifact) {
   return closeIndirect(&test);
 }
 
+/* a buffer that is bound after the one with the counts doesn't hide that they are written */
+static bool
+checkOrder(const char *artifact) {
+  const Scale                  push       = {0u, VALUE_COUNT, 2.0f};
+  GPUBindGroupCreateInfo       groupInfo  = {0};
+  GPUComputePipelineCreateInfo info       = {0};
+  GPUBindGroupEntry            entries[2] = {0};
+  IndirectTest                 test;
+  GPUComputePassEncoder       *pass;
+  GPUComputePipeline          *pipeline;
+  GPUCommandBuffer            *command;
+  GPUBindGroup                *group;
+  const FakeOp                *ops;
+  uint32_t                     count;
+  uint32_t                     i;
+
+  CHECK(openIndirect(&test, artifact, "pushed", 2u, GPU_BUFFER_USAGE_STORAGE));
+  info.chain.sType      = GPU_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+  info.chain.structSize = sizeof(info);
+  info.layout           = test.group.devices[0].layout->pipelineLayout;
+  info.library          = test.group.devices[0].library;
+  info.entryPoint       = "countedFirst";
+  CHECK(GPUCreateComputePipeline(test.device, &info, &pipeline) == GPU_OK);
+
+  for (i = 0u; i < 2u; i++) {
+    entries[i].binding       = i;
+    entries[i].bindingType   = GPU_BINDING_STORAGE_BUFFER;
+    entries[i].buffer.buffer = i == 0u ? test.args : test.stages[1];
+    entries[i].buffer.size   = entries[i].buffer.buffer->sizeBytes;
+  }
+
+  groupInfo.chain.sType      = GPU_STRUCTURE_TYPE_BIND_GROUP_CREATE_INFO;
+  groupInfo.chain.structSize = sizeof(groupInfo);
+  groupInfo.layout           = test.group.devices[0].layout->bindGroupLayouts[1];
+  groupInfo.pEntries         = entries;
+  groupInfo.entryCount       = 2u;
+  CHECK(GPUCreateBindGroup(test.device, &groupInfo, &group) == GPU_OK);
+  fakeCudaClearOps();
+  gGridCount = 0u;
+
+  CHECK(pass = beginPass(test.queues[0], &command));
+  GPUBindComputePipeline(pass, pipeline);
+  GPUBindComputeGroup(pass, 1u, group, 0u, NULL);
+  GPUSetComputePushConstants(pass, 0u, sizeof(push), &push);
+  GPUDispatch(pass, VALUE_COUNT / BLOCK_SIZE, 1u, 1u);
+  GPUDispatchIndirect(pass, test.args, 0u);
+  GPUEndComputePass(pass);
+  CHECK(submitStep(&test, 0u, command, 0u, 0u, NULL) == GPU_OK);
+  CHECK(groupTestWait(&test.group));
+  CHECK(gGridCount == 2u && gGrids[1][0] == 1u && gGrids[1][1] == 1u && gGrids[1][2] == 1u);
+  ops = fakeCudaOps(&count);
+
+  /* counts are the device's own */
+  for (i = 0u; i < count; i++) {
+    CHECK(!ops[i].remote);
+  }
+
+  GPUDestroyBindGroup(group);
+  GPUDestroyComputePipeline(pipeline);
+
+  return closeIndirect(&test);
+}
+
 /* what can't run says so, and nothing of the next submit is lost with it */
 static bool
 checkRefused(const char *artifact) {
@@ -1465,6 +1555,9 @@ main(int argc, char **argv) {
   static const FakeKernel counted = {
     .name = "counted", .describe = pushedDescribe, .run = countedRun, .ready = countedReady
   };
+  static const FakeKernel countedFirst = {
+    .name = "countedFirst", .describe = countedFirstDescribe, .run = countedFirstRun
+  };
   static const uint32_t none[3] = {0u, 0u, 0u};
   uint32_t              source;
   uint32_t              call;
@@ -1478,6 +1571,7 @@ main(int argc, char **argv) {
   fakeCudaAddKernel(&kernels[0]);
   fakeCudaAddKernel(&kernels[1]);
   fakeCudaAddKernel(&counted);
+  fakeCudaAddKernel(&countedFirst);
 
   for (i = 0u; i < sizeof(reduceKernels) / sizeof(reduceKernels[0]); i++) {
     fakeCudaAddKernel(&reduceKernels[i]);
@@ -1511,8 +1605,8 @@ main(int argc, char **argv) {
 
   puts("indirect grids ok");
 
-  if (!checkManyGrids(argv[1]) || !checkNeighbours(argv[1]) || !checkRefused(argv[1]) || !checkHeld(argv[1], true)
-      || !checkHeld(argv[1], false) || !checkFailed(argv[1]) || !checkFailedWrite(argv[1])
+  if (!checkManyGrids(argv[1]) || !checkNeighbours(argv[1]) || !checkOrder(argv[1]) || !checkRefused(argv[1])
+      || !checkHeld(argv[1], true) || !checkHeld(argv[1], false) || !checkFailed(argv[1]) || !checkFailedWrite(argv[1])
       || !checkCompletion(argv[1])) {
     return 1;
   }

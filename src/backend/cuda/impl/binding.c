@@ -396,6 +396,19 @@ cuda__resolveTextureMetadata(GPUComputePassEncoder       *pass,
   return command->recordResult == GPU_OK;
 }
 
+/* few buffers are another device's or hold grids: the masks are looked at only once one of them was bound */
+static void
+cuda__markParam(GPUCommandCuda *command, uint32_t index, bool peer, bool args) {
+  uint64_t bit;
+
+  bit                                 = UINT64_C(1) << (index % 64u);
+  command->marked                     = true;
+  command->peerParamMask[index / 64u] = peer ? command->peerParamMask[index / 64u] | bit
+                                             : command->peerParamMask[index / 64u] & ~bit;
+  command->argsParamMask[index / 64u] = args ? command->argsParamMask[index / 64u] | bit
+                                             : command->argsParamMask[index / 64u] & ~bit;
+}
+
 void
 cuda_setComputeBuffer(GPUComputePassEncoder *encoder,
                       GPUBuffer             *buffer,
@@ -409,6 +422,8 @@ cuda_setComputeBuffer(GPUComputePassEncoder *encoder,
   uint64_t                     room;
   GPUBufferUsageFlags          usage;
   uint32_t                     i;
+  bool                         peer;
+  bool                         args;
 
   command = encoder ? encoder->_priv : NULL;
   native  = buffer ? buffer->_priv : NULL;
@@ -442,18 +457,17 @@ cuda_setComputeBuffer(GPUComputePassEncoder *encoder,
          sizeof(address));
   command->boundParamMask[index / 64u] |= UINT64_C(1) << (index % 64u);
 
-  command->peerParamMask[index / 64u] &= ~(UINT64_C(1) << (index % 64u));
-  command->argsParamMask[index / 64u] &= ~(UINT64_C(1) << (index % 64u));
+  peer = false;
+  args = false;
 
   if (param->bindingType == GPU_BINDING_STORAGE_BUFFER) {
     cuda_forgetContents(native);
-
-    if (native->group)
-      command->peerParamMask[index / 64u] |= UINT64_C(1) << (index % 64u);
-
-    if (bufferHasUsage(buffer, GPU_BUFFER_USAGE_INDIRECT))
-      command->argsParamMask[index / 64u] |= UINT64_C(1) << (index % 64u);
+    peer = native->group != NULL;
+    args = bufferHasUsage(buffer, GPU_BUFFER_USAGE_INDIRECT);
   }
+
+  if (peer || args || command->marked)
+    cuda__markParam(command, index, peer, args);
 
   if (!(maps = command->pipeline->tensorMaps))
     return;
