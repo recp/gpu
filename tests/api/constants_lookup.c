@@ -23,7 +23,9 @@
 #include <math.h>
 
 static const uint32_t kinds[] = {
-  USL_RUNTIME_TYPE_BOOL, USL_RUNTIME_TYPE_I32, USL_RUNTIME_TYPE_U32, USL_RUNTIME_TYPE_F32
+  USL_RUNTIME_TYPE_BOOL, USL_RUNTIME_TYPE_I32, USL_RUNTIME_TYPE_U32, USL_RUNTIME_TYPE_F32,
+  USL_RUNTIME_TYPE_I64, USL_RUNTIME_TYPE_U64, USL_RUNTIME_TYPE_F64, USL_RUNTIME_TYPE_F16,
+  USL_RUNTIME_TYPE_I8, USL_RUNTIME_TYPE_U8, USL_RUNTIME_TYPE_I16, USL_RUNTIME_TYPE_U16
 };
 
 static uint32_t allocationCalls;
@@ -35,13 +37,21 @@ constantValue(const USLRuntimeSpecConstant *metadata) {
   GPUConstant value = {0};
 
   value.id   = metadata->function_constant_id;
-  value.type = (GPUConstantType)(GPU_CONSTANT_BOOL + metadata->default_uint % 4u);
+  value.type = (GPUConstantType)(GPU_CONSTANT_BOOL + metadata->default_uint % GPU_ARRAY_LEN(kinds));
 
   switch (value.type) {
     case GPU_CONSTANT_BOOL: value.value.boolean = true; break;
     case GPU_CONSTANT_I32: value.value.i32 = -7; break;
     case GPU_CONSTANT_U32: value.value.u32 = UINT32_MAX; break;
     case GPU_CONSTANT_F32: value.value.f32 = -0.0f; break;
+    case GPU_CONSTANT_I64: value.value.i64 = INT64_MIN; break;
+    case GPU_CONSTANT_U64: value.value.u64 = UINT64_MAX; break;
+    case GPU_CONSTANT_F64: value.value.f64 = -0.0; break;
+    case GPU_CONSTANT_F16: value.value.f16 = 0x8000u; break;
+    case GPU_CONSTANT_I8:  value.value.i8 = INT8_MIN; break;
+    case GPU_CONSTANT_U8:  value.value.u8 = UINT8_MAX; break;
+    case GPU_CONSTANT_I16: value.value.i16 = INT16_MIN; break;
+    case GPU_CONSTANT_U16: value.value.u16 = UINT16_MAX; break;
     default: break;
   }
 
@@ -86,7 +96,7 @@ checkLookup(uint32_t count, uint32_t pattern) {
                                       : pattern == 2u ? UINT32_MAX - i * 3u
                                                       : (count - i - 1u) / 2u;
 
-    metadata[i].type.kind    = kinds[i % 4u];
+    metadata[i].type.kind    = kinds[i % GPU_ARRAY_LEN(kinds)];
     metadata[i].default_uint = i;
     metadata[i].has_default  = 1u;
     snprintf(metadata[i].name, sizeof(metadata[i].name), "constant_%u", i);
@@ -244,7 +254,7 @@ checkNormalization(uint32_t count, uint32_t pattern, uint32_t order) {
 
   for (i = 0u; i < count; i++) {
     metadata[i].function_constant_id = pattern ? UINT32_MAX - i * 3u : i;
-    metadata[i].type.kind            = kinds[i % 4u];
+    metadata[i].type.kind            = kinds[i % GPU_ARRAY_LEN(kinds)];
     metadata[i].default_uint         = i;
   }
 
@@ -264,6 +274,14 @@ checkNormalization(uint32_t count, uint32_t pattern, uint32_t order) {
       case GPU_CONSTANT_I32:  values[i].value.i32 = value.value.i32; break;
       case GPU_CONSTANT_U32:  values[i].value.u32 = value.value.u32; break;
       case GPU_CONSTANT_F32:  values[i].value.f32 = value.value.f32; break;
+      case GPU_CONSTANT_I64:  values[i].value.i64 = value.value.i64; break;
+      case GPU_CONSTANT_U64:  values[i].value.u64 = value.value.u64; break;
+      case GPU_CONSTANT_F64:  values[i].value.f64 = value.value.f64; break;
+      case GPU_CONSTANT_F16:  values[i].value.f16 = value.value.f16; break;
+      case GPU_CONSTANT_I8:   values[i].value.i8 = value.value.i8; break;
+      case GPU_CONSTANT_U8:   values[i].value.u8 = value.value.u8; break;
+      case GPU_CONSTANT_I16:  values[i].value.i16 = value.value.i16; break;
+      case GPU_CONSTANT_U16:  values[i].value.u16 = value.value.u16; break;
       default: goto cleanup;
     }
 
@@ -342,7 +360,6 @@ checkAllocationErrors(void) {
   GPUApi                api       = {0};
   uint32_t              i;
   GPUResult             result;
-  GPUResult             expected;
 
   api.backend            = GPU_BACKEND_METAL;
   library._api           = &api;
@@ -361,7 +378,6 @@ checkAllocationErrors(void) {
     metadata.type.kind = USL_RUNTIME_TYPE_BOOL;
     value.id           = 0u;
     value.type         = GPU_CONSTANT_BOOL;
-    expected           = GPU_ERROR_INVALID_ARGUMENT;
 
     switch (i) {
       case 0u: value.id = 1u; break;
@@ -374,16 +390,18 @@ checkAllocationErrors(void) {
         value.value.f32    = i == 3u ? NAN : INFINITY;
         break;
       case 5u:
-      case 7u:
         metadata.type.kind = USL_RUNTIME_TYPE_F64;
         value.type         = GPU_CONSTANT_F64;
-        value.value.f64    = i == 5u ? NAN : 1.0;
-        expected           = i == 5u ? GPU_ERROR_INVALID_ARGUMENT : GPU_ERROR_UNSUPPORTED;
+        value.value.f64    = NAN;
         break;
       case 6u:
-        metadata.type.kind = USL_RUNTIME_TYPE_I64;
-        value.type         = GPU_CONSTANT_I64;
-        expected           = GPU_ERROR_UNSUPPORTED;
+        metadata.type.kind = USL_RUNTIME_TYPE_F16;
+        value.type         = GPU_CONSTANT_F16;
+        value.value.f16    = 0xfc00u;
+        break;
+      case 7u:
+        metadata.type.kind = USL_RUNTIME_TYPE_I8;
+        value.type         = GPU_CONSTANT_U8;
         break;
     }
 
@@ -393,7 +411,8 @@ checkAllocationErrors(void) {
     result = prepareConstants(&library, &constants.chain, true, &prepared);
     failAllocation = false;
 
-    if (result != expected || prepared.values || prepared.chain || allocationCalls || releaseCalls) {
+    if (result != GPU_ERROR_INVALID_ARGUMENT || prepared.values || prepared.chain || allocationCalls
+        || releaseCalls) {
       return 0;
     }
   }

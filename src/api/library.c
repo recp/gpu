@@ -482,6 +482,38 @@ compileShaderLibraryEntries(const GPUShaderLibrary     *library,
           values[i].type      = USL_RUNTIME_TYPE_F32;
           values[i].value.f32 = value->value.f32;
           break;
+        case GPU_CONSTANT_I64:
+          values[i].type      = USL_RUNTIME_TYPE_I64;
+          values[i].value.i64 = value->value.i64;
+          break;
+        case GPU_CONSTANT_U64:
+          values[i].type      = USL_RUNTIME_TYPE_U64;
+          values[i].value.u64 = value->value.u64;
+          break;
+        case GPU_CONSTANT_F64:
+          values[i].type      = USL_RUNTIME_TYPE_F64;
+          values[i].value.f64 = value->value.f64;
+          break;
+        case GPU_CONSTANT_F16:
+          values[i].type      = USL_RUNTIME_TYPE_F16;
+          values[i].value.f16 = value->value.f16;
+          break;
+        case GPU_CONSTANT_I8:
+          values[i].type     = USL_RUNTIME_TYPE_I8;
+          values[i].value.i8 = value->value.i8;
+          break;
+        case GPU_CONSTANT_U8:
+          values[i].type     = USL_RUNTIME_TYPE_U8;
+          values[i].value.u8 = value->value.u8;
+          break;
+        case GPU_CONSTANT_I16:
+          values[i].type      = USL_RUNTIME_TYPE_I16;
+          values[i].value.i16 = value->value.i16;
+          break;
+        case GPU_CONSTANT_U16:
+          values[i].type      = USL_RUNTIME_TYPE_U16;
+          values[i].value.u16 = value->value.u16;
+          break;
         default:
           free(values);
           return GPU_ERROR_UNSUPPORTED;

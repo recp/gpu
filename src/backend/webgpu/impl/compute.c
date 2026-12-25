@@ -100,8 +100,8 @@ static GPUResult
 webgpu_createComputePipeline(GPUDevice                          *device,
                              const GPUComputePipelineCreateInfo *info,
                              GPUComputePipeline                 *pipeline) {
-  WGPUConstantEntry              constantEntries[USL_RUNTIME_MAX_SPEC_CONSTANTS];
-  char                          constantIDs[USL_RUNTIME_MAX_SPEC_CONSTANTS][11];
+  WGPUConstantEntry              constantEntries[WEBGPU_CONSTANT_ENTRIES];
+  char                          constantIDs[WEBGPU_CONSTANT_ENTRIES][11];
   WGPUComputePipelineDescriptor descriptor = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
 #if GPU_WEBGPU_PROVIDER_WGPU_NATIVE
   GPUWebGPUPipelineError         error;

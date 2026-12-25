@@ -361,8 +361,8 @@ vk_createRenderPipeline(GPUDevice                         *device,
                         const GPURenderPipelineCreateInfo *info,
                         uint32_t                           requiredBindGroupMask,
                         GPURenderPipeline                 *pipeline) {
-  VkSpecializationMapEntry            constantEntries[USL_RUNTIME_MAX_SPEC_CONSTANTS];
-  uint32_t                           constantData[USL_RUNTIME_MAX_SPEC_CONSTANTS];
+  VkSpecializationMapEntry            constantEntries[VK_CONSTANT_ENTRIES];
+  uint64_t                           constantData[USL_RUNTIME_MAX_SPEC_CONSTANTS];
   VkSpecializationInfo               constants = {0};
   GPUDeviceVk                       *deviceVk;
   GPUShaderLibraryVk                *library;
@@ -623,7 +623,7 @@ vk_createRenderPipeline(GPUDevice                         *device,
   stages[stageCount].pName  = info->fragmentEntry;
   stageCount++;
 
-  vk_pipelineConstants(info->chain.pNext, &constants, constantEntries, constantData);
+  vk_pipelineConstants(library, info->chain.pNext, &constants, constantEntries, constantData);
 
   for (stageIndex = 0u; stageIndex < stageCount; stageIndex++) {
     stages[stageIndex].pSpecializationInfo = constants.mapEntryCount ? &constants : NULL;

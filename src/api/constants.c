@@ -29,6 +29,11 @@ constantType(uint32_t kind) {
     case USL_RUNTIME_TYPE_I64:  return GPU_CONSTANT_I64;
     case USL_RUNTIME_TYPE_U64:  return GPU_CONSTANT_U64;
     case USL_RUNTIME_TYPE_F64:  return GPU_CONSTANT_F64;
+    case USL_RUNTIME_TYPE_F16:  return GPU_CONSTANT_F16;
+    case USL_RUNTIME_TYPE_I8:   return GPU_CONSTANT_I8;
+    case USL_RUNTIME_TYPE_U8:   return GPU_CONSTANT_U8;
+    case USL_RUNTIME_TYPE_I16:  return GPU_CONSTANT_I16;
+    case USL_RUNTIME_TYPE_U16:  return GPU_CONSTANT_U16;
     default: return (GPUConstantType)0;
   }
 }
@@ -191,7 +196,8 @@ prepareConstants(const GPUShaderLibrary *library,
     value = &constants->pConstants[i];
 
     if ((uint32_t)value->type < GPU_CONSTANT_BOOL
-        || (uint32_t)value->type > GPU_CONSTANT_F64
+        || (uint32_t)value->type > GPU_CONSTANT_U16
+        || (value->type == GPU_CONSTANT_F16 && (value->value.f16 & 0x7c00u) == 0x7c00u)
         || (value->type == GPU_CONSTANT_F32 && !isfinite(value->value.f32))
         || (value->type == GPU_CONSTANT_F64 && !isfinite(value->value.f64))) {
       return GPU_ERROR_INVALID_ARGUMENT;
@@ -210,10 +216,6 @@ prepareConstants(const GPUShaderLibrary *library,
     if (j == library->_constantCount || constantType(library->_constants[j].type.kind) != value->type) {
       return GPU_ERROR_INVALID_ARGUMENT;
     }
-
-    if (value->type > GPU_CONSTANT_F32) {
-      return GPU_ERROR_UNSUPPORTED;
-    }
   }
 
   if (!(out->values = calloc(constants->constantCount, sizeof(*out->values)))) {
@@ -230,6 +232,14 @@ prepareConstants(const GPUShaderLibrary *library,
       case GPU_CONSTANT_I32:  out->values[i].value.i32 = value->value.i32; break;
       case GPU_CONSTANT_U32:  out->values[i].value.u32 = value->value.u32; break;
       case GPU_CONSTANT_F32:  out->values[i].value.f32 = value->value.f32; break;
+      case GPU_CONSTANT_I64:  out->values[i].value.i64 = value->value.i64; break;
+      case GPU_CONSTANT_U64:  out->values[i].value.u64 = value->value.u64; break;
+      case GPU_CONSTANT_F64:  out->values[i].value.f64 = value->value.f64; break;
+      case GPU_CONSTANT_F16:  out->values[i].value.f16 = value->value.f16; break;
+      case GPU_CONSTANT_I8:   out->values[i].value.i8 = value->value.i8; break;
+      case GPU_CONSTANT_U8:   out->values[i].value.u8 = value->value.u8; break;
+      case GPU_CONSTANT_I16:  out->values[i].value.i16 = value->value.i16; break;
+      case GPU_CONSTANT_U16:  out->values[i].value.u16 = value->value.u16; break;
       default: break;
     }
   }

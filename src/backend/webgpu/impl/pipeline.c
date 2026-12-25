@@ -210,8 +210,8 @@ webgpu_createPipeline(GPUDevice                         *device,
                       const GPURenderPipelineCreateInfo *info,
                       uint32_t                           requiredBindGroupMask,
                       GPURenderPipeline                 *pipeline) {
-  WGPUConstantEntry            constantEntries[USL_RUNTIME_MAX_SPEC_CONSTANTS];
-  char                        constantIDs[USL_RUNTIME_MAX_SPEC_CONSTANTS][11];
+  WGPUConstantEntry            constantEntries[WEBGPU_CONSTANT_ENTRIES];
+  char                        constantIDs[WEBGPU_CONSTANT_ENTRIES][11];
   WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
   WGPUFragmentState            fragment   = WGPU_FRAGMENT_STATE_INIT;
   WGPUColorTargetState         targets[GPU_RENDER_ENCODER_MAX_COLOR_ATTACHMENTS];

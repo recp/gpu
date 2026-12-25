@@ -39,7 +39,12 @@ typedef enum GPUConstantType {
   GPU_CONSTANT_F32,
   GPU_CONSTANT_I64,
   GPU_CONSTANT_U64,
-  GPU_CONSTANT_F64
+  GPU_CONSTANT_F64,
+  GPU_CONSTANT_F16,
+  GPU_CONSTANT_I8,
+  GPU_CONSTANT_U8,
+  GPU_CONSTANT_I16,
+  GPU_CONSTANT_U16
 } GPUConstantType;
 
 typedef union GPUConstantValue {
@@ -49,6 +54,11 @@ typedef union GPUConstantValue {
   int32_t  i32;
   uint32_t u32;
   float    f32;
+  int16_t  i16;
+  uint16_t u16;
+  uint16_t f16; /* a binary16's bits */
+  int8_t   i8;
+  uint8_t  u8;
   bool     boolean;
 } GPUConstantValue;
 

@@ -53,6 +53,26 @@ static uint32_t unexpectedCalls;
 static uint32_t faultCases;
 static bool     failAllocation;
 
+/* a value of the constant's type, another for each i, and its bytes */
+static size_t
+constantValue(GPUConstant *constant, uint32_t i) {
+  switch (constant->type) {
+    case GPU_CONSTANT_BOOL: constant->value.boolean = i % 3u != 0u; return sizeof(bool);
+    case GPU_CONSTANT_I32:  constant->value.i32 = INT32_MIN + (int32_t)i; return sizeof(int32_t);
+    case GPU_CONSTANT_U32:  constant->value.u32 = UINT32_MAX - i; return sizeof(uint32_t);
+    case GPU_CONSTANT_F32:  constant->value.f32 = i ? (float)i : -0.0f; return sizeof(float);
+    case GPU_CONSTANT_I64:  constant->value.i64 = INT64_MIN + (int64_t)i; return sizeof(int64_t);
+    case GPU_CONSTANT_U64:  constant->value.u64 = UINT64_MAX - i; return sizeof(uint64_t);
+    case GPU_CONSTANT_F64:  constant->value.f64 = i ? (double)i : -0.0; return sizeof(double);
+    case GPU_CONSTANT_F16:  constant->value.f16 = (uint16_t)(0x8000u + i); return sizeof(uint16_t);
+    case GPU_CONSTANT_I8:   constant->value.i8 = (int8_t)(INT8_MIN + (int32_t)i); return sizeof(int8_t);
+    case GPU_CONSTANT_U8:   constant->value.u8 = (uint8_t)(UINT8_MAX - i); return sizeof(uint8_t);
+    case GPU_CONSTANT_I16:  constant->value.i16 = (int16_t)(INT16_MIN + (int32_t)i); return sizeof(int16_t);
+    case GPU_CONSTANT_U16:  constant->value.u16 = (uint16_t)(UINT16_MAX - i); return sizeof(uint16_t);
+    default: return 0u;
+  }
+}
+
 static void
 appendBytes(uint8_t *bytes, size_t *size, const void *value, size_t count) {
   memcpy(bytes + *size, value, count);
@@ -191,14 +211,10 @@ checkRenderKey(GPUPipelineCache *cache,
 
   for (i = 0u; i < count; i++) {
     values[i].id   = UINT32_MAX - i * 3u;
-    values[i].type = (GPUConstantType)(GPU_CONSTANT_BOOL + i % 4u);
+    values[i].type = (GPUConstantType)(GPU_CONSTANT_BOOL + i % GPU_CONSTANT_U16);
 
-    switch (values[i].type) {
-      case GPU_CONSTANT_BOOL: values[i].value.boolean = i % 3u != 0u; break;
-      case GPU_CONSTANT_I32:  values[i].value.i32 = INT32_MIN + (int32_t)i; break;
-      case GPU_CONSTANT_U32:  values[i].value.u32 = UINT32_MAX - i; break;
-      case GPU_CONSTANT_F32:  values[i].value.f32 = i ? (float)i : -0.0f; break;
-      default: return 0;
+    if (!constantValue(&values[i], i)) {
+      return 0;
     }
   }
 
@@ -300,14 +316,7 @@ checkRenderKey(GPUPipelineCache *cache,
   for (i = 0u; i < activeCount; i++) {
     KEY_FIELD(values[i].id);
     KEY_FIELD(values[i].type);
-
-    switch (values[i].type) {
-      case GPU_CONSTANT_BOOL: KEY_FIELD(values[i].value.boolean); break;
-      case GPU_CONSTANT_I32:  KEY_FIELD(values[i].value.i32); break;
-      case GPU_CONSTANT_U32:  KEY_FIELD(values[i].value.u32); break;
-      case GPU_CONSTANT_F32:  KEY_FIELD(values[i].value.f32); break;
-      default: return 0;
-    }
+    appendBytes(expected, &size, &values[i].value, constantValue(&values[i], i));
   }
 
   if (activeMesh) {
@@ -505,7 +514,7 @@ checkInvalidStateKeys(GPUPipelineCache *cache) {
   graph.chain.pNext    = &chain;
 
   for (i = 0u; i < 3u; i++) {
-    value.type = i == 0u ? (GPUConstantType)0u : i == 1u ? (GPUConstantType)5u
+    value.type = i == 0u ? (GPUConstantType)0u : i == 1u ? (GPUConstantType)(GPU_CONSTANT_U16 + 1u)
                                                       : (GPUConstantType)UINT32_MAX;
 
     if (!checkStateKey(cache, STATE_KEY_RENDER, &render, NULL, 0u)) {
@@ -547,15 +556,11 @@ checkKey(GPUPipelineCache *cache,
 
   for (i = 0u; i < count; i++) {
     values[i].id   = UINT32_MAX - i * 3u;
-    values[i].type = type == 5u ? (GPUConstantType)(GPU_CONSTANT_BOOL + i % 4u)
+    values[i].type = type > GPU_CONSTANT_U16 ? (GPUConstantType)(GPU_CONSTANT_BOOL + i % GPU_CONSTANT_U16)
                                : (GPUConstantType)type;
 
-    switch (values[i].type) {
-      case GPU_CONSTANT_BOOL: values[i].value.boolean = i % 2u != 0u; break;
-      case GPU_CONSTANT_I32:  values[i].value.i32 = INT32_MIN + (int32_t)i; break;
-      case GPU_CONSTANT_U32:  values[i].value.u32 = UINT32_MAX - i; break;
-      case GPU_CONSTANT_F32:  values[i].value.f32 = i ? (float)i : -0.0f; break;
-      default: return 0;
+    if (!constantValue(&values[i], i)) {
+      return 0;
     }
   }
 
@@ -588,14 +593,7 @@ checkKey(GPUPipelineCache *cache,
   for (i = 0u; i < activeCount; i++) {
     KEY_FIELD(values[i].id);
     KEY_FIELD(values[i].type);
-
-    switch (values[i].type) {
-      case GPU_CONSTANT_BOOL: KEY_FIELD(values[i].value.boolean); break;
-      case GPU_CONSTANT_I32:  KEY_FIELD(values[i].value.i32); break;
-      case GPU_CONSTANT_U32:  KEY_FIELD(values[i].value.u32); break;
-      case GPU_CONSTANT_F32:  KEY_FIELD(values[i].value.f32); break;
-      default: return 0;
-    }
+    appendBytes(expected, &size, &values[i].value, constantValue(&values[i], i));
   }
 
   hash = 14695981039346656037ull;
@@ -656,7 +654,7 @@ checkInvalid(GPUPipelineCache *cache) {
   info.entryPoint         = "entry";
 
   for (i = 0u; i < 3u; i++) {
-    value.type      = i == 0u ? (GPUConstantType)0u : i == 1u ? (GPUConstantType)5u
+    value.type      = i == 0u ? (GPUConstantType)0u : i == 1u ? (GPUConstantType)(GPU_CONSTANT_U16 + 1u)
                                                           : (GPUConstantType)UINT32_MAX;
     allocationCalls = releaseCalls = 0u;
 
@@ -776,7 +774,7 @@ main(void) {
   }
 
   for (count = 0u; count <= 128u; count++) {
-    for (type = GPU_CONSTANT_BOOL; type <= 5u; type++) {
+    for (type = GPU_CONSTANT_BOOL; type <= GPU_CONSTANT_U16 + 1u; type++) {
       for (name = 0u; name < sizeof(nameSizes) / sizeof(nameSizes[0]); name++) {
         for (depth = 0u; depth <= 3u; depth++) {
           if (!checkKey(cache, count, type, nameSizes[name], depth)) {

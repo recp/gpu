@@ -270,6 +270,14 @@ pipelineKeyWriteConstants(PipelineKeyWriter      *writer,
       case GPU_CONSTANT_I32:  GPU_PIPELINE_KEY_WRITE(writer, value->value.i32); break;
       case GPU_CONSTANT_U32:  GPU_PIPELINE_KEY_WRITE(writer, value->value.u32); break;
       case GPU_CONSTANT_F32:  GPU_PIPELINE_KEY_WRITE(writer, value->value.f32); break;
+      case GPU_CONSTANT_I64:  GPU_PIPELINE_KEY_WRITE(writer, value->value.i64); break;
+      case GPU_CONSTANT_U64:  GPU_PIPELINE_KEY_WRITE(writer, value->value.u64); break;
+      case GPU_CONSTANT_F64:  GPU_PIPELINE_KEY_WRITE(writer, value->value.f64); break;
+      case GPU_CONSTANT_F16:  GPU_PIPELINE_KEY_WRITE(writer, value->value.f16); break;
+      case GPU_CONSTANT_I8:   GPU_PIPELINE_KEY_WRITE(writer, value->value.i8); break;
+      case GPU_CONSTANT_U8:   GPU_PIPELINE_KEY_WRITE(writer, value->value.u8); break;
+      case GPU_CONSTANT_I16:  GPU_PIPELINE_KEY_WRITE(writer, value->value.i16); break;
+      case GPU_CONSTANT_U16:  GPU_PIPELINE_KEY_WRITE(writer, value->value.u16); break;
       default: writer->valid = false; break;
     }
   }
@@ -519,6 +527,14 @@ buildComputePipelineKey(const GPUComputePipelineCreateInfo *info,
       case GPU_CONSTANT_I32:  valueSize = sizeof(int32_t); break;
       case GPU_CONSTANT_U32:  valueSize = sizeof(uint32_t); break;
       case GPU_CONSTANT_F32:  valueSize = sizeof(float); break;
+      case GPU_CONSTANT_I64:
+      case GPU_CONSTANT_U64:
+      case GPU_CONSTANT_F64:  valueSize = sizeof(uint64_t); break;
+      case GPU_CONSTANT_I16:
+      case GPU_CONSTANT_U16:
+      case GPU_CONSTANT_F16:  valueSize = sizeof(uint16_t); break;
+      case GPU_CONSTANT_I8:
+      case GPU_CONSTANT_U8:   valueSize = sizeof(uint8_t); break;
       default: return false;
     }
 

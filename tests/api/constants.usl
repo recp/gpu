@@ -24,6 +24,26 @@ spec const SCALE: uint = 5
 spec const OFFSET: float = 0.25
 #function_constant(4)
 spec const UNUSED: float = 99.0
+#function_constant(5)
+spec const BYTE: char = -7
+#function_constant(6)
+spec const UBYTE: uchar = 200
+#function_constant(7)
+spec const SHORT: short = -30000
+#function_constant(8)
+spec const USHORT: ushort = 60000
+#function_constant(9)
+spec const HALF: half = 1.5
+#function_constant(10)
+spec const LONG: long = -5000000000
+#function_constant(11)
+spec const ULONG: ulong = 18000000000000000000
+#function_constant(12)
+spec const DOUBLE: double = 0.1
+#function_constant(13)
+spec const UNUSED_HALF: half = 2.0
+#function_constant(14)
+spec const UNUSED_DOUBLE: double = 2.0
 
 fn adjusted(x: float) -> float {
   if (ENABLED) {
@@ -40,6 +60,46 @@ kern(1, 1, 1) constants_cs(inout result: [float4] #buffer(0)) {
 kern(1, 1, 1) constants_plain_cs(inout result: [float4] #buffer(0)) {
   result[0] = float4(1.0, 2.0, 3.0, 4.0)
   result[1] = float4(5.0, 6.0, 7.0, 8.0)
+}
+
+/* the words of every type's value, and of a sum with two 64-bit ones in a function. a word is two whole floats */
+
+fn half_words(a: uint, b: uint) -> float4 {
+  return float4(float(a & 0xffffu), float(a >> 16u), float(b & 0xffffu), float(b >> 16u))
+}
+
+fn scaled(x: double) -> double {
+  return x * DOUBLE + double(LONG)
+}
+
+/* LONG + 5 after three rounds */
+fn looped(count: uint) -> long {
+  var sum = LONG
+
+  for (var i = 0u; i < count; i++) {
+    if ((i & 1u) == 0u) {
+      sum = sum + 5
+    } else {
+      sum = LONG
+    }
+  }
+
+  return sum
+}
+
+kern(1, 1, 1) constants_types_cs(inout result: [float4] #buffer(0), id: uint3 #global_id) {
+  let bits  = bitcast<uint2>(DOUBLE)
+  let sum   = bitcast<uint2>(scaled(3.0))
+  let count = looped(id.x + 3u)
+
+  result[0] = half_words(uint(int(BYTE)), uint(UBYTE))
+  result[1] = half_words(uint(int(SHORT)), uint(USHORT))
+  result[2] = half_words(bitcast<uint>(float(HALF)), uint(LONG))
+  result[3] = half_words(uint(LONG >> 32), uint(ULONG))
+  result[4] = half_words(uint(ULONG >> 32), bits.x)
+  result[5] = half_words(bits.y, sum.x)
+  result[6] = half_words(sum.y, uint(count))
+  result[7] = half_words(uint(count >> 32), 0u)
 }
 
 vert constants_vs(index: uint #vertex_id) -> float4 {

@@ -201,27 +201,162 @@ ready:
   return library;
 }
 
+/* the type a function holds a constant in, MTLDataTypeNone without it */
+static MTLDataType
+mt_constantType(NSDictionary<NSString *, MTLFunctionConstant *> *used, uint32_t id) {
+  MTLFunctionConstant *constant;
+
+  for (constant in used.objectEnumerator) {
+    if (constant.index == id)
+      return constant.type;
+  }
+
+  return MTLDataTypeNone;
+}
+
+/* a value under the constant's id, in the type the function has it in: 8 and 16-bit ones may be 32-bit there, and
+ * a 64-bit one its two words */
+static void
+mt_setConstant(MTLFunctionConstantValues                       *values,
+               NSDictionary<NSString *, MTLFunctionConstant *> *used,
+               const GPUConstant                               *constant) {
+  MTLDataType type;
+  uint32_t    words[2];
+  int32_t     number;
+  float       real;
+
+  switch (constant->type) {
+    case GPU_CONSTANT_BOOL:
+      [values setConstantValue:&constant->value.boolean type:MTLDataTypeBool atIndex:constant->id];
+      return;
+    case GPU_CONSTANT_I32:
+      [values setConstantValue:&constant->value.i32 type:MTLDataTypeInt atIndex:constant->id];
+      return;
+    case GPU_CONSTANT_U32:
+      [values setConstantValue:&constant->value.u32 type:MTLDataTypeUInt atIndex:constant->id];
+      return;
+    case GPU_CONSTANT_F32:
+      [values setConstantValue:&constant->value.f32 type:MTLDataTypeFloat atIndex:constant->id];
+      return;
+    case GPU_CONSTANT_I64:
+    case GPU_CONSTANT_U64:
+    case GPU_CONSTANT_F64:
+      type = mt_constantType(used, constant->id);
+
+      if (type == MTLDataTypeLong || type == MTLDataTypeULong) {
+        [values setConstantValue:&constant->value type:type atIndex:constant->id];
+      } else {
+        memcpy(words, &constant->value, sizeof(words));
+        [values setConstantValue:&words[0] type:MTLDataTypeUInt atIndex:constant->id];
+        [values setConstantValue:&words[1] type:MTLDataTypeUInt atIndex:constant->id | USL_SPEC_CONSTANT_HIGH_WORD];
+      }
+
+      return;
+    default: break;
+  }
+
+  type   = mt_constantType(used, constant->id);
+  number = constantInteger(constant);
+
+  switch (type) {
+    case MTLDataTypeHalf:
+    case MTLDataTypeChar:
+    case MTLDataTypeUChar:
+    case MTLDataTypeShort:
+    case MTLDataTypeUShort:
+      [values setConstantValue:&constant->value type:type atIndex:constant->id];
+      break;
+    case MTLDataTypeInt:
+    case MTLDataTypeUInt:
+      [values setConstantValue:&number type:type atIndex:constant->id];
+      break;
+    case MTLDataTypeFloat:
+      real = constantHalf(constant);
+      [values setConstantValue:&real type:type atIndex:constant->id];
+      break;
+    default: break; /* the function has no use for it */
+  }
+}
+
+/* a constant's default as a host's value */
+static void
+mt_constantDefault(const USLRuntimeSpecConstant *source, GPUConstant *out) {
+  _Float16 half;
+
+  memset(out, 0, sizeof(*out));
+  out->id = source->function_constant_id;
+
+  switch (source->type.kind) {
+    case USL_RUNTIME_TYPE_BOOL:
+      out->type          = GPU_CONSTANT_BOOL;
+      out->value.boolean = source->default_int != 0;
+      break;
+    case USL_RUNTIME_TYPE_I8:
+      out->type     = GPU_CONSTANT_I8;
+      out->value.i8 = (int8_t)source->default_int;
+      break;
+    case USL_RUNTIME_TYPE_I16:
+      out->type      = GPU_CONSTANT_I16;
+      out->value.i16 = (int16_t)source->default_int;
+      break;
+    case USL_RUNTIME_TYPE_I32:
+      out->type      = GPU_CONSTANT_I32;
+      out->value.i32 = (int32_t)source->default_int;
+      break;
+    case USL_RUNTIME_TYPE_I64:
+      out->type      = GPU_CONSTANT_I64;
+      out->value.i64 = source->default_int;
+      break;
+    case USL_RUNTIME_TYPE_U8:
+      out->type     = GPU_CONSTANT_U8;
+      out->value.u8 = (uint8_t)source->default_uint;
+      break;
+    case USL_RUNTIME_TYPE_U16:
+      out->type      = GPU_CONSTANT_U16;
+      out->value.u16 = (uint16_t)source->default_uint;
+      break;
+    case USL_RUNTIME_TYPE_U32:
+      out->type      = GPU_CONSTANT_U32;
+      out->value.u32 = (uint32_t)source->default_uint;
+      break;
+    case USL_RUNTIME_TYPE_U64:
+      out->type      = GPU_CONSTANT_U64;
+      out->value.u64 = source->default_uint;
+      break;
+    case USL_RUNTIME_TYPE_F16:
+      half      = (_Float16)source->default_float;
+      out->type = GPU_CONSTANT_F16;
+      memcpy(&out->value.f16, &half, sizeof(half));
+      break;
+    case USL_RUNTIME_TYPE_F32:
+      out->type      = GPU_CONSTANT_F32;
+      out->value.f32 = (float)source->default_float;
+      break;
+    case USL_RUNTIME_TYPE_F64:
+      out->type      = GPU_CONSTANT_F64;
+      out->value.f64 = source->default_float;
+      break;
+    default: break;
+  }
+}
+
 static GPUShaderFunction*
 mt_newVariant(GPUShaderLibrary           *lib,
               const char                 *name,
               const GPUPipelineConstants *constants) {
   GPUShaderFunction           *func;
   MTShaderFunction            *native;
-  const USLRuntimeSpecConstant *source;
-  const GPUConstant           *value;
+  NSDictionary<NSString *, MTLFunctionConstant *> *used;
   MTLFunctionConstantValues   *values;
+  GPUConstant                  value;
   id<MTLFunction>              mtFunc;
   NSString                    *mtName;
   NSError                     *error;
-  uint64_t                     unsignedValue;
-  int64_t                      signedValue;
   uint32_t                     i;
-  float                        floatValue;
-  _Float16                     halfValue;
-  bool                         boolValue;
 
   mtName = [NSString stringWithUTF8String:name];
   values = nil;
+  used   = nil;
   error  = nil;
   mtFunc = [(id<MTLLibrary>)lib->_priv newFunctionWithName:mtName];
 
@@ -231,80 +366,25 @@ mt_newVariant(GPUShaderLibrary           *lib,
 
   /* specialize only functions that reference function constants. */
 
-  if (lib->_constantCount > 0u && mtFunc.functionConstantsDictionary.count > 0u) {
+  if (lib->_constantCount > 0u && (used = mtFunc.functionConstantsDictionary).count > 0u) {
     values = [MTLFunctionConstantValues new];
 
     for (i = 0u; i < lib->_constantCount; i++) {
-      source = &lib->_constants[i];
-
-      if (!source->has_default) {
+      if (!lib->_constants[i].has_default) {
         continue;
       }
 
-      signedValue   = source->default_int;
-      unsignedValue = source->default_uint;
-      floatValue    = (float)source->default_float;
-      halfValue     = (_Float16)source->default_float;
-      boolValue     = signedValue != 0;
+      mt_constantDefault(&lib->_constants[i], &value);
 
-      switch (source->type.kind) {
-        case USL_RUNTIME_TYPE_BOOL:
-          [values setConstantValue:&boolValue type:MTLDataTypeBool atIndex:source->function_constant_id];
-          break;
-        case USL_RUNTIME_TYPE_I8:
-          [values setConstantValue:&signedValue type:MTLDataTypeChar atIndex:source->function_constant_id];
-          break;
-        case USL_RUNTIME_TYPE_I16:
-          [values setConstantValue:&signedValue type:MTLDataTypeShort atIndex:source->function_constant_id];
-          break;
-        case USL_RUNTIME_TYPE_I32:
-          [values setConstantValue:&signedValue type:MTLDataTypeInt atIndex:source->function_constant_id];
-          break;
-        case USL_RUNTIME_TYPE_I64:
-          [values setConstantValue:&signedValue type:MTLDataTypeLong atIndex:source->function_constant_id];
-          break;
-        case USL_RUNTIME_TYPE_U8:
-          [values setConstantValue:&unsignedValue type:MTLDataTypeUChar atIndex:source->function_constant_id];
-          break;
-        case USL_RUNTIME_TYPE_U16:
-          [values setConstantValue:&unsignedValue type:MTLDataTypeUShort atIndex:source->function_constant_id];
-          break;
-        case USL_RUNTIME_TYPE_U32:
-          [values setConstantValue:&unsignedValue type:MTLDataTypeUInt atIndex:source->function_constant_id];
-          break;
-        case USL_RUNTIME_TYPE_U64:
-          [values setConstantValue:&unsignedValue type:MTLDataTypeULong atIndex:source->function_constant_id];
-          break;
-        case USL_RUNTIME_TYPE_F16:
-          [values setConstantValue:&halfValue type:MTLDataTypeHalf atIndex:source->function_constant_id];
-          break;
-        case USL_RUNTIME_TYPE_F32:
-          [values setConstantValue:&floatValue type:MTLDataTypeFloat atIndex:source->function_constant_id];
-          break;
-        default: break;
+      if (value.type) {
+        mt_setConstant(values, used, &value);
       }
     }
   }
 
   if (constants && values) {
     for (i = 0u; i < constants->constantCount; i++) {
-      value = &constants->pConstants[i];
-
-      switch (value->type) {
-        case GPU_CONSTANT_BOOL:
-          [values setConstantValue:&value->value.boolean type:MTLDataTypeBool atIndex:value->id];
-          break;
-        case GPU_CONSTANT_I32:
-          [values setConstantValue:&value->value.i32 type:MTLDataTypeInt atIndex:value->id];
-          break;
-        case GPU_CONSTANT_U32:
-          [values setConstantValue:&value->value.u32 type:MTLDataTypeUInt atIndex:value->id];
-          break;
-        case GPU_CONSTANT_F32:
-          [values setConstantValue:&value->value.f32 type:MTLDataTypeFloat atIndex:value->id];
-          break;
-        default: break;
-      }
+      mt_setConstant(values, used, &constants->pConstants[i]);
     }
   }
 

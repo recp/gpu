@@ -33,8 +33,8 @@ GPUResult
 vk_createComputePipeline(GPUDevice                          *device,
                          const GPUComputePipelineCreateInfo *info,
                          GPUComputePipeline                 *pipeline) {
-  VkSpecializationMapEntry        constantEntries[USL_RUNTIME_MAX_SPEC_CONSTANTS];
-  uint32_t                       constantData[USL_RUNTIME_MAX_SPEC_CONSTANTS];
+  VkSpecializationMapEntry        constantEntries[VK_CONSTANT_ENTRIES];
+  uint64_t                       constantData[USL_RUNTIME_MAX_SPEC_CONSTANTS];
   VkSpecializationInfo           constants = {0};
   VkPipelineShaderStageCreateInfo stage        = {0};
   VkComputePipelineCreateInfo     pipelineInfo = {0};
@@ -84,7 +84,7 @@ vk_createComputePipeline(GPUDevice                          *device,
     return GPU_ERROR_BACKEND_FAILURE;
   }
 
-  vk_pipelineConstants(info->chain.pNext, &constants, constantEntries, constantData);
+  vk_pipelineConstants(library, info->chain.pNext, &constants, constantEntries, constantData);
   stage.pSpecializationInfo = constants.mapEntryCount ? &constants : NULL;
 
   stage.sType         = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;

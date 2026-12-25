@@ -883,9 +883,16 @@ struct GPUSwapchainVk {
   uint32_t          timingNextId;
 };
 
+typedef struct GPUConstantSizeVk {
+  uint32_t id;
+  uint32_t size;
+} GPUConstantSizeVk;
+
 typedef struct GPUShaderLibraryVk {
-  VkDevice       device;
-  VkShaderModule module;
+  VkDevice           device;
+  VkShaderModule     module;
+  GPUConstantSizeVk *constantSizes; /* the spec constants of 1, 2 or 8 bytes */
+  uint32_t           constantSizeCount;
 } GPUShaderLibraryVk;
 
 GPU_HIDE

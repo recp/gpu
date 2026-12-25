@@ -47,6 +47,231 @@ static const float expected[10][8] = {
   {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f}
 };
 
+/* every type past the first four, in the order of constants_types_cs's words; the last two only the host names */
+
+typedef struct ConstantTypes {
+  double   real;
+  uint64_t wideUnsigned;
+  int64_t  wide;
+  float    half;
+  int16_t  shortSigned;
+  uint16_t shortUnsigned;
+  uint16_t halfBits;
+  int8_t   byteSigned;
+  uint8_t  byteUnsigned;
+} ConstantTypes;
+
+static const ConstantTypes constantTypes[] = {
+  {0.1, 18000000000000000000ull, -5000000000ll, 1.5f, -30000, 60000u, 0x3e00u, -7, 200u},
+  {-1.0 / 3.0, 9223372036854775809ull, -3000000000000000001ll, -0.333251953125f, -2, 65535u, 0xb555u, 100, 255u},
+  {1e300, 1ull, INT64_MAX, 0x1p-24f, INT16_MIN, 0u, 0x0001u, INT8_MIN, 0u},
+  {-0x1p-1060, UINT64_MAX, INT64_MIN, 65504.0f, INT16_MAX, 1u, 0x7bffu, INT8_MAX, 1u}
+};
+
+static void
+expected_types(const ConstantTypes *types, uint32_t words[15]) {
+  uint64_t count;
+  double   sum;
+
+  sum      = fma(3.0, types->real, (double)types->wide);
+  count    = (uint64_t)types->wide + 5u;
+  words[0] = (uint32_t)(int32_t)types->byteSigned;
+  words[1] = types->byteUnsigned;
+  words[2] = (uint32_t)(int32_t)types->shortSigned;
+  words[3] = types->shortUnsigned;
+  memcpy(&words[4], &types->half, sizeof(types->half));
+  memcpy(&words[5], &types->wide, sizeof(types->wide));
+  memcpy(&words[7], &types->wideUnsigned, sizeof(types->wideUnsigned));
+  memcpy(&words[9], &types->real, sizeof(types->real));
+  memcpy(&words[11], &sum, sizeof(sum));
+  memcpy(&words[13], &count, sizeof(count));
+}
+
+static int
+check_constant_types(GPUDevice *device, GPUShaderLibrary *library) {
+  GPUComputePipelineCreateInfo info       = {0};
+  GPUPipelineConstants         constants  = {0};
+  GPUBindGroupCreateInfo       groupInfo  = {0};
+  GPUBindGroupEntry            binding    = {0};
+  GPUBufferCreateInfo          bufferInfo = {0};
+  GPUBufferBarrier             barrier    = {0};
+  GPUBarrierBatch              batch      = {0};
+  GPUQueueSubmitInfo           submit     = {0};
+  GPUConstant                  values[10] = {0};
+  GPUCommandBuffer            *commands[1];
+  float                        halves[32];
+  uint32_t                     output[15];
+  uint32_t                     words[15];
+  double                       product;
+  const ConstantTypes         *types;
+  GPUComputePipeline          *pipeline = NULL;
+  GPUShaderLayout             *layout   = NULL;
+  GPUComputePassEncoder       *pass;
+  GPUCommandBuffer            *cmdb;
+  GPUBindGroup                *group    = NULL;
+  GPUBuffer                   *buffer   = NULL;
+  GPUFence                    *fence    = NULL;
+  GPUQueue                    *queue;
+  uint32_t                     i;
+  uint32_t                     j;
+  int                          ok       = 0;
+
+  queue = GPUGetQueue(device, GPU_QUEUE_COMPUTE, 0u);
+
+  if (!queue || GPUCreateShaderLayout(device, library, &layout) != GPU_OK) {
+    goto cleanup;
+  }
+
+  bufferInfo.chain.sType      = GPU_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  bufferInfo.chain.structSize = sizeof(bufferInfo);
+  bufferInfo.sizeBytes        = sizeof(halves);
+  bufferInfo.usage            = GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_SRC;
+
+  if (GPUCreateBuffer(device, &bufferInfo, &buffer) != GPU_OK
+      || GPUCreateFence(device, NULL, &fence) != GPU_OK) {
+    goto cleanup;
+  }
+
+  binding.bindingType        = GPU_BINDING_STORAGE_BUFFER;
+  binding.buffer.buffer      = buffer;
+  binding.buffer.size        = sizeof(halves);
+  groupInfo.chain.sType      = GPU_STRUCTURE_TYPE_BIND_GROUP_CREATE_INFO;
+  groupInfo.chain.structSize = sizeof(groupInfo);
+  groupInfo.layout           = layout->bindGroupLayouts[0];
+  groupInfo.pEntries         = &binding;
+  groupInfo.entryCount       = 1u;
+
+  if (GPUCreateBindGroup(device, &groupInfo, &group) != GPU_OK) {
+    goto cleanup;
+  }
+
+  barrier.buffer             = buffer;
+  barrier.srcAccess          = GPU_ACCESS_SHADER_WRITE;
+  barrier.dstAccess          = GPU_ACCESS_TRANSFER_READ;
+  barrier.sizeBytes          = sizeof(halves);
+  batch.srcStages            = GPU_STAGE_COMPUTE;
+  batch.dstStages            = GPU_STAGE_TRANSFER;
+  batch.pBufferBarriers      = &barrier;
+  batch.bufferBarrierCount   = 1u;
+  constants.chain.sType      = GPU_STRUCTURE_TYPE_PIPELINE_CONSTANTS;
+  constants.chain.structSize = sizeof(constants);
+  constants.pConstants       = values;
+  constants.constantCount    = GPU_ARRAY_LEN(values);
+  submit.chain.sType         = GPU_STRUCTURE_TYPE_QUEUE_SUBMIT_INFO;
+  submit.chain.structSize    = sizeof(submit);
+  submit.ppCommandBuffers    = commands;
+  submit.commandBufferCount  = 1u;
+  submit.fence               = fence;
+  info.chain.sType           = GPU_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+  info.chain.structSize      = sizeof(info);
+  info.library               = library;
+  info.layout                = layout->pipelineLayout;
+  info.entryPoint            = "constants_types_cs";
+
+  /* the first is the source's defaults: by themselves, then given */
+
+  for (i = 0u; i <= GPU_ARRAY_LEN(constantTypes); i++) {
+    types            = &constantTypes[i ? i - 1u : 0u];
+    info.chain.pNext = i ? &constants : NULL;
+
+    for (j = 0u; j < GPU_ARRAY_LEN(values); j++) {
+      values[j].id = 5u + j;
+    }
+
+    values[0].type      = GPU_CONSTANT_I8;
+    values[0].value.i8  = types->byteSigned;
+    values[1].type      = GPU_CONSTANT_U8;
+    values[1].value.u8  = types->byteUnsigned;
+    values[2].type      = GPU_CONSTANT_I16;
+    values[2].value.i16 = types->shortSigned;
+    values[3].type      = GPU_CONSTANT_U16;
+    values[3].value.u16 = types->shortUnsigned;
+    values[4].type      = GPU_CONSTANT_F16;
+    values[4].value.f16 = types->halfBits;
+    values[5].type      = GPU_CONSTANT_I64;
+    values[5].value.i64 = types->wide;
+    values[6].type      = GPU_CONSTANT_U64;
+    values[6].value.u64 = types->wideUnsigned;
+    values[7].type      = GPU_CONSTANT_F64;
+    values[7].value.f64 = types->real;
+    values[8].type      = GPU_CONSTANT_F16;
+    values[8].value.f16 = types->halfBits;
+    values[9].type      = GPU_CONSTANT_F64;
+    values[9].value.f64 = types->real;
+
+    if (GPUCreateComputePipeline(device, &info, &pipeline) != GPU_OK
+        || GPUAcquireCommandBuffer(queue, "constant types", &cmdb) != GPU_OK
+        || !(pass = GPUBeginComputePass(cmdb, "constant types"))) {
+      fprintf(stderr, "constant types %u: no pipeline\n", i);
+      goto cleanup;
+    }
+
+    GPUBindComputePipeline(pass, pipeline);
+    GPUBindComputeGroup(pass, 0u, group, 0u, NULL);
+    GPUDispatch(pass, 1u, 1u, 1u);
+    GPUEndComputePass(pass);
+    GPUEncodeBarriers(cmdb, &batch);
+    commands[0] = cmdb;
+
+    if (GPUQueueSubmit(queue, &submit) != GPU_OK
+        || GPUWaitFence(fence, UINT64_MAX) != GPU_OK
+        || GPUQueueReadBuffer(queue, buffer, 0u, halves, sizeof(halves)) != GPU_OK) {
+      goto cleanup;
+    }
+
+    for (j = 0u; j < GPU_ARRAY_LEN(output); j++) {
+      output[j] = (uint32_t)halves[2u * j] | (uint32_t)halves[2u * j + 1u] << 16u;
+    }
+
+    expected_types(types, words);
+
+    /* a product and a sum may round once or twice */
+
+    product = 3.0 * types->real;
+    product = product + (double)types->wide;
+
+    for (j = 0u; j < GPU_ARRAY_LEN(output); j++) {
+      if (j != 11u && j != 12u && output[j] != words[j]) {
+        fprintf(stderr, "constant types %u word %u: %08x != %08x\n", i, j, output[j], words[j]);
+        goto cleanup;
+      }
+    }
+
+    if (memcmp(&output[11], &words[11], sizeof(double)) != 0
+        && memcmp(&output[11], &product, sizeof(double)) != 0) {
+      fprintf(stderr, "constant types %u sum: %08x%08x != %08x%08x\n",
+              i, output[12], output[11], words[12], words[11]);
+      goto cleanup;
+    }
+
+    GPUDestroyComputePipeline(pipeline);
+    pipeline = NULL;
+  }
+
+  /* neither format's infinity is a value */
+
+  for (i = 0u; i < 2u; i++) {
+    values[4].value.f16 = i ? 0x3c00u : 0x7c00u;
+    values[7].value.f64 = i ? INFINITY : 1.0;
+
+    if (GPUCreateComputePipeline(device, &info, &pipeline) != GPU_ERROR_INVALID_ARGUMENT || pipeline) {
+      fprintf(stderr, "constant types: infinity %u accepted\n", i);
+      goto cleanup;
+    }
+  }
+
+  ok = 1;
+
+cleanup:
+  GPUDestroyComputePipeline(pipeline);
+  GPUDestroyBindGroup(group);
+  GPUDestroyFence(fence);
+  GPUDestroyBuffer(buffer);
+  GPUDestroyShaderLayout(layout);
+
+  return ok;
+}
+
 static int
 check_invalid_constants(GPUDevice *device, const GPUComputePipelineCreateInfo *base) {
   GPUComputePipelineCreateInfo info;
@@ -512,6 +737,11 @@ check_constants_library(GPUDevice *device, GPUShaderLibrary *library) {
 
   if (!check_render_constants(device, library)) {
     fprintf(stderr, "constants render/async failed\n");
+    goto cleanup;
+  }
+
+  if (!check_constant_types(device, library)) {
+    fprintf(stderr, "constants of every type failed\n");
     goto cleanup;
   }
 
