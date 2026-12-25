@@ -1,0 +1,29 @@
+#function_constant(0)
+spec const COUNT: uint = 3
+#function_constant(1)
+spec const BYTE: char = -7
+#function_constant(2)
+spec const USHORT: ushort = 60000
+#function_constant(3)
+spec const HALF: half = 1.5
+#function_constant(4)
+spec const FLOAT: float = 2.5
+#function_constant(5)
+spec const LONG: long = -5000000000
+#function_constant(6)
+spec const DOUBLE: double = 0.1
+
+/* the words of each value, which the kernel's text has whole */
+kern(1, 1, 1) valued(inout result: [uint] #buffer(0)) {
+  let bits = bitcast<uint2>(DOUBLE)
+
+  result[0] = COUNT
+  result[1] = uint(int(BYTE))
+  result[2] = uint(USHORT)
+  result[3] = bitcast<uint>(float(HALF))
+  result[4] = bitcast<uint>(FLOAT)
+  result[5] = uint(LONG)
+  result[6] = uint(LONG >> 32)
+  result[7] = bits.x
+  result[8] = bits.y
+}

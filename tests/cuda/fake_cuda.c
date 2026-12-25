@@ -205,6 +205,7 @@ static struct {
   pthread_cond_t  done;
   void          (*between)(void *context);
   void           *betweenContext;
+  char           *loaded; /* the last module's text */
   uint32_t        failLaunch; /* 0: none, 1: the next */
   uint32_t        kernelCount;
   uint32_t        runningCount;
@@ -2261,6 +2262,8 @@ cuModuleLoadDataEx(CUmodule    *module,
   }
 
   pthread_mutex_lock(&fake.lock);
+  free(fake.loaded);
+  fake.loaded = strdup(image);
   fake.live++;
   fake.slowCalls++;
   pthread_mutex_unlock(&fake.lock);
@@ -2693,6 +2696,18 @@ fakeCudaLimitMemory(uint64_t bytes) {
   }
 
   pthread_mutex_unlock(&fake.lock);
+}
+
+FAKE_API
+bool
+fakeCudaLoaded(const char *text) {
+  bool has;
+
+  pthread_mutex_lock(&fake.lock);
+  has = fake.loaded && strstr(fake.loaded, text);
+  pthread_mutex_unlock(&fake.lock);
+
+  return has;
 }
 
 FAKE_API

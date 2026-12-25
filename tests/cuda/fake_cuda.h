@@ -159,6 +159,9 @@ fakeCudaErrors(void);
  * prefix NULL: they are as they were compiled */
 void
 fakeCudaSetTableWord(const char *prefix, uint32_t word, uint32_t value);
+/* whether the last module loaded has text in it */
+bool
+fakeCudaLoaded(const char *text);
 /* driver calls that allocate, make objects or wait for the device */
 uint32_t
 fakeCudaSlowCalls(void);

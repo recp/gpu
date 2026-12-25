@@ -4805,6 +4805,8 @@ entries:
       rc          = GPU_ERROR_BACKEND_FAILURE;
     } else if ((target.backend == USL_BACKEND_HLSL
                 || target.backend == USL_BACKEND_DXIL
+                /* constants: CUDA has none set in a pipeline, so a kernel is compiled again with them */
+                || (target.backend == USL_BACKEND_PTX && (*outLibrary)->_constantCount > 0u)
                 /* texel reads: kept for the plain variant a layout without views asks for */
                 || (texelReads && shaderLibraryTexelReads(*outLibrary))
                 /* tensor maps: for the same kernels in clusters */
