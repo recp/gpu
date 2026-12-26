@@ -569,20 +569,24 @@ encode(GPUCommandBuffer *cmdb, GPUMLBindingsEXT *bindings) {
 
     mt_closeOpenEncoder(command);
 
-    if (!(encoder = [(id<MTL4CommandBuffer>)command->modern machineLearningCommandEncoder])) {
-      return GPU_ERROR_BACKEND_FAILURE;
-    }
+    /* the encoder holds the network's shared events. a host without a pool of
+     * its own would keep all of them until there are no more. */
+    @autoreleasepool {
+      if (!(encoder = [(id<MTL4CommandBuffer>)command->modern machineLearningCommandEncoder])) {
+        return GPU_ERROR_BACKEND_FAILURE;
+      }
 
-    for (i = 0u; i < native->allocationCount; i++) {
-      mt_useAllocation(cmdb, native->allocations[i]);
-    }
+      for (i = 0u; i < native->allocationCount; i++) {
+        mt_useAllocation(cmdb, native->allocations[i]);
+      }
 
-    mt_orderEncoder(command, encoder, MTLStageMachineLearning);
-    mt_applyPendingBarrier(cmdb, encoder, MT_ENCODER_STAGES(MTLStageMachineLearning));
-    [encoder setPipelineState:bindings->pipeline->profile->_priv];
-    [encoder setArgumentTable:native->table];
-    [encoder dispatchNetworkWithIntermediatesHeap:heap->heap];
-    [encoder endEncoding];
+      mt_orderEncoder(command, encoder, MTLStageMachineLearning);
+      mt_applyPendingBarrier(cmdb, encoder, MT_ENCODER_STAGES(MTLStageMachineLearning));
+      [encoder setPipelineState:bindings->pipeline->profile->_priv];
+      [encoder setArgumentTable:native->table];
+      [encoder dispatchNetworkWithIntermediatesHeap:heap->heap];
+      [encoder endEncoding];
+    }
 
     command->refreshModern = command->owner->shaderValidation;
 

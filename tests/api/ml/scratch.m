@@ -17,6 +17,72 @@
 #include "../test.h"
 #include "../../../src/backend/mt/common.h"
 #include "../../../src/api/ml_internal.h"
+#include <mach/mach.h>
+
+#if MT_HAS_METAL4
+/* the ports of the process, which its shared events have too */
+static uint32_t
+port_count(void) {
+  mach_port_name_array_t names;
+  mach_port_type_array_t types;
+  mach_msg_type_number_t nameCount;
+  mach_msg_type_number_t typeCount;
+
+  if (mach_port_names(mach_task_self(), &names, &nameCount, &types, &typeCount) != KERN_SUCCESS)
+    return 0u;
+
+  vm_deallocate(mach_task_self(), (vm_address_t)names, nameCount * sizeof(*names));
+  vm_deallocate(mach_task_self(), (vm_address_t)types, typeCount * sizeof(*types));
+  return nameCount;
+}
+
+/* a host without an autorelease pool: what a network took goes back when it is
+ * done, however many run */
+static bool
+ports_return(GPUQueue *queue, GPUMLBindingsEXT *bindings, GPUFence *fence) {
+  enum { SUBMISSIONS = 24, NETWORKS = 4 };
+
+  GPUQueueSubmitInfo submit  = {0};
+  GPUBarrierBatch    barrier = {0};
+  GPUCommandBuffer  *cmdb;
+  uint32_t           before  = 0u;
+  uint32_t           i;
+  uint32_t           j;
+
+  barrier.srcStages         = GPU_STAGE_ML_EXT;
+  barrier.dstStages         = GPU_STAGE_ML_EXT;
+  submit.ppCommandBuffers   = &cmdb;
+  submit.commandBufferCount = 1u;
+  submit.fence              = fence;
+
+  for (i = 0u; i < SUBMISSIONS; i++) {
+    /* the first ones may take some for good. */
+    if (i == SUBMISSIONS / 4u && !(before = port_count()))
+      return false;
+
+    GPUResetFence(fence);
+
+    if (GPUAcquireCommandBuffer(queue, "ports of networks", &cmdb) != GPU_OK)
+      return false;
+
+    for (j = 0u; j < NETWORKS; j++) {
+      if (GPUEncodeMLEXT(cmdb, bindings) != GPU_OK) {
+        GPUDiscardCommandBuffer(cmdb);
+        return false;
+      }
+
+      GPUEncodeBarriers(cmdb, &barrier);
+    }
+
+    if (GPUQueueSubmit(queue, &submit) != GPU_OK || GPUWaitFence(fence, UINT64_C(30000000000)) != GPU_OK)
+      return false;
+  }
+
+  i = port_count();
+  printf("ML networks without a pool: %u ports, then %u\n", before, i);
+  return i && i < before + SUBMISSIONS / 4u * 3u * NETWORKS / 2u;
+}
+#endif
 
 int
 gpu_test_metal_ml_scratch(GPUDevice *device) {
@@ -209,7 +275,7 @@ gpu_test_metal_ml_scratch(GPUDevice *device) {
     printf("ML minimal scratch: native=%llu public=64 passes=3 exact=256 guards=512 "
            "null/undersized rejected; zero-native=%s\n", (unsigned long long)nativeSize,
            nativeSize == 0u ? "yes" : "no");
-    ok = 1;
+    ok = ports_return(queue, bindings, fence);
 
 cleanup:
     if (cmdb)
