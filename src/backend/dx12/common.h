@@ -108,6 +108,7 @@ typedef struct GPUAdapterDX12 {
   bool                             meshShader;
   bool                             rayQuery;
   bool                             rayTracingPipeline;
+  bool                             shaderReorder;
   bool                             executionGraph;
   GPUFormatCapabilities            formatCaps[GPU_FORMAT_COUNT];
 } GPUAdapterDX12;

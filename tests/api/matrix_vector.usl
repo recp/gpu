@@ -1,0 +1,27 @@
+// weights * x + bias in small whole numbers, so that every sum is exact: ten rows of halves, six of chars
+
+kern(1) layer_of_halves(weights: [half] #buffer(0),
+                        bias: [half] #buffer(1),
+                        inout output: [int] #buffer(4),
+                        id: uint #global_id) {
+  var x: [half; 12]
+
+  for i in 0u..12u { x[i] = half(float(int((i * 5u + id * 3u) % 7u) - 3)) }
+
+  let y = matrix_vector_mad<10>(x, weights, 0, 16, bias, 0)
+
+  for i in 0u..10u { output[id * 16u + i] = int(float(y[i])) }
+}
+
+kern(1) layer_of_chars(weights: [i8] #buffer(2),
+                       bias: [int] #buffer(3),
+                       inout output: [int] #buffer(4),
+                       id: uint #global_id) {
+  var x: [i8; 20]
+
+  for i in 0u..20u { x[i] = i8(int((i * 11u + id * 29u) % 255u) - 127) }
+
+  let y = matrix_vector_mad<6>(x, weights, 0, 32, bias, 0)
+
+  for i in 0u..6u { output[id * 16u + 10u + i] = y[i] }
+}

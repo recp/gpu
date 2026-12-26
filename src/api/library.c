@@ -3575,6 +3575,18 @@ deviceUSLTarget(const GPUDevice       *device,
       return GPU_ERROR_BACKEND_FAILURE;
     }
 
+    /* reorder_hit and invoke_hit through hit objects, matrix_vector_mad through cooperative vectors. without them USL
+     * traces the ray where it is invoked, and loops */
+    if (device->uslHitObjects
+        && us_cap_atom_text(&targetAtoms[targetAtomCount++], USL_SPV_REORDER_ATOM) != USLOk) {
+      return GPU_ERROR_BACKEND_FAILURE;
+    }
+
+    if (device->uslMatrixVector
+        && us_cap_atom_text(&targetAtoms[targetAtomCount++], USL_SPV_VECTOR_ATOM) != USLOk) {
+      return GPU_ERROR_BACKEND_FAILURE;
+    }
+
     if (uslWide64Atoms(device, targetAtoms, &targetAtomCount) != GPU_OK) {
       return GPU_ERROR_BACKEND_FAILURE;
     }

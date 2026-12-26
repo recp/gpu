@@ -264,6 +264,26 @@ dx12_queryRayQuery(ID3D12Device    *device,
   return true;
 }
 
+/* shader model 6.9 has hit objects wherever there is ray tracing, and USL shades through them; whether a reorder moves
+ * the lanes is the device's to say (OPTIONS22, in the headers from SDK 619 on) */
+static bool
+dx12_queryShaderReorder(ID3D12Device *device, D3D_SHADER_MODEL shaderModel) {
+#if defined(D3D12_SDK_VERSION) && D3D12_SDK_VERSION >= 619
+  D3D12_FEATURE_DATA_D3D12_OPTIONS22 options22 = {0};
+
+  return device && shaderModel >= (D3D_SHADER_MODEL)0x69
+         && SUCCEEDED(device->lpVtbl->CheckFeatureSupport(device,
+                                                          D3D12_FEATURE_D3D12_OPTIONS22,
+                                                          &options22,
+                                                          sizeof(options22)))
+         && options22.ShaderExecutionReorderingActuallyReorders != FALSE;
+#else
+  GPU__UNUSED(device);
+  GPU__UNUSED(shaderModel);
+  return false;
+#endif
+}
+
 static bool
 dx12_queryExecutionGraphs(ID3D12Device    *device,
                           D3D_SHADER_MODEL shaderModel,
@@ -682,6 +702,9 @@ dx12_queryAdapterCapabilities(const GPUInstanceDX12 *instance,
   adapter->rayQuery            = dxcTargetProfile >= USL_TARGET_PROFILE_HLSL_SM_6_5
                                  && dx12_queryRayQuery(device, shaderModel, NULL);
   adapter->rayTracingPipeline  = adapter->rayQuery;
+  adapter->shaderReorder       = adapter->rayTracingPipeline
+                                 && dxcTargetProfile >= USL_TARGET_PROFILE_HLSL_SM_6_9
+                                 && dx12_queryShaderReorder(device, shaderModel);
   adapter->executionGraph      = dxcTargetProfile >= USL_TARGET_PROFILE_HLSL_SM_6_8
                                  && dx12_queryExecutionGraphs(device,
                                                               shaderModel,
@@ -1432,6 +1455,8 @@ dx12_supportsFeature(const GPUAdapter *__restrict adapter,
       return adapterDX12->rayQuery;
     case GPU_FEATURE_RAY_TRACING_PIPELINE:
       return adapterDX12->rayTracingPipeline;
+    case GPU_FEATURE_SHADER_REORDER:
+      return adapterDX12->shaderReorder;
     case GPU_FEATURE_EXECUTION_GRAPH:
       return adapterDX12->executionGraph;
     case GPU_FEATURE_SAMPLER_FEEDBACK:

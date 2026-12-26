@@ -162,7 +162,7 @@ reportDeviceLostOnce(GPUDevice *device) {
 static bool
 knownFeature(GPUFeature feature) {
   return feature >= GPU_FEATURE_COMPUTE
-         && feature <= GPU_FEATURE_TENSOR_UNITS_EXT;
+         && feature <= GPU_FEATURE_MATRIX_VECTOR;
 }
 
 static bool
@@ -391,7 +391,7 @@ adapterSupportsMask(const GPUAdapter *adapter, uint64_t requiredMask) {
   GPUFeature feature;
 
   for (feature = GPU_FEATURE_COMPUTE;
-       feature <= GPU_FEATURE_TENSOR_UNITS_EXT;
+       feature <= GPU_FEATURE_MATRIX_VECTOR;
        feature = (GPUFeature)(feature + 1)) {
     bit = featureBit(feature);
 
@@ -471,6 +471,10 @@ enabledFeatureMaskForCreateInfo(const GPUAdapter          *adapter,
     mask |= featureBit(GPU_FEATURE_SUBGROUPS);
   }
 
+  if ((mask & featureBit(GPU_FEATURE_SHADER_REORDER)) != 0u) {
+    mask |= featureBit(GPU_FEATURE_RAY_TRACING_PIPELINE);
+  }
+
   if ((mask & featureBit(GPU_FEATURE_RAY_TRACING_PIPELINE)) != 0u) {
     mask |= featureBit(GPU_FEATURE_RAY_QUERY);
   }
@@ -509,7 +513,7 @@ supportedFeatureMask(const GPUAdapter *adapter) {
   mask = 0;
 
   for (feature = GPU_FEATURE_COMPUTE;
-       feature <= GPU_FEATURE_TENSOR_UNITS_EXT;
+       feature <= GPU_FEATURE_MATRIX_VECTOR;
        feature = (GPUFeature)(feature + 1)) {
     if (adapterSupportsFeature(adapter, feature)) {
       mask |= featureBit(feature);
@@ -530,7 +534,7 @@ fillFeatureSet(uint64_t       mask,
   count = 0u;
 
   for (feature = GPU_FEATURE_COMPUTE;
-       feature <= GPU_FEATURE_TENSOR_UNITS_EXT
+       feature <= GPU_FEATURE_MATRIX_VECTOR
          && count < capacity;
        feature = (GPUFeature)(feature + 1)) {
     if (mask & featureBit(feature)) {
@@ -1461,6 +1465,13 @@ finalizeDevice(GPUAdapter *adapter,
 
   if (backendSupportsFeature(adapter, GPU_FEATURE_TENSOR_UNITS_EXT))
     device->enabledFeatureMask |= featureBit(GPU_FEATURE_TENSOR_UNITS_EXT);
+
+  if (backendSupportsFeature(adapter, GPU_FEATURE_MATRIX_VECTOR))
+    device->enabledFeatureMask |= featureBit(GPU_FEATURE_MATRIX_VECTOR);
+
+  if ((device->enabledFeatureMask & featureBit(GPU_FEATURE_RAY_TRACING_PIPELINE)) != 0u
+      && backendSupportsFeature(adapter, GPU_FEATURE_SHADER_REORDER))
+    device->enabledFeatureMask |= featureBit(GPU_FEATURE_SHADER_REORDER);
 
   fillFeatureSet(device->enabledFeatureMask,
                  device->enabledFeatureStorage,

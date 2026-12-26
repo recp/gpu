@@ -183,7 +183,20 @@ typedef enum GPUFeature {
   /* the GPU has units that multiply matrices, and USL's tensor products run
    * on them. on others they are loops, which are fastest with other sizes of
    * tiles. a device with the units has it enabled, asked for or not */
-  GPU_FEATURE_TENSOR_UNITS_EXT            = 45
+  GPU_FEATURE_TENSOR_UNITS_EXT            = 45,
+
+  /* the device's ray generation shaders move at USL's reorder_hit and
+   * reorder_hint, so that rays likely to run the same code run together. on
+   * others both do nothing, and the results are the same. a device that moves
+   * them has it enabled with GPU_FEATURE_RAY_TRACING_PIPELINE, asked for or
+   * not */
+  GPU_FEATURE_SHADER_REORDER              = 46,
+
+  /* the device has an operation of its own for a matrix times a vector, and
+   * USL's matrix_vector_mad runs on it in every stage (on halves with
+   * GPU_FEATURE_SHADER_F16). on others it is loops with the same results. a
+   * device with the operation has it enabled, asked for or not */
+  GPU_FEATURE_MATRIX_VECTOR               = 47
 } GPUFeature;
 
 /* GPUIsFeatureEnabled reads immutable device state and may run on any thread

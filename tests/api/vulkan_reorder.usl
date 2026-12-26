@@ -1,0 +1,19 @@
+struct Payload {
+  value: float
+}
+
+raygen raygen_reorder(scene: acceleration_structure #acceleration(0),
+                      inout output: [float] #buffer(1),
+                      launchId: uint3 #launch_id) {
+  var payload: Payload = Payload(0.0)
+
+  let hit = trace_hit(scene,
+                      uint(0), uint(255), uint(0), uint(1), uint(0),
+                      float3(0.0), 0.001, float3(0.0, 0.0, 1.0), 100.0,
+                      payload)
+
+  reorder_hit(hit)
+  invoke_hit(hit, payload)
+
+  output[launchId.x] = payload.value
+}

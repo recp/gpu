@@ -451,6 +451,128 @@ vk_addDeviceExtension(GPUAdapterVk *adapter, const char *name) {
   return true;
 }
 
+#ifdef VK_NV_cooperative_vector
+/* cooperative vectors as USL uses them (USL_SPV_VECTOR_ATOM): weights of halves and of chars, 128 rows and columns, in
+ * every stage of the device's */
+static bool
+vk_hasMatrixVector(const GPUInstanceVk *instance, const GPUAdapterVk *adapter) {
+  static const VkComponentTypeKHR forms[][5] = {
+    {
+      VK_COMPONENT_TYPE_FLOAT16_KHR,
+      VK_COMPONENT_TYPE_FLOAT16_KHR,
+      VK_COMPONENT_TYPE_FLOAT16_KHR,
+      VK_COMPONENT_TYPE_FLOAT16_KHR,
+      VK_COMPONENT_TYPE_FLOAT16_KHR
+    },
+    {
+      VK_COMPONENT_TYPE_SINT8_KHR,
+      VK_COMPONENT_TYPE_SINT8_KHR,
+      VK_COMPONENT_TYPE_SINT8_KHR,
+      VK_COMPONENT_TYPE_SINT32_KHR,
+      VK_COMPONENT_TYPE_SINT32_KHR
+    }
+  };
+
+  VkPhysicalDeviceCooperativeVectorFeaturesNV   features    = {0};
+  VkPhysicalDeviceCooperativeVectorPropertiesNV limits      = {0};
+  VkPhysicalDeviceFeatures2                     features2   = {0};
+  VkPhysicalDeviceProperties2                   properties2 = {0};
+  VkCooperativeVectorPropertiesNV              *properties;
+  VkShaderStageFlags                            stages;
+  uint32_t                                      count;
+  uint32_t                                      found;
+  uint32_t                                      i;
+  uint32_t                                      j;
+
+  PFN_vkGetPhysicalDeviceFeatures2                     getFeatures;
+  PFN_vkGetPhysicalDeviceProperties2                   getLimits;
+  PFN_vkGetPhysicalDeviceCooperativeVectorPropertiesNV getProperties;
+
+  /* its modules are SPIR-V 1.6 under the Vulkan memory model, the numbers in buffers of their own types */
+  if (!instance || !adapter
+      || instance->apiVersion < VK_API_VERSION_1_3
+      || adapter->props.apiVersion < VK_API_VERSION_1_3
+      || !adapter->vulkanMemoryModel || !adapter->shaderInt8
+      || !adapter->storageBuffer16BitAccess || !adapter->storageBuffer8BitAccess) {
+    return false;
+  }
+
+  getFeatures   = (PFN_vkGetPhysicalDeviceFeatures2)
+    vkGetInstanceProcAddr(instance->inst, "vkGetPhysicalDeviceFeatures2");
+  getLimits     = (PFN_vkGetPhysicalDeviceProperties2)
+    vkGetInstanceProcAddr(instance->inst, "vkGetPhysicalDeviceProperties2");
+  getProperties = (PFN_vkGetPhysicalDeviceCooperativeVectorPropertiesNV)
+    vkGetInstanceProcAddr(instance->inst, "vkGetPhysicalDeviceCooperativeVectorPropertiesNV");
+
+  if (!getFeatures || !getLimits || !getProperties) {
+    return false;
+  }
+
+  features.sType    = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV;
+  features2.sType   = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+  features2.pNext   = &features;
+  limits.sType      = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV;
+  properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+  properties2.pNext = &limits;
+  getFeatures(adapter->physicalDevice, &features2);
+  getLimits(adapter->physicalDevice, &properties2);
+
+  stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+#ifdef VK_EXT_mesh_shader
+  if (adapter->meshShader) {
+    stages |= VK_SHADER_STAGE_MESH_BIT_EXT | (adapter->taskShader ? VK_SHADER_STAGE_TASK_BIT_EXT : 0u);
+  }
+#endif
+#ifdef VK_KHR_ray_tracing_pipeline
+  if (adapter->rayTracingPipeline) {
+    stages |= VK_SHADER_STAGE_RAYGEN_BIT_KHR
+              | VK_SHADER_STAGE_ANY_HIT_BIT_KHR
+              | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
+              | VK_SHADER_STAGE_MISS_BIT_KHR
+              | VK_SHADER_STAGE_INTERSECTION_BIT_KHR
+              | VK_SHADER_STAGE_CALLABLE_BIT_KHR;
+  }
+#endif
+
+  if (!features.cooperativeVector
+      || (limits.cooperativeVectorSupportedStages & stages) != stages
+      || limits.maxCooperativeVectorComponents < 128u) {
+    return false;
+  }
+
+  count = 0u;
+
+  if (getProperties(adapter->physicalDevice, &count, NULL) != VK_SUCCESS || count == 0u
+      || !(properties = calloc(count, sizeof(*properties)))) {
+    return false;
+  }
+
+  for (i = 0u; i < count; i++) {
+    properties[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_VECTOR_PROPERTIES_NV;
+  }
+
+  found = 0u;
+
+  if (getProperties(adapter->physicalDevice, &count, properties) == VK_SUCCESS) {
+    for (i = 0u; i < count; i++) {
+      for (j = 0u; j < GPU_ARRAY_LEN(forms); j++) {
+        if (properties[i].inputType == forms[j][0]
+            && properties[i].inputInterpretation == forms[j][1]
+            && properties[i].matrixInterpretation == forms[j][2]
+            && properties[i].biasInterpretation == forms[j][3]
+            && properties[i].resultType == forms[j][4]) {
+          found |= 1u << j;
+        }
+      }
+    }
+  }
+
+  free(properties);
+
+  return found == (1u << GPU_ARRAY_LEN(forms)) - 1u;
+}
+#endif
+
 static bool
 vk_featureEnabled(uint64_t enabledFeatureMask, GPUFeature feature) {
   return (enabledFeatureMask & (1ull << feature)) != 0u;
@@ -551,6 +673,11 @@ vk_extensionEnabled(const GPUAdapterVk *adapter,
 #endif
 #ifdef VK_KHR_ray_tracing_pipeline
   if (strcmp(name, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) == 0) {
+    return rayTracingPipeline;
+  }
+#endif
+#ifdef VK_EXT_ray_tracing_invocation_reorder
+  if (strcmp(name, VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME) == 0) {
     return rayTracingPipeline;
   }
 #endif
@@ -1034,6 +1161,16 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
   VkPhysicalDeviceFeatures2                           rayPipelineFeatures2        = {0};
   VkPhysicalDeviceRayTracingPipelinePropertiesKHR     rayPipelineProperties       = {0};
   VkPhysicalDeviceProperties2                         rayPipelineProperties2      = {0};
+#endif
+#ifdef VK_EXT_ray_tracing_invocation_reorder
+  VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT   reorderFeatures    = {0};
+  VkPhysicalDeviceFeatures2                                reorderFeatures2   = {0};
+  VkPhysicalDeviceRayTracingInvocationReorderPropertiesEXT reorderProperties  = {0};
+  VkPhysicalDeviceProperties2                              reorderProperties2 = {0};
+  bool reorderExtension = false;
+#endif
+#ifdef VK_NV_cooperative_vector
+  bool vectorExtension = false;
 #endif
 #ifdef VK_KHR_fragment_shading_rate
   VkPhysicalDeviceFragmentShadingRateFeaturesKHR      vrsFeatures                 = {0};
@@ -1568,6 +1705,16 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
       if (!strcmp(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
                   extensions[i].extensionName)) {
         rayPipelineExtension = true;
+      }
+#endif
+#ifdef VK_EXT_ray_tracing_invocation_reorder
+      if (!strcmp(VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME, extensions[i].extensionName)) {
+        reorderExtension = true;
+      }
+#endif
+#ifdef VK_NV_cooperative_vector
+      if (!strcmp(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME, extensions[i].extensionName)) {
+        vectorExtension = true;
       }
 #endif
 #ifdef VK_AMDX_shader_enqueue
@@ -2519,9 +2666,30 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
                                         && adapterVk->rayTracingMaxDispatchSize[0] > 0u
                                         && adapterVk->rayTracingMaxDispatchSize[1] > 0u
                                         && adapterVk->rayTracingMaxDispatchSize[2] > 0u;
+        adapterVk->rayCulling         = rayPipelineFeatures.rayTraversalPrimitiveCulling;
       }
     }
   }
+#ifdef VK_EXT_ray_tracing_invocation_reorder
+  /* hit objects wherever offered; whether the reorder moves anything is the hint's to say */
+  if (adapterVk->rayTracingPipeline && reorderExtension) {
+    reorderFeatures.sType    = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT;
+    reorderFeatures2.sType   = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    reorderFeatures2.pNext   = &reorderFeatures;
+    reorderProperties.sType  = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_EXT;
+    reorderProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    reorderProperties2.pNext = &reorderProperties;
+    getFeatures2(raw, &reorderFeatures2);
+    getPipelineProperties(raw, &reorderProperties2);
+
+    if (reorderFeatures.rayTracingInvocationReorder
+        && vk_addDeviceExtension(adapterVk, VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME)) {
+      adapterVk->hitObjects    = true;
+      adapterVk->shaderReorder = reorderProperties.rayTracingInvocationReorderReorderingHint
+                                 == VK_RAY_TRACING_INVOCATION_REORDER_MODE_REORDER_EXT;
+    }
+  }
+#endif
 #endif
 #endif
   if (getFeatures2
@@ -2710,6 +2878,10 @@ vk_newAdapter(GPUInstance * __restrict inst, VkPhysicalDevice raw) {
     }
   }
 #endif
+#ifdef VK_NV_cooperative_vector
+  adapterVk->matrixVector = vectorExtension && vk_hasMatrixVector(instanceVk, adapterVk)
+                            && vk_addDeviceExtension(adapterVk, VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME);
+#endif
 
 #undef VK__ADD_EXT_IF
 
@@ -2868,6 +3040,10 @@ vk_supportsFeature(const GPUAdapter * __restrict adapter, GPUFeature feature) {
       return adapterVk->rayQuery;
     case GPU_FEATURE_RAY_TRACING_PIPELINE:
       return adapterVk->rayTracingPipeline;
+    case GPU_FEATURE_SHADER_REORDER:
+      return adapterVk->shaderReorder;
+    case GPU_FEATURE_MATRIX_VECTOR:
+      return adapterVk->matrixVector;
     case GPU_FEATURE_EXECUTION_GRAPH:
       return adapterVk->executionGraph;
     case GPU_FEATURE_SUBGROUP_MATRIX:
@@ -3122,6 +3298,12 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
 #endif
 #ifdef VK_KHR_ray_tracing_pipeline
   VkPhysicalDeviceRayTracingPipelineFeaturesKHR       rayPipelineFeatures      = {0};
+#endif
+#ifdef VK_EXT_ray_tracing_invocation_reorder
+  VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT reorderFeatures       = {0};
+#endif
+#ifdef VK_NV_cooperative_vector
+  VkPhysicalDeviceCooperativeVectorFeaturesNV         vectorFeatures           = {0};
 #endif
 #ifdef VK_EXT_mesh_shader
   VkPhysicalDeviceMeshShaderFeaturesEXT               meshFeatures             = {0};
@@ -3750,10 +3932,19 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
 #ifdef VK_KHR_ray_tracing_pipeline
   if ((enabledFeatureMask &
        (1ull << GPU_FEATURE_RAY_TRACING_PIPELINE)) != 0u) {
-    rayPipelineFeatures.sType              = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
-    rayPipelineFeatures.pNext              = (void *)deviceCI.pNext;
-    rayPipelineFeatures.rayTracingPipeline = VK_TRUE;
-    deviceCI.pNext                         = &rayPipelineFeatures;
+    rayPipelineFeatures.sType                        = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+    rayPipelineFeatures.pNext                        = (void *)deviceCI.pNext;
+    rayPipelineFeatures.rayTracingPipeline           = VK_TRUE;
+    rayPipelineFeatures.rayTraversalPrimitiveCulling = adapterVk->rayCulling;
+    deviceCI.pNext                                   = &rayPipelineFeatures;
+  }
+#endif
+#ifdef VK_EXT_ray_tracing_invocation_reorder
+  if (vk_featureEnabled(enabledFeatureMask, GPU_FEATURE_RAY_TRACING_PIPELINE) && adapterVk->hitObjects) {
+    reorderFeatures.sType                       = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT;
+    reorderFeatures.pNext                       = (void *)deviceCI.pNext;
+    reorderFeatures.rayTracingInvocationReorder = VK_TRUE;
+    deviceCI.pNext                              = &reorderFeatures;
   }
 #endif
 #ifdef VK_EXT_mesh_shader
@@ -3775,13 +3966,23 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
     deviceCI.pNext                            = &vrsFeatures;
   }
 #endif
-#ifdef VK_KHR_cooperative_matrix
-  if ((enabledFeatureMask &
-       (1ull << GPU_FEATURE_SUBGROUP_MATRIX)) != 0u) {
+  if (vk_featureEnabled(enabledFeatureMask, GPU_FEATURE_SUBGROUP_MATRIX) || adapterVk->matrixVector) {
     memoryModelFeatures.sType             = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
     memoryModelFeatures.pNext             = (void *)deviceCI.pNext;
     memoryModelFeatures.vulkanMemoryModel = VK_TRUE;
     deviceCI.pNext                        = &memoryModelFeatures;
+  }
+#ifdef VK_NV_cooperative_vector
+  if (adapterVk->matrixVector) {
+    vectorFeatures.sType             = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV;
+    vectorFeatures.pNext             = (void *)deviceCI.pNext;
+    vectorFeatures.cooperativeVector = VK_TRUE;
+    deviceCI.pNext                   = &vectorFeatures;
+  }
+#endif
+#ifdef VK_KHR_cooperative_matrix
+  if ((enabledFeatureMask &
+       (1ull << GPU_FEATURE_SUBGROUP_MATRIX)) != 0u) {
     cooperativeFeatures.sType             = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
     cooperativeFeatures.pNext             = (void *)deviceCI.pNext;
     cooperativeFeatures.cooperativeMatrix = VK_TRUE;
@@ -3900,6 +4101,9 @@ vk_createDevice(GPUAdapter   *__restrict adapter,
                             : ((adapterVk->subgroupOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) ? GPU_USL_SUBGROUP_BALLOT : 0u)
                             | ((adapterVk->subgroupOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) ? GPU_USL_SUBGROUP_SHUFFLE : 0u);
   device->uslIntegerDot     = adapterVk->shaderIntegerDot;
+  device->uslHitObjects     = adapterVk->hitObjects
+                              && vk_featureEnabled(enabledFeatureMask, GPU_FEATURE_RAY_TRACING_PIPELINE);
+  device->uslMatrixVector   = adapterVk->matrixVector;
   device->uslNoSubgroupHalves = !adapterVk->shaderSubgroupExtendedTypes;
   device->uslHalfRoundtrip  = uslVulkanHalfRoundtrip(adapterVk->props.vendorID,
                                                      adapterVk->props.deviceID,

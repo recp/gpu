@@ -212,6 +212,10 @@ typedef struct GPUAdapterVk {
   bool                                                  externalInterop;
   bool                                                  rayQuery;
   bool                                                  rayTracingPipeline;
+  bool                                                  rayCulling;    /* rayTraversalPrimitiveCulling */
+  bool                                                  hitObjects;    /* VK_EXT_ray_tracing_invocation_reorder */
+  bool                                                  shaderReorder; /* its hint: the device moves invocations */
+  bool                                                  matrixVector;  /* VK_NV_cooperative_vector, as USL uses it */
 #ifdef VK_KHR_pipeline_binary
   bool                                                  pipelineBinary;
   bool                                                  pipelineBinaryInternalCache;

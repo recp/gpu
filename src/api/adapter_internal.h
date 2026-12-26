@@ -30,7 +30,7 @@ struct GPUAdapter {
   bool               supportsDisplayTiming;
   bool               supportsIncrementalPresent;
   bool               separatePresentQueue;
-  GPUFeature         supportedFeatureStorage[GPU_FEATURE_TENSOR_UNITS_EXT + 1u];
+  GPUFeature         supportedFeatureStorage[GPU_FEATURE_MATRIX_VECTOR + 1u];
 };
 
 static inline GPUApi*

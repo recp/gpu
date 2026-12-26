@@ -174,6 +174,8 @@ struct GPUDevice {
   uint8_t                     uslSubgroupOps;   /* GPU_USL_SUBGROUP_* */
   bool                        uslNoSubgroupHalves; /* Vulkan: none of its group operations takes halves */
   bool                        uslIntegerDot;    /* packed 4x8-bit dots enabled: OpSDot, OpUDot */
+  bool                        uslHitObjects;    /* USL_SPV_REORDER_ATOM: hit objects enabled, moved or not */
+  bool                        uslMatrixVector;  /* USL_SPV_VECTOR_ATOM: cooperative vectors enabled */
   uint8_t                     uslWide64;        /* GPU_USL_WIDE_* */
   uint8_t                     uslNarrowInt;     /* GPU_USL_INT8, GPU_USL_INT16 */
   uint8_t                     uslRasterOrder;   /* GPU_USL_RASTER_ORDER_* */
@@ -196,7 +198,7 @@ struct GPUDevice {
   bool                        uslUntypedPointers;
   bool                        uslTensorMaps; /* tensor_maps: the backend describes a kernel's matrices to the copy engine */
   uint32_t                    uslCluster;    /* cluster_N beside it: groups along x that share what they copy; 0: none */
-  GPUFeature                  enabledFeatureStorage[GPU_FEATURE_TENSOR_UNITS_EXT + 1u];
+  GPUFeature                  enabledFeatureStorage[GPU_FEATURE_MATRIX_VECTOR + 1u];
   uint64_t                    imageBufferFormats; /* USL texel formats whose read-write images are buffers */
   uint64_t                    imageBufferWriteFormats; /* of those, no storage at all: write-only images too */
   uint64_t                    imageSampledReads; /* USL texel formats whose read-only images the shaders read as textures that sample */

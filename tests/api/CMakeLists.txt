@@ -32,6 +32,28 @@ if(GPU_BUILD_VULKAN AND UNIX AND NOT EMSCRIPTEN AND NOT BUILD_SHARED_LIBS)
     set_tests_properties(api-vulkan-features-${mode} PROPERTIES
       SKIP_RETURN_CODE 77 LABELS "vulkan;features" TIMEOUT 20)
   endforeach()
+
+  # hit objects and cooperative vectors, on an adapter that seems to have them
+  set(GPU_USL_FIXTURE_TARGET_CAPS vulkan1_3,ray_tracing_pipeline)
+  gpu_add_usl_fixtures(GPU_VULKAN_UNITS_FIXTURES vulkan api-vulkan-units
+    "${CMAKE_CURRENT_SOURCE_DIR}/matrix_vector.usl"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_reorder.usl")
+  unset(GPU_USL_FIXTURE_TARGET_CAPS)
+
+  add_executable(gpu-vulkan-shader-units-test vulkan_shader_units.c runner.c ${GPU_VULKAN_UNITS_FIXTURES})
+
+  set_target_properties(gpu-vulkan-shader-units-test PROPERTIES
+    C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+  target_compile_options(gpu-vulkan-shader-units-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+
+  target_link_libraries(gpu-vulkan-shader-units-test PRIVATE gpu Vulkan::Vulkan ${CMAKE_DL_LIBS})
+
+  foreach(mode moves still partial)
+    add_test(NAME api-vulkan-shader-units-${mode}
+      COMMAND gpu-vulkan-shader-units-test ${mode} ${GPU_VULKAN_UNITS_FIXTURES})
+    set_tests_properties(api-vulkan-shader-units-${mode} PROPERTIES
+      SKIP_RETURN_CODE 77 LABELS "vulkan;features;ray" TIMEOUT 20)
+  endforeach()
 endif()
 
 if(GPU_BUILD_METAL AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
@@ -1263,6 +1285,44 @@ foreach(run IN LISTS gpu_tensor_tiles_runs)
   set_tests_properties(tensor-tiles-${run} PROPERTIES
     ENVIRONMENT "${env}"
     SKIP_RETURN_CODE 77 LABELS "tensor;${backend}" TIMEOUT 120 RUN_SERIAL TRUE)
+endforeach()
+
+# a matrix times a vector by the device's operation or in loops, and what a
+# device says of that and of reordered rays (include/gpu/device.h)
+
+set(GPU_USL_FIXTURE_TARGET_CAPS msl_2_4)
+gpu_add_usl_fixtures(GPU_MATRIX_VECTOR_FIXTURE metal api-matrix-vector
+  "${CMAKE_CURRENT_SOURCE_DIR}/matrix_vector.usl")
+unset(GPU_USL_FIXTURE_TARGET_CAPS)
+
+add_executable(gpu-matrix-vector-test matrix_vector.c runner.c ${GPU_MATRIX_VECTOR_FIXTURE})
+
+set_target_properties(gpu-matrix-vector-test PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+  target_compile_definitions(gpu-matrix-vector-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(gpu-matrix-vector-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+
+target_link_libraries(gpu-matrix-vector-test PRIVATE gpu)
+
+foreach(run IN LISTS gpu_tensor_tiles_runs)
+  if(run STREQUAL "metal-loops")
+    continue()
+  endif()
+
+  string(REGEX REPLACE "-.*" "" backend "${run}")
+  add_test(NAME matrix-vector-${run} COMMAND gpu-matrix-vector-test ${backend} ${GPU_MATRIX_VECTOR_FIXTURE})
+  set(env)
+  if(run MATCHES "^metal-(.*)")
+    list(APPEND env GPU_METAL_MODE=${CMAKE_MATCH_1} MTL_DEBUG_LAYER=1)
+  elseif(backend STREQUAL "vulkan")
+    list(APPEND env ${gpu_tile_kernels_env})
+  endif()
+  set_tests_properties(matrix-vector-${run} PROPERTIES
+    ENVIRONMENT "${env}"
+    SKIP_RETURN_CODE 77 LABELS "compute;features;${backend}" TIMEOUT 60 RUN_SERIAL TRUE)
 endforeach()
 
 # subgroups everywhere: the device's own, or one lane wide where it has none
